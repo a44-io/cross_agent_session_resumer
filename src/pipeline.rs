@@ -524,12 +524,15 @@ session unless your cwd matches the written workspace."
         // Fix: materialise the tool-call/result text into `content` on the
         // canonical message itself so that write ↔ readback is consistent.
         //
-        // This step is skipped for structured-tool targets (Claude Code), which
-        // round-trip `tool_use` / `tool_result` as native content blocks. Adding
-        // a synthesized text block there would corrupt the round-trip and cause
-        // the Anthropic API to reject the replayed history alongside the
-        // matching `tool_result`.
-        let target_preserves_tool_blocks = target_provider.slug() == "claude-code";
+        // This step is skipped for structured-tool targets. Claude Code
+        // round-trips `tool_use` / `tool_result` as native content blocks;
+        // adding a synthesized text block there would corrupt the round-trip
+        // and cause the Anthropic API to reject the replayed history alongside
+        // the matching `tool_result`. Codex writes each call/result as its own
+        // rendered text block carrying the structured payload, so synthesized
+        // text would show the model every tool output twice.
+        let target_preserves_tool_blocks =
+            matches!(target_provider.slug(), "claude-code" | "codex");
         if !target_preserves_tool_blocks {
             for msg in &mut canonical.messages {
                 if !msg.content.trim().is_empty() {

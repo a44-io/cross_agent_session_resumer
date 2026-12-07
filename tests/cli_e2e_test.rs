@@ -729,6 +729,58 @@ fn cli_resume_writes_target_session() {
 }
 
 #[test]
+fn cli_resume_cc_to_codex_writes_each_tool_output_once() {
+    let tmp = TempDir::new().unwrap();
+    let session_id = setup_cc_fixture(&tmp, "cc_complex");
+
+    casr_cmd(&tmp)
+        .args(["resume", "cod", &session_id])
+        .assert()
+        .success();
+
+    let rollout = walkdir::WalkDir::new(tmp.path().join("codex/sessions"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|e| e.file_type().is_file())
+        .expect("Codex rollout should be written");
+    let content = std::fs::read_to_string(rollout.path()).unwrap();
+
+    // Codex renders each tool call/result in its own block, so the pipeline
+    // must not also synthesize `[Tool: …]` / `[Tool Output] …` message text:
+    // the model would see every tool output twice.
+    let mut rendered_results = 0;
+    let mut edit_output_mentions = 0;
+    for line in content.lines() {
+        let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+        if entry["type"] != "response_item" {
+            continue;
+        }
+        for block in entry["payload"]["content"].as_array().unwrap() {
+            let text = block["text"].as_str().unwrap_or_default();
+            edit_output_mentions += text.matches("Edit applied successfully").count();
+            if block.get("casr_tool_result").is_some() {
+                rendered_results += 1;
+                continue;
+            }
+            assert!(
+                !text.contains("[Tool Output]")
+                    && !text.contains("[Tool Error]")
+                    && !text.starts_with("[Tool: "),
+                "message text duplicates a tool payload: {text}"
+            );
+        }
+    }
+    assert!(
+        rendered_results > 0,
+        "fixture tool results should be written as rendered blocks"
+    );
+    assert_eq!(
+        edit_output_mentions, 1,
+        "each tool output should reach the model exactly once"
+    );
+}
+
+#[test]
 fn cli_resume_json_output_is_valid() {
     let tmp = TempDir::new().unwrap();
     let session_id = setup_cc_fixture(&tmp, "cc_simple");
