@@ -231,6 +231,7 @@ CLI Input
   -> Context Budget (cross-provider only)
   -> Write Native Session Format (target provider)
   -> Read-back Verification
+  -> Hand Over to Target (Codex: migrate to paginated history)
   -> Print Target Resume Command
 ```
 
@@ -291,7 +292,7 @@ cross_agent_session_resumer/
 
 ### Provider System
 
-- casr is built around a `Provider` trait (`detect`, `session_roots`, `owns_session`, `read_session`, `write_session`, `resume_command`), plus hooks with defaults: `list_sessions`, `translate_harness_records` (source side) and `render_harness_context` (target side).
+- casr is built around a `Provider` trait (`detect`, `session_roots`, `owns_session`, `read_session`, `write_session`, `resume_command`), plus hooks with defaults: `list_sessions`, `translate_harness_records` (source side), `render_harness_context` (target side) and `finish_write` (target side, after read-back verification; Codex runs `codex migrate-rollouts` there).
 - Core aliases:
   - `cc` -> Claude Code
   - `cod` -> Codex

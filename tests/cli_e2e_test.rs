@@ -860,6 +860,120 @@ fn cli_resume_cc_to_codex_translates_harness_records() {
     assert_eq!(model_user_texts.len(), 7);
 }
 
+/// A stand-in `codex` on PATH, ahead of any real one. It logs how casr ran
+/// it, then answers like `codex migrate-rollouts --json` with `status` for
+/// the thread it was given, or fails the way a Codex without that command
+/// does when `exit_code` is not 0. Returns the PATH to run casr with.
+#[cfg(unix)]
+fn fake_codex_path(tmp: &TempDir, status: &str, exit_code: i32) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let log = tmp.path().join("codex-calls.log");
+    let script = format!(
+        r#"#!/bin/sh
+printf 'CODEX_HOME=%s %s\n' "$CODEX_HOME" "$*" >> '{log}'
+if [ {exit_code} -ne 0 ]; then
+  echo "error: unrecognized subcommand 'migrate-rollouts'" >&2
+  echo "For more information, try '--help'." >&2
+  exit {exit_code}
+fi
+printf '{{"outcomes":[{{"thread_id":"%s","status":"{status}","message":null}}]}}\n' "$3"
+"#,
+        log = log.display()
+    );
+    let codex = bin.join("codex");
+    fs::write(&codex, script).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// Make the temp Codex home look like one that keeps paginated history.
+fn mark_codex_home_paginated(tmp: &TempDir) {
+    let home = tmp.path().join("codex");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("thread_history_1.sqlite"), b"").unwrap();
+}
+
+fn resume_to_codex_json(tmp: &TempDir, path: &str) -> serde_json::Value {
+    let session_id = setup_cc_fixture(tmp, "cc_simple");
+    let output = casr_cmd(tmp)
+        .env("PATH", path)
+        .args(["--json", "resume", "cod", &session_id])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "resume failed: {output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn codex_calls(tmp: &TempDir) -> Vec<String> {
+    fs::read_to_string(tmp.path().join("codex-calls.log"))
+        .map(|log| log.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_resume_to_codex_moves_the_thread_to_paginated_history() {
+    let tmp = TempDir::new().unwrap();
+    mark_codex_home_paginated(&tmp);
+    let path = fake_codex_path(&tmp, "migrated", 0);
+
+    let json = resume_to_codex_json(&tmp, &path);
+    let thread = json["target_session_id"].as_str().unwrap();
+    assert_eq!(
+        codex_calls(&tmp),
+        [format!(
+            "CODEX_HOME={} migrate-rollouts --thread {thread} --apply --json",
+            tmp.path().join("codex").display()
+        )]
+    );
+    let warnings = json["warnings"].to_string();
+    assert!(
+        !warnings.contains("paginated"),
+        "unexpected warning: {warnings}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_resume_to_codex_warns_when_codex_cannot_migrate() {
+    let tmp = TempDir::new().unwrap();
+    mark_codex_home_paginated(&tmp);
+    let path = fake_codex_path(&tmp, "migrated", 2);
+
+    let json = resume_to_codex_json(&tmp, &path);
+    let thread = json["target_session_id"].as_str().unwrap();
+    let warning = json["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .find(|w| w.contains("paginated history"))
+        .expect("a warning about paginated history");
+    assert!(warning.contains("unrecognized subcommand"), "{warning}");
+    assert!(
+        warning.contains(&format!("codex migrate-rollouts --thread {thread} --apply")),
+        "{warning}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_resume_to_codex_leaves_the_thread_alone_without_paginated_history() {
+    let tmp = TempDir::new().unwrap();
+    let path = fake_codex_path(&tmp, "migrated", 0);
+
+    let json = resume_to_codex_json(&tmp, &path);
+    assert!(codex_calls(&tmp).is_empty());
+    assert!(!json["warnings"].to_string().contains("paginated"));
+}
+
 #[test]
 fn cli_resume_cc_to_gemini_renders_harness_records_as_plain_text() {
     let tmp = TempDir::new().unwrap();

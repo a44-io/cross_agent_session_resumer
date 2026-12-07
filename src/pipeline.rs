@@ -637,6 +637,9 @@ session unless your cwd matches the written workspace."
             }
         }
 
+        // 10. Hand the verified session over to the target tool.
+        all_warnings.extend(target_provider.finish_write(&written));
+
         Ok(ConversionResult {
             source_provider: resolved.provider.slug().to_string(),
             target_provider: target_provider.slug().to_string(),

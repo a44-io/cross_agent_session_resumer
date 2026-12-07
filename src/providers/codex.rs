@@ -21,6 +21,11 @@
 //! another agent's harness is rendered as Codex's own context records and
 //! written for the model only (`render_codex_context`).
 //!
+//! That rollout is in Codex's legacy history format. Where Codex keeps
+//! paginated history, the verified thread is moved over with Codex's own
+//! `codex migrate-rollouts`, so prompts in it can be rewound and edited
+//! (`move_to_paginated_history`).
+//!
 //! ## Legacy JSON format
 //!
 //! Single object: `{ "session": { "id", "cwd" }, "items": [ {role, content, timestamp} ] }`
@@ -28,6 +33,8 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use rusqlite::types::Value;
@@ -381,6 +388,14 @@ impl Provider for Codex {
     fn render_harness_context(&self, context: &HarnessContext) -> String {
         render_codex_context(context)
     }
+
+    fn finish_write(&self, written: &WrittenSession) -> Vec<String> {
+        let Some(home) = Self::home_dir() else {
+            return Vec::new();
+        };
+        let codex = which::which("codex").ok();
+        move_to_paginated_history(&home, codex.as_deref(), &written.session_id)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -489,6 +504,157 @@ fn state_db_version(name: &str) -> Option<i64> {
         return Some(0);
     }
     stem.strip_prefix("state_")?.parse::<i64>().ok()
+}
+
+// ---------------------------------------------------------------------------
+// Paginated thread history
+//
+// Current Codex keeps thread history paginated: a `thread_history_*.sqlite`
+// beside the thread index, `history_mode = 'paginated'` on the thread's row,
+// an `ordinal` on every rollout line and explicit turn events. The rollout
+// casr writes is the legacy form. Codex resumes it, but refuses to rewind or
+// edit a prompt in it ("thread/revert only supports paginated threads").
+// Codex moves legacy threads over itself with `codex migrate-rollouts`, which
+// keeps the model-visible history byte for byte, so casr runs that for the
+// new thread instead of writing Codex's internal history database.
+// ---------------------------------------------------------------------------
+
+/// How long `codex migrate-rollouts` gets for one thread.
+const MIGRATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Move a newly written thread to paginated history when this Codex home
+/// keeps it. Returns a warning when that was needed but did not happen.
+fn move_to_paginated_history(home: &Path, codex: Option<&Path>, thread_id: &str) -> Vec<String> {
+    if !keeps_paginated_history(home) {
+        debug!(
+            home = %home.display(),
+            "Codex home keeps no paginated history; leaving the thread as written"
+        );
+        return Vec::new();
+    }
+    let problem = match codex {
+        None => "`codex` is not on PATH".to_string(),
+        Some(codex) => match run_migrate_rollouts(codex, home, thread_id)
+            .and_then(|report| migration_problem(&report, thread_id).map_or(Ok(()), Err))
+        {
+            Ok(()) => {
+                debug!(thread_id, "Codex moved the thread to paginated history");
+                return Vec::new();
+            }
+            Err(problem) => problem,
+        },
+    };
+    warn!(
+        thread_id,
+        problem, "thread left in Codex's legacy history format"
+    );
+    vec![format!(
+        "Codex could not move this session to its paginated history ({problem}). \
+         `codex resume {thread_id}` works, but rewinding or editing a prompt in \
+         Codex fails until you run `codex migrate-rollouts --thread {thread_id} --apply`."
+    )]
+}
+
+/// Whether Codex keeps paginated history in this home. It creates
+/// `thread_history_*.sqlite` once it holds a paginated thread.
+fn keeps_paginated_history(home: &Path) -> bool {
+    std::fs::read_dir(home).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("thread_history") && name.ends_with(".sqlite"))
+        })
+    })
+}
+
+/// Run `codex migrate-rollouts` for one thread and return its JSON report.
+fn run_migrate_rollouts(codex: &Path, home: &Path, thread_id: &str) -> Result<String, String> {
+    let mut child = Command::new(codex)
+        .args([
+            "migrate-rollouts",
+            "--thread",
+            thread_id,
+            "--apply",
+            "--json",
+        ])
+        // The home casr wrote to, whichever account `codex` would pick.
+        .env("CODEX_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run {}: {e}", codex.display()))?;
+
+    let started = Instant::now();
+    while child
+        .try_wait()
+        .map_err(|e| format!("lost track of `codex migrate-rollouts`: {e}"))?
+        .is_none()
+    {
+        if started.elapsed() > MIGRATE_TIMEOUT {
+            // Best effort: the thread stays legacy either way.
+            child.kill().ok();
+            child.wait().ok();
+            return Err(format!(
+                "`codex migrate-rollouts` did not finish within {} seconds",
+                MIGRATE_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("could not read `codex migrate-rollouts` output: {e}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let reason = lines
+        .clone()
+        .find(|l| l.to_ascii_lowercase().starts_with("error"))
+        .or_else(|| lines.next_back())
+        .unwrap_or("no error output");
+    Err(format!(
+        "`codex migrate-rollouts` failed ({}): {reason}",
+        output.status
+    ))
+}
+
+/// What went wrong for `thread_id` according to a `migrate-rollouts --json`
+/// report, or `None` when the thread is now paginated.
+fn migration_problem(report: &str, thread_id: &str) -> Option<String> {
+    let Ok(report) = serde_json::from_str::<serde_json::Value>(report) else {
+        return Some("its report could not be read".to_string());
+    };
+    let Some(outcome) = report
+        .get("outcomes")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|outcomes| {
+            outcomes.iter().find(|outcome| {
+                outcome.get("thread_id").and_then(serde_json::Value::as_str) == Some(thread_id)
+            })
+        })
+    else {
+        return Some("Codex did not find the thread".to_string());
+    };
+    let status = outcome
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    if matches!(status, "migrated" | "already_paginated") {
+        return None;
+    }
+    let detail = outcome
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .filter(|message| !message.trim().is_empty());
+    Some(match detail {
+        Some(message) => format!("status `{status}`: {message}"),
+        None => format!("status `{status}`"),
+    })
 }
 
 /// Introspected metadata for one `threads` column.
@@ -2570,5 +2736,94 @@ not json
         assert_eq!(session.messages.len(), 2);
         assert_eq!(session.messages[0].content, "Hello from pretty JSON");
         assert_eq!(session.messages[1].content, "Hi there");
+    }
+
+    // -----------------------------------------------------------------------
+    // Paginated thread history
+    // -----------------------------------------------------------------------
+
+    const THREAD: &str = "019c40fd-3c51-7621-a418-68203585f589";
+
+    fn report(status: &str, message: Option<&str>) -> String {
+        json!({"outcomes": [{
+            "thread_id": THREAD,
+            "rollout_path": "/codex/sessions/rollout.jsonl",
+            "status": status,
+            "bytes_processed": 0,
+            "message": message,
+        }]})
+        .to_string()
+    }
+
+    #[test]
+    fn migration_report_migrated_or_already_paginated_is_success() {
+        assert_eq!(
+            super::migration_problem(&report("migrated", None), THREAD),
+            None
+        );
+        assert_eq!(
+            super::migration_problem(&report("already_paginated", None), THREAD),
+            None
+        );
+    }
+
+    #[test]
+    fn migration_report_other_statuses_are_problems() {
+        assert_eq!(
+            super::migration_problem(&report("skipped_busy", Some("thread is open")), THREAD)
+                .as_deref(),
+            Some("status `skipped_busy`: thread is open")
+        );
+        assert_eq!(
+            super::migration_problem(&report("eligible", None), THREAD).as_deref(),
+            Some("status `eligible`")
+        );
+    }
+
+    #[test]
+    fn migration_report_without_the_thread_or_unreadable_is_a_problem() {
+        let other = report("migrated", None).replace(THREAD, "another-thread");
+        assert_eq!(
+            super::migration_problem(&other, THREAD).as_deref(),
+            Some("Codex did not find the thread")
+        );
+        assert_eq!(
+            super::migration_problem(r#"{"outcomes": []}"#, THREAD).as_deref(),
+            Some("Codex did not find the thread")
+        );
+        assert_eq!(
+            super::migration_problem("not json", THREAD).as_deref(),
+            Some("its report could not be read")
+        );
+    }
+
+    #[test]
+    fn migration_is_skipped_where_codex_keeps_no_paginated_history() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("state_5.sqlite"), b"").expect("write");
+        assert!(!super::keeps_paginated_history(home.path()));
+        // Not even a missing `codex` is worth a warning here.
+        assert!(super::move_to_paginated_history(home.path(), None, THREAD).is_empty());
+    }
+
+    #[test]
+    fn migration_without_codex_on_path_warns_with_the_command_to_run() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("thread_history_1.sqlite"), b"").expect("write");
+        assert!(super::keeps_paginated_history(home.path()));
+        let warnings = super::move_to_paginated_history(home.path(), None, THREAD);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("`codex` is not on PATH"));
+        assert!(warnings[0].contains(&format!("codex migrate-rollouts --thread {THREAD} --apply")));
+    }
+
+    #[test]
+    fn migration_reports_a_codex_that_cannot_run() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("thread_history_1.sqlite"), b"").expect("write");
+        let missing = home.path().join("no-such-codex");
+        let warnings = super::move_to_paginated_history(home.path(), Some(&missing), THREAD);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("could not run"));
     }
 }

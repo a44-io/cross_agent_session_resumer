@@ -144,6 +144,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 4 | **New step, harness record translation** | Claude Code's notes for its own model (the caveat before a `!` command, `<system-reminder>` blocks, skill bodies, slash-command echoes and their local output) were copied verbatim, so Codex showed them as things the user typed, worded for Claude. | For cross-provider conversions the source provider translates its own records (`Provider::translate_harness_records`) into `model::HarnessContext` values, and the target renders them (`Provider::render_harness_context`, plain text by default). Codex renders them as its own context records, for the model only. Details in [Harness Record Translation](#harness-record-translation). Same-provider conversions are unchanged. |
 | 5 | **Context budget** | The budget pinned `messages[0]` as "the task". Any synthetic context placed first (an `--enrich` notice, the folder a moved session started in) would be pinned instead of the real first prompt, which could then be dropped. | The budget pins everything up to and including the first message that is not synthetic, so synthetic context can't push out the real first prompt. |
 | 6 | **Claude Code reader, rewinds and forks** | Every entry was read in file order. Rewinding to an earlier message, or resuming one with `claude --fork-session`, leaves the abandoned branch in the file, so a question asked again appeared twice, each copy followed by its own answer. | The reader follows the `parentUuid` tree and keeps the live branch. Details in [Claude Code](#claude-code) under Provider Format Notes. |
+| 7 | **Codex, paginated history** | The thread was left in Codex's legacy history format. Codex resumed it, but rewinding or editing a prompt failed with `thread/revert only supports paginated threads`. | Once the conversion verifies, casr runs Codex's own `codex migrate-rollouts --thread <id> --apply`, which moves the thread to paginated history and keeps the model-visible history byte for byte. Details in [Paginated history](#paginated-history). |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -786,6 +787,12 @@ casr will warn that Codex's thread index was not found in the empty folder, but 
 │   mismatch → roll back, restore backup, VerifyFailed                     │
 └──────────────────────────────────────────────────────────────────────────┘
                                    │
+                                   ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│ Hand over to the target (Provider::finish_write)                         │
+│   Codex: `codex migrate-rollouts` to paginated history · else warning    │
+└──────────────────────────────────────────────────────────────────────────┘
+                                   │
                 ┌──────────────────┴───────────────────┐
                 ▼                                      ▼
 ┌─────────────────────────────────┐    ┌───────────────────────────────────┐
@@ -815,6 +822,7 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 11. **Synthesize tool text** for targets other than Claude Code and Codex. A message with empty text but tool calls or results gets `[Tool: name]`, `[Tool Output] …` or `[Tool Error] …` lines, so targets that store tools as text read back the same content. Claude Code keeps native `tool_use`/`tool_result` blocks and Codex renders its own blocks, so both skip this.
 12. **Write** with the target provider's writer, which mints a new session ID and writes atomically. Writer warnings (such as a failed Codex thread registration) are added to the output.
 13. **Verify** by reading the first written file back with the target's reader. On any mismatch casr deletes the written files, restores a `--force` backup if there was one, and fails with `VerifyFailed`.
+14. **Hand over** the verified session with `target.finish_write(&written)`, for what the target tool does to sessions it did not write itself. Only Codex implements this today (see [Paginated history](#paginated-history)). Problems become warnings, not errors.
 
 ---
 
@@ -931,6 +939,16 @@ Results use `[external_agent_tool_result]` (or `[external_agent_tool_result: err
 - It writes in one transaction with a 5-second busy timeout, only ever touches the row with the new ID, and checks that the row landed.
 
 If the state database is missing or registration fails, the conversion still succeeds with a warning that names the rollout file. `codex resume <id>` may then report that no saved session was found.
+
+### Paginated history
+
+Current Codex releases keep thread history paginated. Codex then has a `thread_history_*.sqlite` next to the thread index, the thread's row says `history_mode = 'paginated'`, every rollout line carries an `ordinal`, and each turn has `task_started`/`task_complete` events. The rollout casr writes is the older legacy form. Codex resumes a legacy thread, but refuses to rewind or edit a prompt in it (`thread/revert only supports paginated threads`).
+
+Codex moves legacy threads over itself with `codex migrate-rollouts`. After read-back verification, casr runs `codex migrate-rollouts --thread <id> --apply --json` with `CODEX_HOME` set to the home it wrote to. It only does this when that home already holds a `thread_history_*.sqlite`, so a Codex that keeps no paginated history is left alone.
+
+The migration keeps every `response_item` byte for byte, so the model sees the same history. It turns the `user_message`/`agent_message` UI events into per-turn `item_completed` events and drops the `casr_tool_call`/`casr_tool_result` fields. casr reads a migrated thread back with its tool calls and results as text.
+
+If `codex` isn't on PATH, the command fails, Codex doesn't report the thread as `migrated` or `already_paginated`, or it takes more than 60 seconds, the conversion still succeeds. You get a warning with the command to run yourself.
 
 **Reading Codex sessions.** When Codex is the source, `session_meta` gives the ID and workspace, and `response_item` lines become messages (`function_call_output`/`custom_tool_call_output` become tool-role messages). `event_msg/user_message` lines are de-duplicated against the mirrored `response_item`, `agent_message` lines are skipped, and `agent_reasoning` becomes an assistant message authored `reasoning`. A `compacted` line replaces everything read so far with its `replacement_history`, so the converted session holds what Codex actually had in context, not the full archive.
 
@@ -1257,6 +1275,10 @@ The message lists every valid alias. For example, `codex` and `cod` both work, b
 ### Codex says "No saved session found with ID"
 
 casr couldn't register the session in Codex's thread index. Look for a warning like `Codex thread index (~/.codex/state_*.sqlite) not found` or `Could not register the session in the Codex thread index`. Run Codex once so it creates its state database, then convert again. Each conversion makes a new session, so this is safe to repeat.
+
+### Codex can't rewind or edit a prompt: `thread/revert only supports paginated threads`
+
+The thread is in Codex's legacy history format. Either casr couldn't migrate it (the conversion warned you), or it was converted by an older casr. Run `codex migrate-rollouts --thread <id> --apply` (without `--apply` it only reports), then reopen the thread. See [Paginated history](#paginated-history).
 
 ### Claude Code says the session doesn't exist
 

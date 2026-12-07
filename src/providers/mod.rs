@@ -111,4 +111,11 @@ pub trait Provider: Send + Sync {
     fn render_harness_context(&self, context: &HarnessContext) -> String {
         context.plain_text()
     }
+
+    /// Hand a written session over to the tool, once read-back verification
+    /// has passed, for anything the tool does to sessions it did not write
+    /// itself. Returns non-fatal warnings. The default does nothing.
+    fn finish_write(&self, _written: &WrittenSession) -> Vec<String> {
+        Vec::new()
+    }
 }
