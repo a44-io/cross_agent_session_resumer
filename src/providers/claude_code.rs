@@ -18,7 +18,13 @@
 //! `!` commands and their output, `<system-reminder>`s, skill bodies, slash
 //! commands. A session headed to another tool gets them translated
 //! (`translate_harness_records`); one written back to Claude Code keeps them.
+//!
+//! Entries form a tree through `parentUuid`. A rewind, or a
+//! `claude --fork-session` resumed from an earlier message, leaves the
+//! abandoned branch in the file beside the live one. The reader keeps the
+//! live branch (see [`RecordTree`]).
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
@@ -201,12 +207,11 @@ impl Provider for ClaudeCode {
         let mut ai_title: Option<String> = None;
         let mut summary_title: Option<String> = None;
         let mut away_summary: Option<String> = None;
-        let mut started_at: Option<i64> = None;
-        let mut ended_at: Option<i64> = None;
-        let mut model_counts: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
 
         let mut messages: Vec<CanonicalMessage> = Vec::new();
+        // Each message's place in the record tree, in step with `messages`.
+        let mut message_nodes: Vec<Option<usize>> = Vec::new();
+        let mut tree = RecordTree::default();
         let mut line_num: usize = 0;
         let mut skipped: usize = 0;
 
@@ -265,6 +270,7 @@ impl Provider for ClaudeCode {
 
             // Filter: only extract user/assistant conversational messages.
             let entry_type = entry.get("type").and_then(|v| v.as_str());
+            let node = tree.record(&entry, entry_type);
 
             // Capture the provider-native session name from title-metadata
             // entries (kept even though they are non-conversational).
@@ -337,22 +343,13 @@ impl Provider for ClaudeCode {
                 .or_else(|| entry.pointer("/message/timestamp"));
             let timestamp = ts_value.and_then(parse_timestamp);
 
-            // Track start/end times.
-            if let Some(ts) = timestamp {
-                started_at = Some(started_at.map_or(ts, |s: i64| s.min(ts)));
-                ended_at = Some(ended_at.map_or(ts, |e: i64| e.max(ts)));
-            }
-
             // Extract model name (author).
             let model = entry
                 .pointer("/message/model")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            if let Some(ref m) = model {
-                *model_counts.entry(m.clone()).or_insert(0) += 1;
-            }
 
-            messages.push(CanonicalMessage {
+            let message = CanonicalMessage {
                 idx: 0, // Re-indexed below.
                 role,
                 content,
@@ -361,10 +358,34 @@ impl Provider for ClaudeCode {
                 tool_calls,
                 tool_results,
                 extra: entry,
-            });
+            };
+            if let Some(index) = node
+                && is_typed_prompt(&message)
+            {
+                tree.mark_typed_prompt(index);
+            }
+            message_nodes.push(node);
+            messages.push(message);
         }
 
+        let abandoned = tree.abandoned();
+        let read_count = messages.len();
+        let mut nodes = message_nodes.into_iter();
+        messages.retain(|_| !nodes.next().flatten().is_some_and(|index| abandoned[index]));
+        if messages.len() < read_count {
+            info!(
+                left_out = read_count - messages.len(),
+                "left out messages on branches abandoned by a rewind or fork"
+            );
+        }
         reindex_messages(&mut messages);
+
+        let started_at = messages.iter().filter_map(|m| m.timestamp).min();
+        let ended_at = messages.iter().filter_map(|m| m.timestamp).max();
+        let mut model_counts: HashMap<&str, usize> = HashMap::new();
+        for model in messages.iter().filter_map(|m| m.author.as_deref()) {
+            *model_counts.entry(model).or_insert(0) += 1;
+        }
 
         // Derive session ID from filename if not found in content.
         let session_id = session_id.unwrap_or_else(|| {
@@ -395,7 +416,7 @@ impl Provider for ClaudeCode {
         let model_name = model_counts
             .into_iter()
             .max_by_key(|(_, count)| *count)
-            .map(|(name, _)| name);
+            .map(|(name, _)| name.to_string());
 
         // Build metadata.
         let mut metadata = serde_json::Map::new();
@@ -760,6 +781,171 @@ fn is_harness_chrome(content: &str) -> bool {
     ]
     .iter()
     .any(|tag| t.starts_with(tag))
+}
+
+// ---------------------------------------------------------------------------
+// Rewound and forked branches
+// ---------------------------------------------------------------------------
+
+/// Openers of user records Claude Code writes for the person, beyond
+/// [`is_harness_chrome`]: `!` commands and their output, local command
+/// output, background-task notices and interrupt markers.
+const RECORDED_INPUT_OPENERS: [&str; 6] = [
+    "<bash-input>",
+    "<bash-stdout>",
+    "<bash-stderr>",
+    "<local-command-",
+    TASK_NOTIFICATION_OPENER,
+    "[Request interrupted by user",
+];
+
+/// Something the person typed: plain user text that is not harness chrome,
+/// a command record, a compaction summary or an interrupt marker.
+fn is_typed_prompt(msg: &CanonicalMessage) -> bool {
+    let flagged = |key: &str| msg.extra.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+    let text = msg.content.trim_start();
+    is_plain_user_record(msg)
+        && !flagged("isMeta")
+        && !flagged("isCompactSummary")
+        && !is_harness_chrome(text)
+        && !RECORDED_INPUT_OPENERS
+            .iter()
+            .any(|opener| text.starts_with(opener))
+}
+
+/// The tree a Claude Code session file forms: each entry names its parent in
+/// `parentUuid`, or in `logicalParentUuid` across a compaction.
+///
+/// Rewinding to an earlier message, or resuming an earlier message with
+/// `claude --fork-session`, starts a new branch there and leaves the old one
+/// in the file. Read in file order, the old branch would replay as if it
+/// were still part of the conversation, and the question asked again would
+/// appear twice.
+#[derive(Default)]
+struct RecordTree {
+    nodes: Vec<RecordNode>,
+    by_uuid: HashMap<String, usize>,
+    /// The latest user or assistant entry, where the live branch ends.
+    leaf: Option<usize>,
+}
+
+struct RecordNode {
+    /// Always an earlier node: a parent the file has not shown yet is unknown.
+    parent: Option<usize>,
+    /// A user entry other than a tool result: the conversation picked up
+    /// here with the person's own input.
+    user_input: bool,
+    typed_prompt: bool,
+}
+
+impl RecordTree {
+    /// Add an entry in file order. Returns its node, or `None` for an entry
+    /// outside the main conversation: one without a `uuid`, a subagent's
+    /// (`isSidechain`) or a repeated `uuid`.
+    fn record(&mut self, entry: &serde_json::Value, entry_type: Option<&str>) -> Option<usize> {
+        let uuid = entry.get("uuid").and_then(serde_json::Value::as_str)?;
+        if entry
+            .get("isSidechain")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || self.by_uuid.contains_key(uuid)
+        {
+            return None;
+        }
+
+        let link = |key: &str| {
+            entry
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .and_then(|parent| self.by_uuid.get(parent).copied())
+        };
+        let is_away_summary = entry_type == Some("system")
+            && entry.get("subtype").and_then(serde_json::Value::as_str) == Some("away_summary");
+        // An away summary sometimes names a parent from before the latest
+        // exchange, though it summarizes that exchange and the conversation
+        // carries on after it. It belongs after the entry written before it.
+        let parent = if is_away_summary && !self.nodes.is_empty() {
+            Some(self.nodes.len() - 1)
+        } else {
+            link("parentUuid").or_else(|| link("logicalParentUuid"))
+        };
+
+        let is_user = entry_type == Some("user");
+        let is_tool_result = entry
+            .pointer("/message/content")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
+                })
+            });
+
+        let index = self.nodes.len();
+        self.nodes.push(RecordNode {
+            parent,
+            user_input: is_user && !is_tool_result,
+            typed_prompt: false,
+        });
+        self.by_uuid.insert(uuid.to_string(), index);
+        if is_user || entry_type == Some("assistant") {
+            self.leaf = Some(index);
+        }
+        Some(index)
+    }
+
+    fn mark_typed_prompt(&mut self, index: usize) {
+        self.nodes[index].typed_prompt = true;
+    }
+
+    /// Which nodes lie on abandoned branches.
+    ///
+    /// The live branch runs from the latest message back to the root. A side
+    /// branch off it is abandoned when it holds a typed prompt and the live
+    /// branch picks up at the same point with the person's own input: they
+    /// went back and asked again. Every other side branch stays, because
+    /// branching is routine: parallel tool calls branch, and so do records
+    /// Claude Code links loosely. A compaction names the end of its
+    /// preserved messages as its parent, not the last message before it.
+    fn abandoned(&self) -> Vec<bool> {
+        let count = self.nodes.len();
+        let mut abandoned = vec![false; count];
+        let Some(leaf) = self.leaf else {
+            return abandoned;
+        };
+
+        let mut on_path = vec![false; count];
+        let mut live_child: Vec<Option<usize>> = vec![None; count];
+        on_path[leaf] = true;
+        let mut current = leaf;
+        while let Some(parent) = self.nodes[current].parent {
+            on_path[parent] = true;
+            live_child[parent] = Some(current);
+            current = parent;
+        }
+
+        // Parents come before their children, so one pass from the end
+        // gathers whether each subtree holds a typed prompt.
+        let mut holds_prompt: Vec<bool> = self.nodes.iter().map(|n| n.typed_prompt).collect();
+        for index in (0..count).rev() {
+            if holds_prompt[index]
+                && let Some(parent) = self.nodes[index].parent
+            {
+                holds_prompt[parent] = true;
+            }
+        }
+
+        for index in 0..count {
+            let Some(parent) = self.nodes[index].parent else {
+                continue;
+            };
+            abandoned[index] = abandoned[parent]
+                || (on_path[parent]
+                    && !on_path[index]
+                    && holds_prompt[index]
+                    && live_child[parent].is_some_and(|live| self.nodes[live].user_input));
+        }
+        abandoned
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1456,6 +1642,218 @@ not json at all
     fn reader_empty_file_returns_empty_session() {
         let session = read_cc_jsonl("");
         assert_eq!(session.messages.len(), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Rewound and forked branches
+    // -----------------------------------------------------------------------
+
+    fn tree_entry(
+        kind: &str,
+        uuid: &str,
+        parent: Option<&str>,
+        content: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "type": kind,
+            "sessionId": "tree",
+            "uuid": uuid,
+            "parentUuid": parent,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "message": {"role": kind, "content": content},
+        })
+    }
+
+    fn tree_user(uuid: &str, parent: Option<&str>, text: &str) -> serde_json::Value {
+        tree_entry("user", uuid, parent, serde_json::json!(text))
+    }
+
+    fn tree_assistant(uuid: &str, parent: Option<&str>, text: &str) -> serde_json::Value {
+        tree_entry(
+            "assistant",
+            uuid,
+            parent,
+            serde_json::json!([{"type": "text", "text": text}]),
+        )
+    }
+
+    fn tree_system(uuid: &str, parent: Option<&str>, subtype: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "system",
+            "subtype": subtype,
+            "uuid": uuid,
+            "parentUuid": parent,
+            "content": "",
+            "timestamp": "2026-01-01T00:00:00Z",
+        })
+    }
+
+    fn with_flag(mut entry: serde_json::Value, key: &str) -> serde_json::Value {
+        entry[key] = serde_json::Value::Bool(true);
+        entry
+    }
+
+    fn read_tree(entries: &[serde_json::Value]) -> Vec<String> {
+        let jsonl: Vec<String> = entries.iter().map(ToString::to_string).collect();
+        read_cc_jsonl(&jsonl.join("\n"))
+            .messages
+            .into_iter()
+            .map(|m| m.content)
+            .collect()
+    }
+
+    #[test]
+    fn branches_a_rewind_leaves_out_the_abandoned_branch() {
+        let contents = read_tree(&[
+            // A forked file can start below a parent it did not copy.
+            tree_user("u1", Some("not-in-this-file"), "First question"),
+            tree_assistant("a1", Some("u1"), "First answer"),
+            tree_system("s1", Some("a1"), "turn_duration"),
+            tree_user("u2", Some("s1"), "Same question"),
+            tree_assistant("a2", Some("u2"), "Old answer"),
+            tree_user("u3", Some("s1"), "Same question"),
+            tree_assistant("a3", Some("u3"), "New answer"),
+        ]);
+        assert_eq!(
+            contents,
+            [
+                "First question",
+                "First answer",
+                "Same question",
+                "New answer"
+            ]
+        );
+    }
+
+    #[test]
+    fn branches_from_parallel_tool_calls_are_kept() {
+        let tool_use = |id: &str| serde_json::json!([{"type": "tool_use", "id": id, "name": "Read", "input": {}}]);
+        let tool_result = |id: &str| serde_json::json!([{"type": "tool_result", "tool_use_id": id, "content": "ok"}]);
+        let jsonl: Vec<String> = [
+            tree_user("u1", None, "Read both files"),
+            tree_entry("assistant", "a1", Some("u1"), tool_use("t1")),
+            tree_entry("assistant", "a2", Some("a1"), tool_use("t2")),
+            tree_entry("user", "r1", Some("a1"), tool_result("t1")),
+            tree_entry("user", "r2", Some("a2"), tool_result("t2")),
+            tree_assistant("a3", Some("r2"), "Both read"),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let session = read_cc_jsonl(&jsonl.join("\n"));
+        assert_eq!(session.messages.len(), 6);
+        let result_ids: Vec<&str> = session
+            .messages
+            .iter()
+            .flat_map(|m| &m.tool_results)
+            .map(|r| r.call_id.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(result_ids, ["t1", "t2"]);
+    }
+
+    #[test]
+    fn branches_a_dead_end_shell_command_is_kept() {
+        let contents = read_tree(&[
+            tree_user("u1", None, "Question"),
+            tree_assistant("a1", Some("u1"), "Answer"),
+            tree_user("b1", Some("a1"), "<bash-input>pwd</bash-input>"),
+            tree_user(
+                "b2",
+                Some("b1"),
+                "<bash-stdout>/tmp</bash-stdout><bash-stderr></bash-stderr>",
+            ),
+            tree_user("b3", Some("b2"), "[Request interrupted by user]"),
+            with_flag(
+                tree_user(
+                    "c1",
+                    Some("a1"),
+                    "<local-command-caveat>Caveat</local-command-caveat>",
+                ),
+                "isMeta",
+            ),
+            tree_user("u2", Some("c1"), "Next question"),
+            tree_assistant("a2", Some("u2"), "Next answer"),
+        ]);
+        assert_eq!(contents.len(), 8);
+        assert!(contents.contains(&"<bash-input>pwd</bash-input>".to_string()));
+    }
+
+    #[test]
+    fn branches_a_compaction_keeps_the_exchange_after_its_preserved_messages() {
+        let mut boundary = tree_system("cb", None, "compact_boundary");
+        boundary["logicalParentUuid"] = serde_json::json!("a1");
+        let contents = read_tree(&[
+            tree_user("u1", None, "Question"),
+            tree_assistant("a1", Some("u1"), "Answer"),
+            tree_user("u2", Some("a1"), "Side question"),
+            tree_assistant("a2", Some("u2"), "Side answer"),
+            boundary,
+            with_flag(
+                tree_user("cs", Some("cb"), "This session is being continued"),
+                "isCompactSummary",
+            ),
+            tree_user("u3", Some("cs"), "Carry on"),
+            tree_assistant("a3", Some("u3"), "Carrying on"),
+        ]);
+        assert!(contents.contains(&"Side question".to_string()));
+        assert!(contents.contains(&"Side answer".to_string()));
+        assert_eq!(contents.len(), 7);
+    }
+
+    #[test]
+    fn branches_an_away_summary_follows_the_entry_written_before_it() {
+        let contents = read_tree(&[
+            tree_user("u1", None, "Question"),
+            tree_assistant("a1", Some("u1"), "Answer"),
+            tree_system("s1", Some("a1"), "turn_duration"),
+            // Sent, pulled back before any reply, then sent again.
+            tree_user("u2", Some("s1"), "Pick a name"),
+            tree_user("u3", Some("s1"), "Pick a name"),
+            tree_assistant("a3", Some("u3"), "Open questions: name, path"),
+            // Names the turn before the exchange it summarizes.
+            tree_system("aw", Some("s1"), "away_summary"),
+            tree_user("u4", Some("aw"), "Name X, path Y"),
+            tree_assistant("a4", Some("u4"), "Thanks"),
+        ]);
+        assert_eq!(
+            contents,
+            [
+                "Question",
+                "Answer",
+                "Pick a name",
+                "Open questions: name, path",
+                "Name X, path Y",
+                "Thanks"
+            ]
+        );
+    }
+
+    #[test]
+    fn branches_subagent_entries_do_not_end_the_live_branch() {
+        let contents = read_tree(&[
+            tree_user("u1", None, "Question"),
+            tree_assistant("a1", Some("u1"), "Answer"),
+            tree_user("u2", Some("a1"), "Again"),
+            tree_assistant("a2", Some("u2"), "Old"),
+            tree_user("u3", Some("a1"), "Again"),
+            tree_assistant("a3", Some("u3"), "New"),
+            with_flag(tree_user("sc1", None, "Subagent task"), "isSidechain"),
+            with_flag(
+                tree_assistant("sc2", Some("sc1"), "Subagent result"),
+                "isSidechain",
+            ),
+        ]);
+        assert_eq!(
+            contents,
+            [
+                "Question",
+                "Answer",
+                "Again",
+                "New",
+                "Subagent task",
+                "Subagent result"
+            ]
+        );
     }
 
     // -----------------------------------------------------------------------

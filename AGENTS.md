@@ -358,6 +358,7 @@ Colors are automatically disabled when stderr is not a TTY (e.g., piped to file)
 - **Timestamp normalization:** Accept ISO-8601, epoch seconds, and epoch milliseconds; canonicalize to epoch millis internally.
 - **Workspace handling:** Prefer explicit workspace fields, then heuristic extraction. Never invent ungrounded paths. When a session moved between folders, use the latest one.
 - **Harness records:** Agents record notes for their own model as user messages (Claude Code: `!` command caveats and output, `<system-reminder>`s, skill bodies, slash-command echoes). The source provider translates them into `HarnessContext` in `translate_harness_records`; the target renders that natively in `render_harness_context` (plain text by default). Same-provider conversions keep them untouched.
+- **Branches:** A Claude Code session file is a tree (`parentUuid`, or `logicalParentUuid` across a compaction). A rewind or `--fork-session` leaves the abandoned branch in the file; the reader keeps the live branch (`RecordTree` in `claude_code.rs`). Branching is also routine (parallel tool calls, interrupted `!` commands, compactions), so only branches the user rewound past are dropped.
 - **Tests:** Prefer targeted tests in `src/providers/*.rs`, `src/model.rs`, and `src/pipeline.rs`.
   - `cargo test providers`
   - `cargo test model`
