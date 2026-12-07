@@ -181,7 +181,8 @@ impl Provider for ClaudeCode {
             .with_context(|| format!("failed to open {}", path.display()))?;
         let reader = BufReader::new(file);
 
-        // Session-level metadata extracted from the first relevant entry.
+        // Session-level metadata. The session ID and version come from the
+        // first entry that has them; the workspace and branch from the latest.
         let mut session_id: Option<String> = None;
         let mut workspace: Option<PathBuf> = None;
         let mut git_branch: Option<String> = None;
@@ -235,13 +236,17 @@ impl Provider for ClaudeCode {
             {
                 session_id = Some(sid.to_string());
             }
-            if workspace.is_none()
-                && let Some(cwd) = entry.get("cwd").and_then(|v| v.as_str())
+            // The latest `cwd` wins: `/cd` moves a session mid-conversation,
+            // and Claude Code then files the session under the new folder's
+            // project directory. Resuming elsewhere should continue there too.
+            // The branch belongs to the folder it was recorded in.
+            if let Some(cwd) = entry.get("cwd").and_then(|v| v.as_str())
+                && workspace.as_deref() != Some(Path::new(cwd))
             {
                 workspace = Some(PathBuf::from(cwd));
+                git_branch = None;
             }
-            if git_branch.is_none()
-                && let Some(gb) = entry.get("gitBranch").and_then(|v| v.as_str())
+            if let Some(gb) = entry.get("gitBranch").and_then(|v| v.as_str())
                 && gb != "HEAD"
             {
                 git_branch = Some(gb.to_string());
@@ -1015,6 +1020,34 @@ not json at all
 {"type":"assistant","sessionId":"s8","message":{"role":"assistant","content":"Hello"},"uuid":"u2","timestamp":"2026-01-01T00:00:01Z"}"#,
         );
         assert_eq!(session.metadata["gitBranch"].as_str(), Some("feature/foo"));
+    }
+
+    #[test]
+    fn reader_workspace_and_branch_follow_the_latest_cwd() {
+        let session = read_cc_jsonl(
+            r#"{"type":"user","sessionId":"cd1","cwd":"/home/u/dev","message":{"role":"user","content":"Hi"},"uuid":"u1","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"assistant","sessionId":"cd1","cwd":"/home/u/dev","message":{"role":"assistant","content":"Hello"},"uuid":"u2","timestamp":"2026-01-01T00:00:01Z"}
+{"type":"user","sessionId":"cd1","cwd":"/home/u/dev/app","gitBranch":"main","message":{"role":"user","content":"Now here"},"uuid":"u3","timestamp":"2026-01-01T00:00:02Z"}
+{"type":"assistant","sessionId":"cd1","cwd":"/home/u/dev/app","gitBranch":"main","message":{"role":"assistant","content":"OK"},"uuid":"u4","timestamp":"2026-01-01T00:00:03Z"}"#,
+        );
+        assert_eq!(
+            session.workspace,
+            Some(std::path::PathBuf::from("/home/u/dev/app"))
+        );
+        assert_eq!(session.metadata["gitBranch"].as_str(), Some("main"));
+    }
+
+    #[test]
+    fn reader_branch_is_dropped_when_moving_out_of_a_repo() {
+        let session = read_cc_jsonl(
+            r#"{"type":"user","sessionId":"cd2","cwd":"/home/u/repo","gitBranch":"feature/x","message":{"role":"user","content":"Hi"},"uuid":"u1","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"user","sessionId":"cd2","cwd":"/home/u/notes","message":{"role":"user","content":"Moved"},"uuid":"u2","timestamp":"2026-01-01T00:00:01Z"}"#,
+        );
+        assert_eq!(
+            session.workspace,
+            Some(std::path::PathBuf::from("/home/u/notes"))
+        );
+        assert!(session.metadata.get("gitBranch").is_none());
     }
 
     #[test]
