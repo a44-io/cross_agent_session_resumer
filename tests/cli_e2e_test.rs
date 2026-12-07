@@ -780,6 +780,113 @@ fn cli_resume_cc_to_codex_writes_each_tool_output_once() {
     );
 }
 
+/// Claude Code harness records that must not reach another tool verbatim.
+const CLAUDE_HARNESS_CHROME: [&str; 7] = [
+    "<local-command-caveat>",
+    "<bash-input>",
+    "<bash-stdout>",
+    "<system-reminder>",
+    "<command-name>",
+    "Base directory for this skill",
+    "Claude in Chrome",
+];
+
+#[test]
+fn cli_resume_cc_to_codex_translates_harness_records() {
+    let tmp = TempDir::new().unwrap();
+    let session_id = setup_cc_fixture(&tmp, "cc_harness_records");
+
+    casr_cmd(&tmp)
+        .args(["resume", "cod", &session_id])
+        .assert()
+        .success();
+
+    let rollout = walkdir::WalkDir::new(tmp.path().join("codex/sessions"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|e| e.file_type().is_file())
+        .expect("Codex rollout should be written");
+    let content = std::fs::read_to_string(rollout.path()).unwrap();
+    for chrome in CLAUDE_HARNESS_CHROME {
+        assert!(
+            !content.contains(chrome),
+            "rollout still carries {chrome:?}"
+        );
+    }
+
+    let entries: Vec<serde_json::Value> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    // Codex resumes in the folder the session moved to, and loads its AGENTS.md.
+    assert_eq!(entries[0]["payload"]["cwd"], "/data/projects/start/tool");
+
+    // The UI transcript lists only what the user typed.
+    let prompts: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["type"] == "event_msg" && e["payload"]["type"] == "user_message")
+        .map(|e| e["payload"]["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        prompts,
+        [
+            "Why did the hook block that command?",
+            "/review the parser changes",
+            "Looks good. What should we rename?",
+        ]
+    );
+
+    // The model sees the `!` command, the folder change and the notification
+    // as Codex's own context records.
+    let model_user_texts: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["type"] == "response_item" && e["payload"]["role"] == "user")
+        .map(|e| e["payload"]["content"][0]["text"].as_str().unwrap())
+        .collect();
+    for opener in [
+        "<user_shell_command>",
+        "<environment_context>",
+        "<codex_internal_context",
+    ] {
+        assert_eq!(
+            model_user_texts
+                .iter()
+                .filter(|text| text.starts_with(opener))
+                .count(),
+            1,
+            "expected one {opener} record"
+        );
+    }
+    assert_eq!(model_user_texts.len(), 6);
+}
+
+#[test]
+fn cli_resume_cc_to_gemini_renders_harness_records_as_plain_text() {
+    let tmp = TempDir::new().unwrap();
+    let session_id = setup_cc_fixture(&tmp, "cc_harness_records");
+
+    let output = casr_cmd(&tmp)
+        .args(["--json", "resume", "gmi", &session_id])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let written = walkdir::WalkDir::new(tmp.path().join("gemini"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "json"))
+        .expect("Gemini session should be written");
+    let content = std::fs::read_to_string(written.path()).unwrap();
+    for chrome in CLAUDE_HARNESS_CHROME {
+        assert!(
+            !content.contains(chrome),
+            "session still carries {chrome:?}"
+        );
+    }
+    assert!(content.contains("The user ran a shell command themselves (not a request)"));
+    assert!(content.contains("Working directory: /data/projects/start/tool"));
+}
+
 #[test]
 fn cli_resume_json_output_is_valid() {
     let tmp = TempDir::new().unwrap();

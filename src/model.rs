@@ -99,6 +99,43 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
+/// Something a coding agent's harness recorded for its model rather than as
+/// conversation. A source provider translates its own records into these
+/// ([`crate::providers::Provider::translate_harness_records`]), and the
+/// target renders them in its native form
+/// ([`crate::providers::Provider::render_harness_context`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessContext {
+    /// A shell command the user ran themselves, outside the conversation.
+    ShellCommand { command: String, output: String },
+    /// The working directory the session continues in from this point on.
+    WorkingDirectory(PathBuf),
+    /// An event the harness reported to the model, such as a background task
+    /// finishing or a message from another session.
+    Notice(String),
+}
+
+impl HarnessContext {
+    /// Plain-text rendering, for targets without a native form.
+    #[must_use]
+    pub fn plain_text(&self) -> String {
+        match self {
+            Self::ShellCommand { command, output } => {
+                let mut text = format!(
+                    "The user ran a shell command themselves (not a request):\n$ {command}"
+                );
+                if !output.is_empty() {
+                    text.push('\n');
+                    text.push_str(output);
+                }
+                text
+            }
+            Self::WorkingDirectory(path) => format!("Working directory: {}", path.display()),
+            Self::Notice(text) => text.clone(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Helpers — ported/adapted from CASS connectors/mod.rs
 // ---------------------------------------------------------------------------

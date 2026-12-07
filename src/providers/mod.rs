@@ -26,7 +26,7 @@ pub mod vibe;
 use std::path::{Path, PathBuf};
 
 use crate::discovery::DetectionResult;
-use crate::model::CanonicalSession;
+use crate::model::{CanonicalSession, HarnessContext};
 
 /// Options controlling how a session is written to disk.
 #[derive(Debug, Clone)]
@@ -95,5 +95,20 @@ pub trait Provider: Send + Sync {
     /// tells the caller to fall back to directory walking + `read_session`.
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
         None
+    }
+
+    /// Rewrite this provider's own harness records in a session read from it
+    /// and headed to another provider, `target`: render what the
+    /// conversation depends on with `target`'s
+    /// [`Provider::render_harness_context`] and drop the rest. Replayed
+    /// verbatim, these records show up in the target as things the user
+    /// typed. The default leaves the session unchanged.
+    fn translate_harness_records(&self, _session: &mut CanonicalSession, _target: &dyn Provider) {}
+
+    /// Render context another provider's harness recorded, as the text of a
+    /// user message in this provider's native form. The default is plain
+    /// text.
+    fn render_harness_context(&self, context: &HarnessContext) -> String {
+        context.plain_text()
     }
 }

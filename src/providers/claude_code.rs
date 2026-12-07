@@ -13,8 +13,14 @@
 //! - `message.role` / `message.content` / `message.model`
 //! - Top-level `cwd`, `sessionId`, `version`, `gitBranch`, `timestamp`
 //! - `message.content` may be a string or array of content blocks.
+//!
+//! Claude Code also records harness notes for its model as user entries:
+//! `!` commands and their output, `<system-reminder>`s, skill bodies, slash
+//! commands. A session headed to another tool gets them translated
+//! (`translate_harness_records`); one written back to Claude Code keeps them.
 
 use std::io::{BufRead, BufReader};
+use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -22,8 +28,8 @@ use tracing::{debug, info, trace, warn};
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, normalize_role,
-    parse_timestamp, reindex_messages, truncate_title,
+    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
+    normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
@@ -537,6 +543,17 @@ impl Provider for ClaudeCode {
     fn resume_command(&self, session_id: &str) -> String {
         format!("claude --resume {session_id}")
     }
+
+    fn translate_harness_records(&self, session: &mut CanonicalSession, target: &dyn Provider) {
+        let before = session.messages.len();
+        translate_harness_records(session, target);
+        debug!(
+            before,
+            after = session.messages.len(),
+            target = target.slug(),
+            "translated Claude Code harness records"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -743,6 +760,230 @@ fn is_harness_chrome(content: &str) -> bool {
     ]
     .iter()
     .any(|tag| t.starts_with(tag))
+}
+
+// ---------------------------------------------------------------------------
+// Harness records, translated for another tool
+// ---------------------------------------------------------------------------
+
+/// Openers of `isMeta` records that report an event the conversation
+/// responds to. Every other `isMeta` record (the `!` command caveat,
+/// `<system-reminder>` steering, skill bodies, injected tool docs) is
+/// dropped, as Codex's own importer drops them all.
+const META_NOTICE_OPENERS: [&str; 4] = [
+    TASK_NOTIFICATION_OPENER,
+    "Another Claude session sent a message:",
+    "[Cross-session idle notice]",
+    "[Image: source: ",
+];
+/// Background-task completions, which Claude Code also queues as ordinary
+/// user records.
+const TASK_NOTIFICATION_OPENER: &str = "<task-notification>";
+const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
+const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
+
+/// Rewrite Claude Code's harness records for a session headed to `target`.
+///
+/// - A `!` command (`<bash-input>`, plus the `<bash-stdout>`/`<bash-stderr>`
+///   record after it) becomes one [`HarnessContext::ShellCommand`].
+/// - A folder change (`/cd`), seen as a new `cwd` on the records, becomes a
+///   [`HarnessContext::WorkingDirectory`] ahead of the first message recorded
+///   in the new folder. The starting folder is not restated: the context
+///   budget pins the first message as the task.
+/// - Background-task notifications, messages from other sessions and notes
+///   naming an attached image become [`HarnessContext::Notice`]s.
+/// - A slash command becomes the line the user typed (`/name args`). A local
+///   one, answered with `<local-command-stdout>`, is dropped with its output.
+/// - `<system-reminder>` blocks are stripped from what the user typed.
+/// - Every other `isMeta` record and the `!` command caveat are dropped.
+fn translate_harness_records(session: &mut CanonicalSession, target: &dyn Provider) {
+    let mut records = std::mem::take(&mut session.messages).into_iter().peekable();
+    let mut messages = Vec::with_capacity(records.len());
+    let mut cwd: Option<String> = None;
+
+    while let Some(mut msg) = records.next() {
+        if is_plain_user_record(&msg) {
+            match translate_user_record(&msg, &mut records, target) {
+                UserRecord::Keep => {}
+                UserRecord::Rewrite(content) => {
+                    msg.content = content;
+                    // The raw `message` no longer describes this record, and
+                    // writers that replay `extra` would carry it along.
+                    if let Some(raw) = msg.extra.as_object_mut() {
+                        raw.remove("message");
+                    }
+                }
+                UserRecord::Drop => continue,
+            }
+        }
+
+        if let Some(record_cwd) = msg.extra.get("cwd").and_then(serde_json::Value::as_str)
+            && cwd.as_deref() != Some(record_cwd)
+        {
+            if cwd.is_some() {
+                let moved = HarnessContext::WorkingDirectory(PathBuf::from(record_cwd));
+                messages.push(harness_context_message(
+                    target.render_harness_context(&moved),
+                    msg.timestamp,
+                ));
+            }
+            cwd = Some(record_cwd.to_string());
+        }
+        messages.push(msg);
+    }
+
+    reindex_messages(&mut messages);
+    session.messages = messages;
+}
+
+/// What a Claude Code user record becomes for another tool.
+enum UserRecord {
+    Keep,
+    Rewrite(String),
+    Drop,
+}
+
+/// A user record that carries text only, no tool payloads.
+fn is_plain_user_record(msg: &CanonicalMessage) -> bool {
+    msg.role == MessageRole::User && msg.tool_calls.is_empty() && msg.tool_results.is_empty()
+}
+
+/// Translate one plain user record. May consume the record after it: a `!`
+/// command's output, or a local slash command's output.
+fn translate_user_record(
+    msg: &CanonicalMessage,
+    rest: &mut Peekable<impl Iterator<Item = CanonicalMessage>>,
+    target: &dyn Provider,
+) -> UserRecord {
+    let text = msg.content.trim();
+    let is_meta = msg.extra.get("isMeta").and_then(serde_json::Value::as_bool) == Some(true);
+
+    if text.starts_with("<bash-input>")
+        && let Some(command) = tag_body(text, "bash-input")
+    {
+        let output = rest
+            .next_if(|next| record_starts_with(next, "<bash-stdout>"))
+            .map(|next| shell_output(&next.content))
+            .unwrap_or_default();
+        let command = HarnessContext::ShellCommand {
+            command: command.to_string(),
+            output,
+        };
+        return UserRecord::Rewrite(target.render_harness_context(&command));
+    }
+
+    if text.starts_with("<command-") {
+        if rest
+            .next_if(|next| record_starts_with(next, "<local-command-stdout>"))
+            .is_some()
+        {
+            return UserRecord::Drop;
+        }
+        let line = slash_command_line(text);
+        return if line.is_empty() {
+            UserRecord::Drop
+        } else {
+            UserRecord::Rewrite(line)
+        };
+    }
+
+    if text.starts_with("<local-command-") {
+        return UserRecord::Drop;
+    }
+
+    let is_notice = if is_meta {
+        META_NOTICE_OPENERS
+            .iter()
+            .any(|opener| text.starts_with(opener))
+    } else {
+        text.starts_with(TASK_NOTIFICATION_OPENER)
+    };
+    if is_notice {
+        let notice = HarnessContext::Notice(text.to_string());
+        return UserRecord::Rewrite(target.render_harness_context(&notice));
+    }
+
+    if is_meta {
+        return UserRecord::Drop;
+    }
+
+    if !text.contains(SYSTEM_REMINDER_OPEN) {
+        return UserRecord::Keep;
+    }
+    let typed = strip_system_reminders(text);
+    if typed.is_empty() {
+        UserRecord::Drop
+    } else {
+        UserRecord::Rewrite(typed)
+    }
+}
+
+/// A plain user record whose text opens with `opener`.
+fn record_starts_with(msg: &CanonicalMessage, opener: &str) -> bool {
+    is_plain_user_record(msg) && msg.content.trim_start().starts_with(opener)
+}
+
+/// The text between the first `<tag>` and the `</tag>` after it.
+fn tag_body<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let len = text[start..].find(&close)?;
+    Some(&text[start..start + len])
+}
+
+/// A `!` command's output: stdout, then stderr.
+fn shell_output(text: &str) -> String {
+    [tag_body(text, "bash-stdout"), tag_body(text, "bash-stderr")]
+        .into_iter()
+        .flatten()
+        .map(str::trim_end)
+        .filter(|stream| !stream.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The line the user typed for a slash command: `/name args`.
+fn slash_command_line(text: &str) -> String {
+    let name = tag_body(text, "command-name")
+        .or_else(|| tag_body(text, "command-message"))
+        .unwrap_or_default()
+        .trim();
+    let args = tag_body(text, "command-args").unwrap_or_default().trim();
+    if args.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} {args}")
+    }
+}
+
+/// `text` without its `<system-reminder>` blocks.
+fn strip_system_reminders(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(SYSTEM_REMINDER_OPEN) {
+        let Some(len) = rest[start..].find(SYSTEM_REMINDER_CLOSE) else {
+            break;
+        };
+        kept.push_str(&rest[..start]);
+        rest = &rest[start + len + SYSTEM_REMINDER_CLOSE.len()..];
+    }
+    kept.push_str(rest);
+    kept.trim().to_string()
+}
+
+/// A user message carrying harness context rendered for the target.
+fn harness_context_message(content: String, timestamp: Option<i64>) -> CanonicalMessage {
+    CanonicalMessage {
+        idx: 0,
+        role: MessageRole::User,
+        content,
+        timestamp,
+        author: None,
+        tool_calls: Vec::new(),
+        tool_results: Vec::new(),
+        extra: serde_json::json!({ "synthetic": true }),
+    }
 }
 
 fn claude_session_id_hint(path: &Path) -> Option<String> {
@@ -1295,5 +1536,155 @@ not json at all
         let inner = build_inner_message(&msg, Some("claude-3-opus"), "assistant");
         // Explicit author on message should override session model name.
         assert_eq!(inner["model"], "claude-4-opus");
+    }
+
+    // -----------------------------------------------------------------------
+    // Harness record translation
+    // -----------------------------------------------------------------------
+
+    use crate::providers::codex::Codex;
+    use crate::providers::gemini::Gemini;
+
+    fn translated_fixture(target: &dyn Provider) -> crate::model::CanonicalSession {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude_code/cc_harness_records.jsonl");
+        let mut session = ClaudeCode.read_session(&path).unwrap();
+        ClaudeCode.translate_harness_records(&mut session, target);
+        session
+    }
+
+    fn contents(session: &crate::model::CanonicalSession) -> Vec<&str> {
+        session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn translation_for_codex_uses_codex_context_records() {
+        let session = translated_fixture(&Codex);
+        assert_eq!(
+            contents(&session),
+            [
+                "Why did the hook block that command?",
+                "It matched a destructive-command pattern.",
+                "<user_shell_command>\n<command>\ngit clone https://example.com/tool.git\n</command>\n<result>\nOutput:\nCloning into 'tool'...\nwarning: redirecting to https://example.com/tool.git/\n</result>\n</user_shell_command>",
+                "<environment_context>\n  <cwd>/data/projects/start/tool</cwd>\n</environment_context>",
+                "/review the parser changes",
+                "Reviewing the parser changes now.",
+                "<codex_internal_context source=\"external_agent\">\n<task-notification>\n<task-id>bg-1</task-id>\n<status>completed</status>\n<summary>Background command \"cargo test\" completed (exit code 0)</summary>\n</task-notification>\n</codex_internal_context>",
+                "Looks good. What should we rename?",
+                "Rename the tokenizer module.",
+            ]
+        );
+        let indices: Vec<usize> = session.messages.iter().map(|m| m.idx).collect();
+        assert_eq!(indices, (0..9).collect::<Vec<_>>());
+        // Rewritten records drop the raw text they no longer match; kept ones
+        // keep it.
+        assert!(session.messages[2].extra.get("message").is_none());
+        assert!(session.messages[0].extra.get("message").is_some());
+        assert_eq!(
+            session.workspace.as_deref(),
+            Some(Path::new("/data/projects/start/tool"))
+        );
+    }
+
+    #[test]
+    fn translation_for_other_targets_is_plain_text() {
+        let session = translated_fixture(&Gemini);
+        let got = contents(&session);
+        assert_eq!(got.len(), 9);
+        assert_eq!(
+            got[2],
+            "The user ran a shell command themselves (not a request):\n$ git clone https://example.com/tool.git\nCloning into 'tool'...\nwarning: redirecting to https://example.com/tool.git/"
+        );
+        assert_eq!(got[3], "Working directory: /data/projects/start/tool");
+        assert!(got[6].starts_with("<task-notification>"));
+    }
+
+    #[test]
+    fn translation_folder_notice_carries_the_next_message_timestamp() {
+        let session = translated_fixture(&Codex);
+        let notice = &session.messages[3];
+        assert_eq!(notice.role, MessageRole::User);
+        assert_eq!(notice.timestamp, session.messages[4].timestamp);
+        assert_eq!(notice.extra["synthetic"], true);
+    }
+
+    #[test]
+    fn translation_keeps_a_session_that_never_moved_unchanged() {
+        let mut session = read_cc_jsonl(
+            r#"{"type":"user","sessionId":"t1","cwd":"/p","message":{"role":"user","content":"Hi"},"uuid":"u1","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"assistant","sessionId":"t1","cwd":"/p","message":{"role":"assistant","content":[{"type":"text","text":"Hello"},{"type":"tool_use","id":"t-1","name":"Bash","input":{"command":"ls"}}]},"uuid":"a1","timestamp":"2026-01-01T00:00:01Z"}
+{"type":"user","sessionId":"t1","cwd":"/p","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t-1","content":"<system-reminder>x</system-reminder>"}]},"uuid":"u2","timestamp":"2026-01-01T00:00:02Z"}"#,
+        );
+        let original = session.clone();
+        ClaudeCode.translate_harness_records(&mut session, &Codex);
+        assert_eq!(session, original);
+    }
+
+    #[test]
+    fn translation_of_a_shell_command_without_output() {
+        let mut session = read_cc_jsonl(
+            r#"{"type":"user","sessionId":"t2","cwd":"/p","message":{"role":"user","content":"<bash-input>true</bash-input>"},"uuid":"u1","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"user","sessionId":"t2","cwd":"/p","message":{"role":"user","content":"Next question"},"uuid":"u2","timestamp":"2026-01-01T00:00:01Z"}"#,
+        );
+        ClaudeCode.translate_harness_records(&mut session, &Gemini);
+        assert_eq!(
+            contents(&session),
+            [
+                "The user ran a shell command themselves (not a request):\n$ true",
+                "Next question",
+            ]
+        );
+    }
+
+    #[test]
+    fn translation_drops_reminder_only_and_unknown_meta_records() {
+        let mut session = read_cc_jsonl(
+            r#"{"type":"user","sessionId":"t3","cwd":"/p","message":{"role":"user","content":"<system-reminder>steer</system-reminder>"},"uuid":"u1","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"user","sessionId":"t3","cwd":"/p","isMeta":true,"message":{"role":"user","content":"[Image: original 1280x4200, displayed at 785x2576.]"},"uuid":"u2","timestamp":"2026-01-01T00:00:01Z"}
+{"type":"user","sessionId":"t3","cwd":"/p","isMeta":true,"message":{"role":"user","content":"[Image: source: /tmp/shot.png]"},"uuid":"u3","timestamp":"2026-01-01T00:00:02Z"}
+{"type":"user","sessionId":"t3","cwd":"/p","message":{"role":"user","content":"Before <system-reminder>a</system-reminder>middle<system-reminder>b</system-reminder> after"},"uuid":"u4","timestamp":"2026-01-01T00:00:03Z"}"#,
+        );
+        ClaudeCode.translate_harness_records(&mut session, &Gemini);
+        assert_eq!(
+            contents(&session),
+            ["[Image: source: /tmp/shot.png]", "Before middle after"]
+        );
+    }
+
+    #[test]
+    fn translation_keeps_a_slash_command_without_local_output() {
+        let mut session = read_cc_jsonl(
+            r#"{"type":"user","sessionId":"t4","cwd":"/p","message":{"role":"user","content":"<command-name>/reload-skills</command-name>\n<command-message>reload-skills</command-message>\n<command-args></command-args>"},"uuid":"u1","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"user","sessionId":"t4","cwd":"/p","message":{"role":"user","content":"<local-command-stdout>orphan output</local-command-stdout>"},"uuid":"u2","timestamp":"2026-01-01T00:00:01Z"}
+{"type":"user","sessionId":"t4","cwd":"/p","message":{"role":"user","content":"Does it pick up new skills?"},"uuid":"u3","timestamp":"2026-01-01T00:00:02Z"}"#,
+        );
+        ClaudeCode.translate_harness_records(&mut session, &Gemini);
+        // The output belongs to the command, so both go.
+        assert_eq!(contents(&session), ["Does it pick up new skills?"]);
+
+        let mut session = read_cc_jsonl(
+            r#"{"type":"user","sessionId":"t5","cwd":"/p","message":{"role":"user","content":"<command-name>/reload-skills</command-name>\n<command-args></command-args>"},"uuid":"u1","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"user","sessionId":"t5","cwd":"/p","message":{"role":"user","content":"Does it pick up new skills?"},"uuid":"u2","timestamp":"2026-01-01T00:00:01Z"}"#,
+        );
+        ClaudeCode.translate_harness_records(&mut session, &Gemini);
+        assert_eq!(
+            contents(&session),
+            ["/reload-skills", "Does it pick up new skills?"]
+        );
+    }
+
+    #[test]
+    fn tag_body_and_reminder_stripping_handle_unclosed_tags() {
+        assert_eq!(super::tag_body("<a>x</a>", "a"), Some("x"));
+        assert_eq!(super::tag_body("<a>x", "a"), None);
+        assert_eq!(super::tag_body("x</a>", "a"), None);
+        assert_eq!(
+            super::strip_system_reminders("keep <system-reminder>unclosed"),
+            "keep <system-reminder>unclosed"
+        );
     }
 }

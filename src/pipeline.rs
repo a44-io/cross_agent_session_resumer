@@ -430,6 +430,18 @@ session unless your cwd matches the written workspace."
             }
         }
 
+        // 3c. Translate the source harness's own records for another tool.
+        //
+        // Harnesses record notes for their model alongside the conversation
+        // (Claude Code: `!` command caveats, `<system-reminder>`s, skill
+        // bodies, slash-command echoes). Replayed verbatim, the target shows
+        // them as things the user typed. Same-provider conversions keep them.
+        if resolved.provider.slug() != target_provider.slug() {
+            resolved
+                .provider
+                .translate_harness_records(&mut canonical, target_provider);
+        }
+
         // 4. Validate.
         let validation = validate_session(&canonical);
         all_warnings.extend(validation.warnings.clone());

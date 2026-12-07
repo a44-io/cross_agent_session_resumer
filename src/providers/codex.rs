@@ -17,7 +17,9 @@
 //! The writer mirrors each user prompt and assistant reply into both a
 //! `response_item` (what the model sees) and an `event_msg` (what the Codex UI
 //! shows), and writes tool calls/results as text blocks Codex can parse. See
-//! `codex_events_for_message` and `codex_response_content`.
+//! `codex_events_for_message` and `codex_response_content`. Context from
+//! another agent's harness is rendered as Codex's own context records and
+//! written for the model only (`render_codex_context`).
 //!
 //! ## Legacy JSON format
 //!
@@ -35,8 +37,8 @@ use walkdir::WalkDir;
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
-    normalize_role, parse_timestamp, reindex_messages, truncate_title,
+    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
+    flatten_content, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
@@ -374,6 +376,10 @@ impl Provider for Codex {
 
     fn resume_command(&self, session_id: &str) -> String {
         format!("codex resume {session_id}")
+    }
+
+    fn render_harness_context(&self, context: &HarnessContext) -> String {
+        render_codex_context(context)
     }
 }
 
@@ -754,6 +760,61 @@ fn register_thread_in_db(
     Ok(())
 }
 
+/// Openers of user messages Codex treats as context rather than as something
+/// the user said: the model reads them, the UI does not list them as prompts.
+/// Each [`HarnessContext`] rendering opens with one of these.
+const CODEX_CONTEXT_OPENERS: [&str; 3] = [
+    "<user_shell_command>",
+    "<environment_context>",
+    "<codex_internal_context",
+];
+
+/// `source` label on notices from another agent's harness. Codex accepts
+/// `[a-z][a-z0-9_]*`.
+const CODEX_CONTEXT_SOURCE: &str = "external_agent";
+
+fn is_codex_context_text(text: &str) -> bool {
+    let text = text.trim_start();
+    CODEX_CONTEXT_OPENERS
+        .iter()
+        .any(|opener| text.starts_with(opener))
+}
+
+/// Render another harness's context the way Codex records the same thing:
+///
+/// - a `!` command as `<user_shell_command>`, minus the exit code and
+///   duration other harnesses do not record;
+/// - a folder change as an `<environment_context>` carrying the new `<cwd>`,
+///   which Codex writes whenever a turn's folder changes;
+/// - a notice as hidden `<codex_internal_context>`.
+fn render_codex_context(context: &HarnessContext) -> String {
+    match context {
+        HarnessContext::ShellCommand { command, output } => format!(
+            "<user_shell_command>\n<command>\n{command}\n</command>\n<result>\nOutput:\n{output}\n</result>\n</user_shell_command>"
+        ),
+        HarnessContext::WorkingDirectory(path) => format!(
+            "<environment_context>\n  <cwd>{}</cwd>\n</environment_context>",
+            xml_escape(&path.to_string_lossy())
+        ),
+        HarnessContext::Notice(text) => format!(
+            "<codex_internal_context source=\"{CODEX_CONTEXT_SOURCE}\">\n{text}\n</codex_internal_context>"
+        ),
+    }
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
 /// Build the Codex JSONL event(s) for one canonical message.
 ///
 /// `msg_ts` is the event timestamp as an RFC3339 string, matching the
@@ -790,8 +851,13 @@ fn codex_events_for_message(msg: &CanonicalMessage, msg_ts: &str) -> Vec<serde_j
 
     match msg.role {
         // A user turn that only carries tool payloads is the tail of the
-        // previous assistant turn, not a prompt: it gets no UI entry.
-        MessageRole::User if msg.tool_calls.is_empty() && msg.tool_results.is_empty() => {
+        // previous assistant turn, not a prompt: it gets no UI entry. Neither
+        // does context, which Codex keeps out of the transcript.
+        MessageRole::User
+            if msg.tool_calls.is_empty()
+                && msg.tool_results.is_empty()
+                && !is_codex_context_text(&msg.content) =>
+        {
             events.push(serde_json::json!({
                 "type": "event_msg",
                 "timestamp": msg_ts,
@@ -2149,6 +2215,55 @@ not json
             json!([{"type": "input_text", "text": "Hello from user"}])
         );
         assert_eq!(events[0]["timestamp"], events[1]["timestamp"]);
+    }
+
+    fn harness_contexts() -> [crate::model::HarnessContext; 3] {
+        use crate::model::HarnessContext;
+        [
+            HarnessContext::ShellCommand {
+                command: "ls".to_string(),
+                output: "a.rs".to_string(),
+            },
+            HarnessContext::WorkingDirectory("/w/a&b".into()),
+            HarnessContext::Notice("<task-notification>done</task-notification>".to_string()),
+        ]
+    }
+
+    #[test]
+    fn harness_context_renders_as_codex_context_records() {
+        let rendered: Vec<String> = harness_contexts()
+            .iter()
+            .map(|context| Codex.render_harness_context(context))
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "<user_shell_command>\n<command>\nls\n</command>\n<result>\nOutput:\na.rs\n</result>\n</user_shell_command>",
+                "<environment_context>\n  <cwd>/w/a&amp;b</cwd>\n</environment_context>",
+                "<codex_internal_context source=\"external_agent\">\n<task-notification>done</task-notification>\n</codex_internal_context>",
+            ]
+        );
+    }
+
+    #[test]
+    fn writer_keeps_harness_context_out_of_the_ui_transcript() {
+        for context in harness_contexts() {
+            let msg = CanonicalMessage {
+                idx: 0,
+                role: MessageRole::User,
+                content: Codex.render_harness_context(&context),
+                timestamp: None,
+                author: None,
+                tool_calls: vec![],
+                tool_results: vec![],
+                extra: json!({ "synthetic": true }),
+            };
+            let events = codex_events_for_message(&msg, "2026-02-09T06:07:08.000Z");
+            assert_eq!(events.len(), 1, "{context:?} should be model-only");
+            assert_eq!(events[0]["type"], "response_item");
+            assert_eq!(events[0]["payload"]["role"], "user");
+            assert_eq!(events[0]["payload"]["content"][0]["text"], msg.content);
+        }
     }
 
     #[test]
