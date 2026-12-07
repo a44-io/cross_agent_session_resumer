@@ -1,4 +1,4 @@
-# CLAUDE.md
+# AGENTS.md
 
 Guidelines for AI coding agents working in this repository.
 
@@ -217,7 +217,7 @@ casr is a high-fidelity Rust CLI that lets users resume sessions across AI codin
 
 ### What It Does
 
-Converts AI coding assistant sessions between providers (Claude Code, Codex, Gemini CLI, Aider, Amp, ChatGPT, Cline, Cursor, OpenCode, Clawdbot, Factory, OpenClaw, Pi Agent, Vibe) so you can resume work in a different tool without losing conversation context.
+Converts AI coding assistant sessions between providers (Claude Code, Codex, Gemini CLI, Antigravity CLI, Aider, Amp, ChatGPT, Cline, Cursor, OpenCode, Clawdbot, Factory, OpenClaw, Pi Agent, Kiro CLI, Grok Build, Vibe) so you can resume work in a different tool without losing conversation context.
 
 ### Architecture
 
@@ -226,7 +226,9 @@ CLI Input
   -> Provider Detection + Session Discovery
   -> Read Native Session Format (source provider)
   -> CanonicalSession IR
+  -> Translate Source Harness Records (cross-provider only)
   -> Validation + Warnings
+  -> Context Budget (cross-provider only)
   -> Write Native Session Format (target provider)
   -> Read-back Verification
   -> Print Target Resume Command
@@ -243,26 +245,28 @@ cross_agent_session_resumer/
 │   ├── lib.rs                        # Public library entry points
 │   ├── model.rs                      # Canonical session/message types + normalization helpers
 │   ├── discovery.rs                  # Provider registry, detection, cross-provider session lookup
-│   ├── pipeline.rs                   # Detect->read->validate->write->verify orchestration
+│   ├── pipeline.rs                   # Detect->read->translate->validate->write->verify orchestration
 │   ├── error.rs                      # Actionable typed errors (thiserror)
+│   ├── responses.rs                  # Typed structs for every `--json` output
 │   └── providers/
 │       ├── mod.rs                    # Provider trait + provider wiring
-│       ├── claude_code.rs            # Claude Code reader/writer
+│       ├── claude_code.rs            # Claude Code reader/writer + harness record translation
 │       ├── codex.rs                  # Codex reader/writer
 │       ├── gemini.rs                 # Gemini CLI reader/writer
+│       ├── antigravity.rs            # Antigravity CLI reader (read/resume only)
 │       ├── aider.rs                  # Aider reader/writer
 │       ├── amp.rs                    # Amp reader/writer
-│       ├── chatgpt.rs               # ChatGPT reader/writer
+│       ├── chatgpt.rs                # ChatGPT reader/writer
 │       ├── cline.rs                  # Cline reader/writer
 │       ├── cursor.rs                 # Cursor reader/writer
-│       ├── opencode.rs              # OpenCode reader/writer
-│       ├── clawdbot.rs              # Clawdbot reader/writer
-│       ├── factory.rs               # Factory reader/writer
-│       ├── openclaw.rs              # OpenClaw reader/writer
-│       ├── pi_agent.rs             # Pi Agent reader/writer
-│       ├── kiro.rs                  # Kiro CLI reader/writer
-│       ├── grok.rs                  # Grok Build reader/writer
-│       └── vibe.rs                  # Vibe reader/writer
+│       ├── opencode.rs               # OpenCode reader/writer
+│       ├── clawdbot.rs               # Clawdbot reader/writer
+│       ├── factory.rs                # Factory reader/writer
+│       ├── openclaw.rs               # OpenClaw reader/writer
+│       ├── pi_agent.rs               # Pi Agent reader/writer
+│       ├── kiro.rs                   # Kiro CLI reader/writer
+│       ├── grok.rs                   # Grok Build reader/writer
+│       └── vibe.rs                   # Vibe reader/writer
 ├── tests/                            # Integration tests
 ├── scripts/                          # E2E and smoke test scripts
 └── docs/                             # Design docs and porting notes
@@ -276,8 +280,9 @@ cross_agent_session_resumer/
 | `src/lib.rs` | Public library entry points |
 | `src/model.rs` | Canonical session/message types + normalization helpers |
 | `src/discovery.rs` | Provider registry, detection, cross-provider session lookup |
-| `src/pipeline.rs` | Detect->read->validate->write->verify orchestration |
+| `src/pipeline.rs` | Detect->read->translate->validate->write->verify orchestration |
 | `src/error.rs` | Actionable typed errors (`thiserror`) |
+| `src/responses.rs` | Typed structs for every `--json` output |
 | `src/providers/mod.rs` | `Provider` trait + provider wiring |
 | `src/providers/claude_code.rs` | Claude Code reader/writer |
 | `src/providers/codex.rs` | Codex reader/writer |
@@ -286,7 +291,7 @@ cross_agent_session_resumer/
 
 ### Provider System
 
-- casr is built around a `Provider` trait (`detect`, `owns_session`, `read_session`, `write_session`, `resume_command`).
+- casr is built around a `Provider` trait (`detect`, `session_roots`, `owns_session`, `read_session`, `write_session`, `resume_command`), plus hooks with defaults: `list_sessions`, `translate_harness_records` (source side) and `render_harness_context` (target side).
 - Core aliases:
   - `cc` -> Claude Code
   - `cod` -> Codex
@@ -300,7 +305,7 @@ cross_agent_session_resumer/
 
 ### CLI Surface
 
-- Primary flow: `casr resume <target-alias> <session-id>`
+- Primary flow: `casr resume <target-alias> <session-id>` (shorthand: `casr -cod <session-id>`)
 - Inspection flows:
   - `casr list`
   - `casr info <session-id>`
@@ -313,6 +318,10 @@ cross_agent_session_resumer/
   - `--verbose`
   - `--trace`
   - `--enrich`
+  - `--workspace <path>` (folder to stamp into the target session)
+  - `--max-context-tokens <n>` (default 200000; 0 = unlimited)
+  - `--max-tool-output <chars>` (default 4000; 0 = unlimited)
+  - `--keep-reasoning`
 
 ### Output Modes
 
@@ -322,6 +331,7 @@ This tool has two output modes:
 - **JSON output (`--json`):** Structured machine-readable output for automation
 
 Output behavior:
+
 - **Success:** Summary of source provider, conversion result, and exact resume command
 - **Dry run:** What would be converted/written without filesystem changes
 - **Error:** Actionable message with remediation hints
@@ -346,7 +356,8 @@ Colors are automatically disabled when stderr is not a TTY (e.g., piped to file)
 - **Round-trip fidelity first:** Preserve provider-specific fields in `session.metadata` and `message.extra` whenever they do not map cleanly to canonical fields.
 - **Graceful parsing:** Malformed lines/events should be skipped with warnings when possible; only fail hard when the session is unusable.
 - **Timestamp normalization:** Accept ISO-8601, epoch seconds, and epoch milliseconds; canonicalize to epoch millis internally.
-- **Workspace handling:** Prefer explicit workspace fields, then heuristic extraction. Never invent ungrounded paths.
+- **Workspace handling:** Prefer explicit workspace fields, then heuristic extraction. Never invent ungrounded paths. When a session moved between folders, use the latest one.
+- **Harness records:** Agents record notes for their own model as user messages (Claude Code: `!` command caveats and output, `<system-reminder>`s, skill bodies, slash-command echoes). The source provider translates them into `HarnessContext` in `translate_harness_records`; the target renders that natively in `render_harness_context` (plain text by default). Same-provider conversions keep them untouched.
 - **Tests:** Prefer targeted tests in `src/providers/*.rs`, `src/model.rs`, and `src/pipeline.rs`.
   - `cargo test providers`
   - `cargo test model`
@@ -378,6 +389,7 @@ casr runs in interactive CLI loops, so latency matters:
 ### Testing Policy
 
 Every module includes inline `#[cfg(test)]` unit tests alongside the implementation. Tests must cover:
+
 - Happy path
 - Edge cases (empty input, max values, boundary conditions)
 - Error conditions
@@ -410,27 +422,36 @@ cargo test discovery
 cargo run --release -- providers
 cargo run --release -- list --limit 10
 
-cargo run --release -- cc resume <session-id> --dry-run
+cargo run --release -- resume cc <session-id> --dry-run
 # Should show planned conversion without writing files
 ```
 
 ### Test Categories
 
-| Module | Tests | Purpose |
-|--------|-------|---------|
-| `model_tests` | Canonical helpers + timestamp/content normalization | Core IR correctness |
-| `provider_reader_tests` | Claude/Codex/Gemini/Aider/Amp/ChatGPT/Cline/Cursor/OpenCode/etc. parsing fixtures | Native-to-canonical fidelity |
-| `provider_writer_tests` | Writer output + read-back compatibility | Canonical-to-native fidelity |
-| `pipeline_tests` | Detection/read/validate/write/verify orchestration | End-to-end correctness |
-| `discovery_tests` | Provider detection + session lookup | Fast and accurate ownership resolution |
-| `round_trip_tests` | Cross-provider path matrix | Conversion invariants |
-| `cli_integration_tests` | CLI UX + JSON output + error paths | User-facing behavior |
-| `e2e_script_tests` | Shell-level workflow validation | Realistic full-flow coverage |
-| `golden_output_tests` | Snapshot-based output comparison | Output format stability |
-| `fixtures_tests` | Fixture-driven provider parsing | Provider format coverage |
-| `scalability_tests` | Large session handling | Performance under load |
-| `malformed_input_tests` | Corrupt/invalid data handling | Graceful degradation |
-| `corrupted_sqlite_tests` | Broken SQLite recovery | Resilience |
+Unit tests live inline in `src/` (`cargo test --lib`). Integration suites in `tests/`:
+
+| File | Covers |
+|------|--------|
+| `cli_e2e_test.rs` | End-to-end CLI: conversions, output, error paths |
+| `pipeline_test.rs` | `ConversionPipeline` with mock error injection and real providers |
+| `roundtrip_test.rs` | Round-trip fidelity across core and extended provider paths |
+| `real_world_roundtrip_test.rs` | Round-trip matrix over sanitized real sessions |
+| `writer_test.rs` | Writers across providers |
+| `golden_output_test.rs` | Writer golden-output conformance |
+| `fixtures_test.rs` | Parsing the fixture corpus |
+| `cass_parity_test.rs` | Reader parity with CASS |
+| `discovery_test.rs` | Provider detection + session discovery |
+| `invalid_session_id_test.rs` | Invalid session ID formats in discovery |
+| `json_contract_test.rs` | Every `--json` output contract |
+| `error_paths_test.rs` | Provider read/write failures |
+| `malformed_input_test.rs` | Malformed input tolerance, all providers |
+| `corrupted_sqlite_test.rs` | Corrupted SQLite (Cursor, OpenCode) |
+| `atomic_write_test.rs` | Atomic writes for real providers |
+| `scalability_test.rs` | Discovery + reader scalability regression |
+| `trace_event_test.rs`, `verbose_trace_test.rs` | Trace events and `--verbose`/`--trace` output |
+| `grok_test.rs`, `kiro_test.rs`, `opencode_v2_test.rs` | Provider-specific integration |
+
+`test_env.rs` is a helper that serializes access to process-global environment variables, not a suite.
 
 ### Test Fixtures
 
@@ -440,44 +461,48 @@ Test fixtures are stored in `tests/fixtures/` with per-provider format samples a
 
 ### Jobs Overview
 
-| Job | Trigger | Purpose | Blocking |
-|-----|---------|---------|----------|
-| `check` | PR, push | Format, clippy, UBS, unit tests | Yes |
-| `coverage` | PR, push | Coverage thresholds | Yes |
-| `roundtrip` | PR, push | Cross-provider fidelity matrix | Yes |
-| `e2e` | PR, push | End-to-end shell conversion tests | Yes |
-| `perf-regression` | PR, push | Discovery/parse/write perf budgets | Yes |
-| `build` | PR, push | Release profile compile sanity | Yes |
+All jobs run on pushes and pull requests to `main`. Every job except `build` waits for `check`.
+
+| Job | Purpose |
+|-----|---------|
+| `check` | Format, clippy, unit tests, CASS independence guardrail |
+| `integration` | Integration tests (`cargo test --tests`) |
+| `test-report` | Full suite as a libtest JSONL report, uploaded as an artifact |
+| `coverage` | Coverage thresholds |
+| `roundtrip` | Cross-provider fidelity matrix |
+| `perf-regression` | Scalability regression + perf metrics artifact |
+| `e2e` | End-to-end shell conversion tests |
+| `build` | Release profile compile sanity |
 
 ### Check Job
 
-Runs format, clippy, UBS static analysis, and unit tests. Includes:
 - `cargo fmt --check` - Code formatting
 - `cargo clippy --all-targets -- -D warnings` - Lints (pedantic + nursery enabled)
-- UBS analysis on changed Rust files (warning-only, non-blocking)
-- `cargo nextest run` - Full test suite with JUnit XML report
+- `cargo test --lib` - Unit tests
+- CASS independence guardrail - fails if `Cargo.toml` or `Cargo.lock` references `coding_agent_session_search`
+
+UBS is not part of CI; run it locally before committing (see § UBS).
 
 ### Coverage Job
 
 Runs `cargo llvm-cov` and enforces thresholds:
+
 - **Overall:** >= 70%
 - **src/model.rs:** >= 80%
 - **src/pipeline.rs:** >= 80%
 
-Coverage is uploaded to Codecov for trend tracking.
+The lcov summary and HTML report are uploaded as a workflow artifact.
 
 ### Round-Trip Job
 
-Runs the cross-provider matrix to enforce format fidelity:
-- CC<->Cod
-- CC<->Gmi
-- Cod<->Gmi
+Runs `tests/roundtrip_test.rs` to enforce format fidelity: the core paths between Claude Code, Codex and Gemini, plus extended paths to and from the other providers.
 
 Checks message count/role/content preservation and timestamp tolerance.
 
 ### E2E Job
 
 Runs `./scripts/e2e_test.sh` with isolated provider homes (`CLAUDE_HOME`, `CODEX_HOME`, `GEMINI_HOME`) and validates:
+
 - all conversion paths
 - `--dry-run` and `--force`
 - conflict handling + backup behavior
@@ -486,11 +511,12 @@ Runs `./scripts/e2e_test.sh` with isolated provider homes (`CLAUDE_HOME`, `CODEX
 
 ### Perf Regression Job
 
-Tracks critical hot paths:
-- provider detection latency
-- session ID lookup latency
-- per-message parse throughput
-- write+verify pipeline latency
+Runs `tests/scalability_test.rs` on deterministic synthetic corpora and gates:
+
+- session ID lookup latency (found and not-found budgets)
+- per-provider reader throughput (messages per second)
+
+It writes `perf-metrics.json`, which the job validates and uploads.
 
 ## Toolchain: Rust & Cargo
 
@@ -517,6 +543,8 @@ We only use **Cargo** in this project, NEVER any other package manager.
 | `colored` | Terminal colors with TTY detection |
 | `urlencoding` | URL encoding for provider path handling |
 | `tracing` + `tracing-subscriber` | Structured debug/trace logging |
+| `rich_rust` | Terminal table for `list` output |
+| `rayon` | Parallel session scanning |
 | `vergen-gitcl` | Build metadata embedding (build.rs) |
 
 ### Release Profile
