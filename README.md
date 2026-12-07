@@ -15,7 +15,7 @@
 
 **casr** (Cross Agent Session Resumer) converts a coding-agent session from one tool into another tool's native session format, so you can resume it there. It reads the source session into a canonical model, writes a native session file for the target (Claude Code, Codex, Gemini CLI and 13 more), reads the result back to verify it, and prints the exact resume command.
 
-> **This is a fork.** [a44-io/cross_agent_session_resumer](https://github.com/a44-io/cross_agent_session_resumer) is a fork of [Dicklesworthstone/cross_agent_session_resumer](https://github.com/Dicklesworthstone/cross_agent_session_resumer), written by Jeffrey Emanuel. The fork fixes how sessions are written for Codex and translates Claude Code's harness records for other tools; see [What this fork changes](#what-this-fork-changes). The upstream installer, the upstream release binaries and the `cross_agent_session_resumer` crate on crates.io are built from upstream and **do not include these changes**. This fork has no releases, so build it from source.
+> **This is a fork.** [a44-io/cross_agent_session_resumer](https://github.com/a44-io/cross_agent_session_resumer) is a fork of [Dicklesworthstone/cross_agent_session_resumer](https://github.com/Dicklesworthstone/cross_agent_session_resumer), written by Jeffrey Emanuel. The fork fixes how sessions are written for Codex and translates Claude Code's harness records for other tools, as listed in [What this fork changes](#what-this-fork-changes). The upstream installer, the upstream release binaries and the `cross_agent_session_resumer` crate on crates.io are built from upstream and **do not include these changes**. This fork has no releases, so build it from source.
 
 <div align="center">
 <h3>Install this fork</h3>
@@ -26,7 +26,7 @@ cargo +nightly install --git https://github.com/a44-io/cross_agent_session_resum
 
 </div>
 
-**The main workflow:** get a second opinion from Codex on the Claude Code session you are in.
+**The main workflow.** Get a second opinion from Codex on the Claude Code session you are in.
 
 ```bash
 # Inside Claude Code (the ! prefix runs a shell command):
@@ -77,9 +77,9 @@ codex exec resume <new-session-id> "Review the approach in this session. What wo
 
 ## TL;DR
 
-**The problem:** each coding agent stores sessions in its own format, in its own folder. A long Claude Code session can't be opened in Codex, and a Codex session can't be resumed in Claude Code. Copying the transcript by hand loses the tool calls, the structure and the project folder, and the receiving agent sees a wall of pasted text instead of a conversation.
+**The problem.** Each coding agent stores sessions in its own format, in its own folder. A long Claude Code session can't be opened in Codex, and a Codex session can't be resumed in Claude Code. Copying the transcript by hand loses the tool calls, the structure and the project folder, and the receiving agent sees a wall of pasted text instead of a conversation.
 
-**The solution:** casr finds the session by its ID across every installed tool, reads it into one canonical model, writes a session file in the target tool's native format, re-reads that file to check it, and prints the command that resumes it, such as `codex resume <id>` or `claude --resume <id>`.
+**The solution.** casr finds the session by its ID across every installed tool, reads it into one canonical model, writes a session file in the target tool's native format, re-reads that file to check it, and prints the command that resumes it, such as `codex resume <id>` or `claude --resume <id>`.
 
 ### Why use casr?
 
@@ -88,10 +88,10 @@ codex exec resume <new-session-id> "Review the approach in this session. What wo
 | **One-command conversion** | `casr resume cod <session-id>` turns any supported session into a Codex session. `casr -cod <session-id>` is the same thing. |
 | **17 providers** | Claude Code, Codex, Gemini CLI, Antigravity CLI (read only), Cursor, Cline, Aider, Amp, OpenCode, ChatGPT, ClawdBot, Vibe, Factory, OpenClaw, Pi-Agent, Kiro CLI and Grok Build. |
 | **Native output** | Writes the target's real format: Claude Code JSONL, Codex rollout JSONL plus its thread index row, Gemini chat JSON, Cursor's SQLite store, and so on. |
-| **Automatic source detection** | You give a session ID; casr asks every installed provider whether it owns that ID and stops with a clear error if two do. |
+| **Automatic source detection** | You give a session ID, and casr asks every installed provider whether it owns that ID. It stops with a clear error if two do. |
 | **Read-back verification** | Every write is read back with the target's own reader and compared message by message. A mismatch rolls the write back. |
 | **Safe writes** | Session files are written to a temp file, fsynced and renamed into place. Existing files are never overwritten without `--force`, and `--force` keeps a `.bak`. The source session is only ever read. |
-| **Harness translation** | Claude Code's `!` commands, folder changes and background notices become context records the target understands; reminders, skill bodies and local slash-command output are dropped. |
+| **Harness translation** | Claude Code's `!` commands, folder changes and background notices become context records the target understands. Reminders, skill bodies and local slash-command output are dropped. |
 | **Context budget** | Cross-provider conversions drop the source agent's hidden reasoning, trim tool output to 4,000 characters each and cap history at about 200,000 tokens, while keeping the original task and the latest turns. |
 | **Built for scripts and agents** | `--json` output for `resume`, `list`, `info` and `providers`, stable exit codes, typed error names. |
 
@@ -134,17 +134,17 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Every change is aimed at one job: converting a Claude Code session to Codex and getting a session Codex can actually use.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Every change serves one goal, which is to convert a Claude Code session into a session Codex can actually use.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
 | 1 | **Codex writer** | User prompts were written only as `event_msg/user_message` UI events, so the Codex model never saw them on resume. Assistant replies were written only as `response_item`s, so the Codex UI showed none of them. Tool calls and results were written as `tool_use`/`tool_result` content blocks, which Codex's content parser does not accept, so Codex discarded every message that carried one, text included. | Each user prompt is written both as a `response_item` message (what the model replays on resume) and as an `event_msg/user_message` (what the Codex UI shows). Each assistant reply is mirrored to an `agent_message` event. Tool calls and results become text blocks rendered the way Codex's own importer renders other agents' tools (`[external_agent_tool_call: Name]` … `[/external_agent_tool_call]`), and each block carries the structured call or result in a `casr_tool_call`/`casr_tool_result` field, which Codex ignores and casr reads back losslessly. |
 | 2 | **Pipeline, Codex target** | Messages that held only tool calls or results got `[Tool: …]`/`[Tool Output] …` text pasted into their content, and the Codex writer also rendered the call or result, so Codex saw every tool output twice. | The pipeline skips that text for Codex, as it already did for Claude Code. |
 | 3 | **Claude Code reader, workspace** | The workspace was the first `cwd` in the file. A session that moved with `/cd` converted with its starting folder, so Codex resumed there and loaded that folder's `AGENTS.md`. | The workspace is the session's **latest** `cwd`, the folder Claude Code itself files a moved session under. Codex resumes in that folder and loads its `AGENTS.md`. The recorded git branch follows that folder and is dropped when the session leaves a repository. |
-| 4 | **New step: translate harness records** | Claude Code's notes for its own model (the caveat before a `!` command, `<system-reminder>` blocks, skill bodies, slash-command echoes and their local output) were copied verbatim, so Codex showed them as things the user typed, worded for Claude. | For cross-provider conversions the source provider translates its own records (`Provider::translate_harness_records`) into `model::HarnessContext` values, and the target renders them (`Provider::render_harness_context`, plain text by default). Codex renders them as its own context records, for the model only. Details in [Harness Record Translation](#harness-record-translation). Same-provider conversions are unchanged. |
+| 4 | **New step, harness record translation** | Claude Code's notes for its own model (the caveat before a `!` command, `<system-reminder>` blocks, skill bodies, slash-command echoes and their local output) were copied verbatim, so Codex showed them as things the user typed, worded for Claude. | For cross-provider conversions the source provider translates its own records (`Provider::translate_harness_records`) into `model::HarnessContext` values, and the target renders them (`Provider::render_harness_context`, plain text by default). Codex renders them as its own context records, for the model only. Details in [Harness Record Translation](#harness-record-translation). Same-provider conversions are unchanged. |
 | 5 | **Context budget** | The budget pinned `messages[0]` as "the task". Any synthetic context placed first (an `--enrich` notice, the folder a moved session started in) would be pinned instead of the real first prompt, which could then be dropped. | The budget pins everything up to and including the first message that is not synthetic, so synthetic context can't push out the real first prompt. |
 
-`CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`; `casr --version` also prints the git SHA, which is how to tell a fork build apart:
+`CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
 ```text
 casr 0.5.0 (8cceb61 2026-12-07T16:05:54.211003003Z x86_64-unknown-linux-gnu)
@@ -154,22 +154,22 @@ casr 0.5.0 (8cceb61 2026-12-07T16:05:54.211003003Z x86_64-unknown-linux-gnu)
 
 ## Second opinion from Codex on one Claude Code session
 
-This is the workflow the fork was built for: you are deep in a Claude Code session and want Codex to look at that exact conversation (the plan, the code it read, the commands it ran) without re-explaining anything.
+The fork was built for this workflow. You are deep in a Claude Code session and want Codex to look at that exact conversation (the plan, the code it read, the commands it ran) without re-explaining anything.
 
 Codex's desktop app can import Claude Code sessions, but it imports all of them at once. casr converts the one session you name, from the command line, and you can repeat it whenever the session has moved on.
 
-### Step 1: convert the current session
+### Step 1. Convert the current session
 
-Claude Code exports the current session's ID as `CLAUDE_CODE_SESSION_ID` to the shell commands it runs. That includes `!` commands you type and Bash calls Claude makes, so either of these works:
+Claude Code exports the current session's ID as `CLAUDE_CODE_SESSION_ID` to the shell commands it runs. That includes `!` commands you type and Bash calls Claude makes, so either of these works.
 
 ```bash
 # Type this in the Claude Code prompt; ! runs it as a shell command
 ! casr resume cod "$CLAUDE_CODE_SESSION_ID"
 ```
 
-or ask Claude: *"Run `casr resume cod "$CLAUDE_CODE_SESSION_ID"` and give me the resume command."*
+Or ask Claude, *"Run `casr resume cod "$CLAUDE_CODE_SESSION_ID"` and give me the resume command."*
 
-Output:
+The output looks like this.
 
 ```text
 ✓ Converted claude-code session to codex
@@ -183,22 +183,22 @@ Output:
 
 Your Claude Code session is only read, never changed. Keep working in it.
 
-### Step 2: ask Codex
+### Step 2. Ask Codex
 
-Interactive, in a terminal:
+To talk to Codex interactively, run this in a terminal.
 
 ```bash
 codex resume 6ceb8b54-a9d8-4929-9505-82cb0407b6cf
 ```
 
-One question, answer printed to stdout (`codex exec resume` reads the prompt from stdin if you pass `-`):
+To ask one question and get the answer on stdout, use `codex exec resume`. It reads the prompt from stdin if you pass `-`.
 
 ```bash
 codex exec resume 6ceb8b54-a9d8-4929-9505-82cb0407b6cf \
   "You are reviewing another agent's work. Read this session and point out mistakes or risks in its approach."
 ```
 
-### Step 3: repeat later
+### Step 3. Repeat later
 
 Each `casr resume` run writes a **new** Codex session with a new ID that holds the Claude Code history up to that moment. Run it again when you want Codex to see newer turns. Earlier Codex sessions are left alone.
 
@@ -208,12 +208,12 @@ Each `casr resume` run writes a **new** Codex session with a new ID that holds t
 |---|---|
 | Prompts you typed | `response_item` user messages (model) and `user_message` events (UI) |
 | Claude's replies | `response_item` assistant messages (model) and `agent_message` events (UI) |
-| Tool calls and results | Text blocks `[external_agent_tool_call: Name] input: … [/external_agent_tool_call]` and `[external_agent_tool_result] … [/external_agent_tool_result]`; each result is trimmed to 4,000 characters by default |
+| Tool calls and results | Text blocks `[external_agent_tool_call: Name] input: … [/external_agent_tool_call]` and `[external_agent_tool_result] … [/external_agent_tool_result]`. Each result is trimmed to 4,000 characters by default |
 | `!` commands and their output | One `<user_shell_command>` context record each, for the model only |
-| Folder changes (`/cd`) | `<environment_context><cwd>…</cwd></environment_context>` before the first message in the new folder, plus one for the starting folder; for the model only |
+| Folder changes (`/cd`) | `<environment_context><cwd>…</cwd></environment_context>` before the first message in the new folder, plus one for the starting folder, all for the model only |
 | Background task notices, messages from other sessions, image-path notes | `<codex_internal_context source="external_agent">…</codex_internal_context>`, for the model only |
 | Slash commands such as `/review the parser` | The line you typed, as a user prompt. Local commands such as `/effort` are dropped along with their output |
-| `<system-reminder>` blocks inside your messages | Stripped; the rest of the message is kept |
+| `<system-reminder>` blocks inside your messages | Stripped. The rest of the message is kept |
 | Other `isMeta` records (caveats, skill bodies, injected docs) | Dropped |
 | Claude's thinking blocks | Not carried over (the reader keeps text and tool blocks only) |
 | Images | Not carried over. Codex sees the `[Image #1]` placeholder text with no picture |
@@ -223,14 +223,14 @@ casr also registers the new session in Codex's thread index (`~/.codex/state_*.s
 
 ### Tuning for long sessions
 
-Long sessions hit the [context budget](#context-budget). casr prints a warning for anything it trims:
+Long sessions hit the [context budget](#context-budget). casr prints a warning for anything it trims.
 
 ```text
 ⚠ Truncated 37 oversized tool result(s) to ~4000 chars each.
 ⚠ Context budget (~200000 tokens) exceeded; dropped 112 older turn(s) between the task and the most recent history.
 ```
 
-To send more or less:
+Use these flags to send more or less.
 
 ```bash
 casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 0       # no history cap
@@ -247,7 +247,7 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 3. **Verify before claiming success.** Every write is read back with the target's own reader. If the message count, role or text differs, casr rolls the write back and reports a `VerifyFailed` error instead of leaving a broken session behind.
 4. **Carry the conversation, not the harness.** Another agent can't use Claude's reminders, skill bodies or hidden reasoning. casr translates what the conversation depends on (commands the user ran, folder changes, notices) and drops the rest.
 5. **Warn when the result is still useful.** Missing timestamps, a missing workspace, trimmed history and an undetected target tool are warnings, not errors. Only sessions that can't be resumed at all (no messages, or no user or no assistant message) stop the conversion.
-6. **Never touch the source.** casr only reads the source session. Writes go to the target's storage: session files through atomic renames, with backups when `--force` replaces a file; SQLite-backed targets (Cursor, OpenCode, the Codex thread index) through database inserts.
+6. **Never touch the source.** casr only reads the source session. Writes go to the target's storage. Session files go through atomic renames, with backups when `--force` replaces a file, and SQLite-backed targets (Cursor, OpenCode, the Codex thread index) get database inserts.
 
 ---
 
@@ -257,25 +257,25 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 |---|---|---|---|---|
 | Convert one named session to another tool | Yes | Partly, by hand | No | Per format pair |
 | Output the target loads on resume | Yes, native format | No, pasted text | No | Often breaks on format changes |
-| Tool calls kept as structured data | Yes (in IR; rendered per target) | No | Read only | Rarely |
+| Tool calls kept as structured data | Yes (in IR, rendered per target) | No | Read only | Rarely |
 | Find the source tool from a session ID | Yes | No | Sometimes | Rarely |
 | Verify the written file | Yes, read-back with rollback | No | N/A | Rarely |
 | Atomic writes, conflict checks, backups | Yes | N/A | N/A | Rarely |
 | Machine-readable output | `--json` | No | Sometimes | Depends |
 | Translate harness records (`!` commands, folder moves) | Claude Code source only | No | No | No |
 
-**Use casr when:**
+**When casr fits.**
 
-- you want another agent to continue or review a specific session;
-- a provider is rate-limited or down and you want to carry on elsewhere;
-- you are moving from one tool to another and want old sessions to come along;
-- an automation needs to hand a session from one agent to another (`--json`).
+- You want another agent to continue or review a specific session.
+- A provider is rate-limited or down and you want to carry on elsewhere.
+- You are moving from one tool to another and want old sessions to come along.
+- An automation needs to hand a session from one agent to another (`--json`).
 
-**casr is not the right tool when:**
+**When casr is the wrong tool.**
 
-- you want to search across all your past sessions (use a session search tool such as `cass`);
-- the target is Antigravity CLI (`agy`), which casr can read but not write;
-- you need images, Claude's thinking blocks or tool side effects carried over (see [Limitations](#limitations)).
+- You want to search across all your past sessions. Use a session search tool such as `cass` instead.
+- The target is Antigravity CLI (`agy`), which casr can read but not write.
+- You need images, Claude's thinking blocks or tool side effects carried over (see [Limitations](#limitations)).
 
 ---
 
@@ -310,15 +310,15 @@ A provider counts as installed when its binary is on `PATH` or its data director
 | Provider | Default location (Linux unless noted) | Override |
 |---|---|---|
 | Claude Code | `~/.claude/projects/<project-key>/<session-id>.jsonl`, where `<project-key>` is the workspace path with every non-alphanumeric character replaced by `-` | `CLAUDE_HOME` (replaces `~/.claude`) |
-| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (legacy `.json` also read); thread index `~/.codex/state_*.sqlite` | `CODEX_HOME` (replaces `~/.codex`) |
+| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (legacy `.json` also read), and the thread index `~/.codex/state_*.sqlite` | `CODEX_HOME` (replaces `~/.codex`) |
 | Gemini CLI | `~/.gemini/tmp/<sha256-of-workspace-path>/chats/session-*.json` | `GEMINI_HOME` (replaces `~/.gemini`) |
 | Antigravity CLI | `~/.gemini/antigravity-cli/conversations/<uuid>.db` plus `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `GEMINI_HOME` (shared with Gemini CLI) |
-| Cursor | `~/.config/Cursor/User/globalStorage/state.vscdb`; macOS `~/Library/Application Support/Cursor/...` | `CURSOR_HOME` (the Cursor config directory) |
+| Cursor | `~/.config/Cursor/User/globalStorage/state.vscdb`, or `~/Library/Application Support/Cursor/...` on macOS | `CURSOR_HOME` (the Cursor config directory) |
 | Cline | `<editor>/User/globalStorage/saoudrizwan.claude-dev/tasks/<task-id>/`, where `<editor>` is VS Code, VS Code Insiders, VSCodium or Cursor | `CLINE_HOME` (the `saoudrizwan.claude-dev` directory) |
-| Aider | `.aider.chat.history.md` in the current folder, under `AIDER_HOME`, or at `AIDER_CHAT_HISTORY_FILE`; one file can hold many sessions | `AIDER_HOME`, `AIDER_CHAT_HISTORY_FILE` |
+| Aider | `.aider.chat.history.md` in the current folder, under `AIDER_HOME`, or at `AIDER_CHAT_HISTORY_FILE`. One file can hold many sessions | `AIDER_HOME`, `AIDER_CHAT_HISTORY_FILE` |
 | Amp | `~/.local/share/amp/threads/<thread-id>.json`, plus legacy editor storage `sourcegraph.amp/threads3/` | `AMP_HOME` (directory containing `threads/`), `AMP_DATA_HOME`, `XDG_DATA_HOME` |
 | OpenCode | `opencode.db` in `./.opencode/` (current folder and its parents), `~/.opencode/`, `$XDG_DATA_HOME/opencode/` (default `~/.local/share/opencode/`), or a `data.directory` set in OpenCode's config | `OPENCODE_DB_PATH` (a file), `OPENCODE_HOME` |
-| ChatGPT | macOS only: `~/Library/Application Support/com.openai.chat/conversations-<uuid>/` (unencrypted v1 files) | `CHATGPT_HOME` |
+| ChatGPT | `~/Library/Application Support/com.openai.chat/conversations-<uuid>/` (unencrypted v1 files), macOS only | `CHATGPT_HOME` |
 | ClawdBot | `~/.clawdbot/sessions/*.jsonl` | `CLAWDBOT_HOME` (replaces `~/.clawdbot/sessions`) |
 | Vibe | `~/.vibe/logs/session/<session-id>/messages.jsonl` | `VIBE_HOME` (replaces `~/.vibe/logs/session`) |
 | Factory | `~/.factory/sessions/<workspace-slug>/<uuid>.jsonl` | `FACTORY_HOME` (replaces `~/.factory/sessions`) |
@@ -327,12 +327,12 @@ A provider counts as installed when its binary is on `PATH` or its data director
 | Kiro CLI | `~/.kiro/sessions/cli/<id>.json`, `<id>.jsonl`, optional `<id>.history` | `KIRO_HOME` (replaces `~/.kiro`) |
 | Grok Build | `~/.grok/sessions/<percent-encoded-cwd>/<uuid>/updates.jsonl` and `summary.json` | `GROK_HOME` (replaces `~/.grok`) |
 
-Overrides are also how you test conversions safely: point the provider homes at a temp folder and nothing in your real `~/.claude` or `~/.codex` is touched.
+Overrides also let you test conversions safely. Point the provider homes at a temp folder and nothing in your real `~/.claude` or `~/.codex` is touched.
 
 ### Provider notes
 
-- **Antigravity CLI (`agy`)** stores conversations as protobuf trajectories that the `agy` runtime owns. casr reads them (from the clean `transcript.jsonl`) but refuses to write one, because there is no supported way to create a resumable `agy` conversation. Use `agy` as a source: `casr resume cc <agy-uuid> --source agy`.
-- **OpenCode** databases come in three layouts, detected from `sqlite_master`: the legacy plural tables (`sessions`/`messages`; read and write), OpenCode 1.x (`session`/`message`/`part`; read only) and OpenCode 2.x (`session_v2` plus the `session_message` entry log; read only). A database migrated from 1.x to 2.x still carries the old 1.x tables, so casr probes 2.x first. In 2.x, `user`/`assistant`/`system` entries map directly (assistant `tool` parts become tool calls plus results), `shell` and `synthetic` entries become tool-side turns, completed `compaction` checkpoints become system context, and model/agent/location switch records are skipped. casr never writes into 1.x or 2.x tables, which are projections of OpenCode's own event log; convert out of OpenCode, or point `OPENCODE_DB_PATH` at a separate legacy-layout database.
+- **Antigravity CLI (`agy`)** stores conversations as protobuf trajectories that the `agy` runtime owns. casr reads them (from the clean `transcript.jsonl`) but refuses to write one, because there is no supported way to create a resumable `agy` conversation. To use `agy` as a source, run `casr resume cc <agy-uuid> --source agy`.
+- **OpenCode** databases come in three layouts, detected from `sqlite_master`: the legacy plural tables (`sessions`/`messages`, read and write), OpenCode 1.x (`session`/`message`/`part`, read only) and OpenCode 2.x (`session_v2` plus the `session_message` entry log, read only). A database migrated from 1.x to 2.x still carries the old 1.x tables, so casr probes 2.x first. In 2.x, `user`/`assistant`/`system` entries map directly (assistant `tool` parts become tool calls plus results), `shell` and `synthetic` entries become tool-side turns, completed `compaction` checkpoints become system context, and model/agent/location switch records are skipped. casr never writes into 1.x or 2.x tables, which are projections of OpenCode's own event log. Convert out of OpenCode instead, or point `OPENCODE_DB_PATH` at a separate legacy-layout database.
 - **Grok Build** sessions are written as the native session folder (`updates.jsonl` plus `summary.json`) under `~/.grok/sessions/<percent-encoded-cwd>/<uuid>/`.
 - **Cursor, Cline, OpenCode** have no "resume this session ID" command, so casr prints a command that opens the tool. **Amp** is resumed by referencing the thread in a new prompt.
 
@@ -344,16 +344,16 @@ Overrides are also how you test conversions safely: point the provider homes at 
 
 The fork has no release binaries. Build it with Cargo. The code targets Rust 2024 and the repository pins a nightly toolchain in `rust-toolchain.toml` (`nightly-2026-08-31`).
 
-**Straight from GitHub:**
+**Straight from GitHub.**
 
 ```bash
 cargo +nightly install --git https://github.com/a44-io/cross_agent_session_resumer --locked
 casr --version
 ```
 
-`cargo install --git` builds outside the checkout, so `rust-toolchain.toml` does not apply; `+nightly` selects your nightly toolchain explicitly. The binary goes to `~/.cargo/bin/casr`.
+`cargo install --git` builds outside the checkout, so `rust-toolchain.toml` does not apply. That is why the command selects your nightly toolchain explicitly with `+nightly`. The binary goes to `~/.cargo/bin/casr`.
 
-**From a local checkout:**
+**From a local checkout.**
 
 ```bash
 git clone https://github.com/a44-io/cross_agent_session_resumer
@@ -363,14 +363,14 @@ cargo install --path . --locked      # rustup picks the pinned nightly from rust
 
 If rustup reports that the pinned toolchain is missing, install it with `rustup toolchain install nightly-2026-08-31`.
 
-**Build without installing:**
+**Build without installing.**
 
 ```bash
 cargo build --release
 ./target/release/casr --help
 ```
 
-**Run without building a release binary:**
+**Run without building a release binary.**
 
 ```bash
 cargo run -- --help
@@ -381,13 +381,13 @@ cargo run -- list --all
 
 These install Jeffrey Emanuel's upstream casr. They work, but they **do not** have the Codex writer fixes, the latest-folder workspace rule or harness translation described above.
 
-**Upstream installer:**
+**Upstream installer.**
 
 ```bash
 curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/cross_agent_session_resumer/main/install.sh?$(date +%s)" | bash
 ```
 
-The installer (`install.sh` in this repository, unchanged from upstream) downloads release binaries from the upstream repository. What it does:
+The installer (`install.sh` in this repository, unchanged from upstream) downloads release binaries from the upstream repository. The table shows what it does.
 
 | Capability | Behavior |
 |---|---|
@@ -399,12 +399,12 @@ The installer (`install.sh` in this repository, unchanged from upstream) downloa
 | Shell setup | Installs bash/zsh/fish completions |
 | Agent setup | Installs a `casr` skill for Claude Code and Codex, and `cc`/`cod`/`gmi` wrapper commands for `claude`/`codex`/`gemini` (it leaves existing commands with those names alone) |
 
-Installer flags:
+The installer accepts these flags.
 
 | Flag | Purpose |
 |---|---|
-| `--version vX.Y.Z` | Install a specific version (default: latest) |
-| `--dest DIR` | Install to `DIR` (default: `~/.local/bin`) |
+| `--version vX.Y.Z` | Install a specific version (defaults to the latest) |
+| `--dest DIR` | Install to `DIR` (defaults to `~/.local/bin`) |
 | `--system` | Install to `/usr/local/bin` (needs sudo) |
 | `--easy-mode` | Add the install directory to `PATH` in shell rc files |
 | `--yes` | Accept prompts without asking |
@@ -420,7 +420,7 @@ Installer flags:
 
 Environment overrides: `VERSION`, `ARTIFACT_URL`, `CHECKSUM`, `HTTPS_PROXY`, `HTTP_PROXY`. Run `bash install.sh --help` for the full text.
 
-**Upstream crate on crates.io** (the package is `cross_agent_session_resumer`, the binary is `casr`):
+**Upstream crate on crates.io.** The package is `cross_agent_session_resumer` and the binary is `casr`.
 
 ```bash
 cargo install cross_agent_session_resumer --locked
@@ -436,7 +436,7 @@ cargo install cross_agent_session_resumer --locked
    casr providers
    ```
 
-2. **Find a session.** Run this from the project folder; `list` only shows sessions recorded there unless you pass `--all` or `--workspace`.
+2. **Find a session.** Run this from the project folder, because `list` only shows sessions recorded there unless you pass `--all` or `--workspace`.
 
    ```bash
    casr list
@@ -486,7 +486,7 @@ Commands:
   completions  Generate shell completions
 ```
 
-Global flags, accepted before or after the subcommand:
+These global flags work before or after the subcommand.
 
 | Flag | Effect |
 |---|---|
@@ -520,13 +520,13 @@ casr resume cc <session-id> --json
 | `--dry-run` | off | Resolve, read, translate and validate, then print the message count and warnings. Writes nothing. The context budget is not applied in a dry run, so the count can be higher than a real run's |
 | `--force` | off | If the target file already exists, rename it to `.bak` (or `.bak.1`, `.bak.2`, …) and write the new one |
 | `--source <alias-or-path>` | auto | Limit the search to one provider, or read a specific session file. See [Session Resolution](#session-resolution) |
-| `--enrich` | off | Prepend two synthetic system messages: a conversion notice and a snapshot of the last 4 messages. Also forces a write for same-provider conversions |
+| `--enrich` | off | Prepend two synthetic system messages, a conversion notice and a snapshot of the last 4 messages. Also forces a write for same-provider conversions |
 | `--max-context-tokens <N>` | `200000` | Cap the transferred history at about N tokens (estimated at 4 characters per token). `0` means no cap |
 | `--max-tool-output <N>` | `4000` | Trim each tool result to about N characters, keeping the start and end. `0` means no trimming |
 | `--keep-reasoning` | off | Keep the source agent's reasoning traces (from Codex, Grok, Kiro and OpenCode sources). By default they are dropped, since another agent can't use them |
 | `--workspace <PATH>` | recorded, else current folder | Project folder to stamp into the target session. Relative paths are made absolute. casr warns, but continues, if the folder does not exist |
 
-**Shorthand.** `-cc`, `-cod`, `-gmi` and `-agy` before the session ID expand to `resume <alias>`:
+**Shorthand.** `-cc`, `-cod`, `-gmi` and `-agy` before the session ID expand to `resume <alias>`.
 
 ```bash
 casr -cc  <session-id>             # = casr resume cc <session-id>
@@ -538,7 +538,7 @@ casr rewrites the arguments before parsing them, so output, logging and errors a
 
 **Same-provider conversions.** If source and target are the same provider and `--enrich` is not set, casr writes nothing, warns `Source and target provider are the same. Skipping conversion write.` and prints the resume command for the original session.
 
-**Human output:**
+**Human output.**
 
 ```text
 ✓ Converted codex session to claude-code
@@ -570,7 +570,7 @@ casr list --all --json --enrich-fs          # JSON, with repo_name from the git 
 | `--provider <P>` | all installed | Only this provider |
 | `--workspace <PATH>` | current folder | Only sessions recorded in this folder (most providers also match its subfolders). `~/` is expanded |
 | `--all` | off | Sessions from every folder |
-| `--limit <N>` | `10` | Sessions per provider; `0` for all |
+| `--limit <N>` | `10` | Sessions per provider, or `0` for all |
 | `--sort <S>` | `date` | `date` (last activity), `messages` (count, then recency) or `provider` (groups are always per provider, so this orders by recency within each) |
 | `--enrich-fs` | off | Add `repo_name`, found by walking up to the git root (worktrees included) |
 
@@ -622,7 +622,7 @@ Detected Providers
 
 ### `casr completions <shell>`
 
-Prints a completion script. The help text lists `bash`, `zsh` and `fish`; `powershell` and `elvish` are accepted too.
+Prints a completion script. The help text lists `bash`, `zsh` and `fish`, but `powershell` and `elvish` are accepted too.
 
 ```bash
 casr completions bash > ~/.local/share/bash-completion/completions/casr
@@ -634,9 +634,9 @@ casr completions fish > ~/.config/fish/completions/casr.fish
 
 ## JSON Output, Exit Codes and Errors
 
-Every command accepts `--json`. Results go to stdout; errors go to **stderr** as a JSON envelope.
+Every command accepts `--json`. Results go to stdout, and errors go to **stderr** as a JSON envelope.
 
-**`resume --json`:**
+**`resume --json`.**
 
 ```json
 {
@@ -656,13 +656,13 @@ Every command accepts `--json`. Results go to stdout; errors go to **stderr** as
 
 With `--dry-run`, `target_session_id`, `written_paths` and `resume_command` are `null` and `dry_run` is `true`.
 
-**`list --json`:** an envelope `{"schema_version": 2, "items": [...]}`. Each item has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `messages`, `workspace`, `started_at`, `last_active_at` (epoch milliseconds), `file_size_bytes`, `file_size_kb`, `unique_user_messages`, `avg_agent_response_chars`, `avg_agent_response_chars_rounded`, `tool_uses`, `path`, `workspace_name`, `workspace_name_source`, and `repo_name` with `--enrich-fs`.
+**`list --json`.** The output is an envelope `{"schema_version": 2, "items": [...]}`. Each item has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `messages`, `workspace`, `started_at`, `last_active_at` (epoch milliseconds), `file_size_bytes`, `file_size_kb`, `unique_user_messages`, `avg_agent_response_chars`, `avg_agent_response_chars_rounded`, `tool_uses`, `path`, `workspace_name`, `workspace_name_source`, and `repo_name` with `--enrich-fs`.
 
-**`info --json`:** `schema_version`, `session_id`, `provider`, `title`, `native_name`, `workspace`, `messages`, `started_at`, `ended_at`, `model_name`, `source_path`, `metadata` (provider-specific), `workspace_name`, `workspace_name_source`, plus `repo_name` with `--enrich-fs` and `transcript_tail` (`[{idx, role, snippet}]`) with `--peek`.
+**`info --json`.** The object has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `workspace`, `messages`, `started_at`, `ended_at`, `model_name`, `source_path`, `metadata` (provider-specific), `workspace_name`, `workspace_name_source`, plus `repo_name` with `--enrich-fs` and `transcript_tail` (`[{idx, role, snippet}]`) with `--peek`.
 
-**`providers --json`:** an array of `{name, slug, alias, installed, version, evidence}`.
+**`providers --json`.** The output is an array of `{name, slug, alias, installed, version, evidence}`.
 
-**Errors (`--json`, on stderr):**
+**Errors (`--json`, on stderr).**
 
 ```json
 {
@@ -685,13 +685,13 @@ With `--dry-run`, `target_session_id`, `written_paths` and `resume_command` are 
 | `error_type` | When |
 |---|---|
 | `SessionNotFound` | No installed provider owns the ID, the `--source` provider doesn't, or the `--source` path doesn't exist |
-| `AmbiguousSessionId` | More than one provider owns the ID. The message lists them; pick one with `--source` |
+| `AmbiguousSessionId` | More than one provider owns the ID. The message lists them, so pick one with `--source` |
 | `UnknownProviderAlias` | The target or `--source` alias matches no provider. The message lists all aliases |
 | `SessionReadError` | A source file could not be parsed, or a `--source` path outside every provider's folders matched no provider's format |
 | `SessionWriteError` | Creating folders, writing the temp file, renaming, or restoring a backup failed |
 | `SessionConflict` | The target file exists and `--force` was not given |
 | `ValidationError` | The session has no messages, or lacks a user or an assistant message |
-| `VerifyFailed` | The written session read back differently; casr rolled the write back. This is a casr bug |
+| `VerifyFailed` | The written session read back differently, so casr rolled the write back. This is a casr bug |
 | `InternalError` | Anything else, such as asking to write an Antigravity session |
 | `ProviderUnavailable` | Defined in the error type but not currently raised |
 
@@ -730,7 +730,7 @@ export RUST_LOG="casr=debug"
 export CLICOLOR_FORCE=1
 ```
 
-**Try a conversion without touching your real Codex data:**
+**Try a conversion without touching your real Codex data.**
 
 ```bash
 export CODEX_HOME="$(mktemp -d)"
@@ -738,7 +738,7 @@ casr resume cod <claude-session-id>
 ls -R "$CODEX_HOME/sessions"
 ```
 
-casr will warn that Codex's thread index was not found in the empty folder; the rollout file is still written and verified.
+casr will warn that Codex's thread index was not found in the empty folder, but the rollout file is still written and verified.
 
 ---
 
@@ -801,17 +801,17 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 
 `ConversionPipeline::convert` in `src/pipeline.rs` runs these stages in this order:
 
-1. **Resolve the target.** Look up the target alias; unknown aliases fail with `UnknownProviderAlias`. If the target tool isn't detected, add a warning and carry on: the files can still be written.
+1. **Resolve the target.** Look up the target alias. Unknown aliases fail with `UnknownProviderAlias`. If the target tool isn't detected, add a warning and carry on, because the files can still be written.
 2. **Resolve the source.** Find the provider and file that own the session ID (see [Session Resolution](#session-resolution)).
 3. **Read** the source file into a `CanonicalSession`.
 4. **Settle the workspace.** `--workspace` wins and is made absolute (warning if the folder doesn't exist). Otherwise the recorded workspace is kept. If the source recorded none, casr uses the current folder and warns that cwd-keyed tools such as Claude Code must then be resumed from that folder.
-5. **Translate harness records** (cross-provider only): `source.translate_harness_records(&mut session, target)`. Only Claude Code implements this today; for other sources it does nothing. See [Harness Record Translation](#harness-record-translation).
-6. **Validate.** Errors stop the conversion with `ValidationError`; warnings are collected; info notes are logged at debug level. See [Validation Rules](#validation-rules).
-7. **Enrich** (with `--enrich`): prepend a conversion notice and a recent-conversation snapshot as synthetic system messages.
+5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Only Claude Code implements this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation).
+6. **Validate.** Errors stop the conversion with `ValidationError`, warnings are collected, and info notes are logged at debug level. See [Validation Rules](#validation-rules).
+7. **Enrich.** With `--enrich`, prepend a conversion notice and a recent-conversation snapshot as synthetic system messages.
 8. **Dry run stops here** and reports the message count and warnings.
-9. **Same provider without `--enrich` stops here.** Nothing is written; the original session's resume command is returned.
-10. **Apply the context budget:** drop reasoning traces, trim tool output, drop the oldest turns if still over the cap, repair tool call/result pairs. See [Context Budget](#context-budget).
-11. **Synthesize tool text** for targets other than Claude Code and Codex: a message with empty text but tool calls or results gets `[Tool: name]`, `[Tool Output] …` or `[Tool Error] …` lines, so targets that store tools as text read back the same content. Claude Code keeps native `tool_use`/`tool_result` blocks and Codex renders its own blocks, so both skip this.
+9. **Same provider without `--enrich` stops here.** Nothing is written, and the original session's resume command is returned.
+10. **Apply the context budget.** Drop reasoning traces, trim tool output, drop the oldest turns if still over the cap, and repair tool call/result pairs. See [Context Budget](#context-budget).
+11. **Synthesize tool text** for targets other than Claude Code and Codex. A message with empty text but tool calls or results gets `[Tool: name]`, `[Tool Output] …` or `[Tool Error] …` lines, so targets that store tools as text read back the same content. Claude Code keeps native `tool_use`/`tool_result` blocks and Codex renders its own blocks, so both skip this.
 12. **Write** with the target provider's writer, which mints a new session ID and writes atomically. Writer warnings (such as a failed Codex thread registration) are added to the output.
 13. **Verify** by reading the first written file back with the target's reader. On any mismatch casr deletes the written files, restores a `--force` backup if there was one, and fails with `VerifyFailed`.
 
@@ -821,7 +821,7 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 
 A coding-agent harness writes notes for its own model into the session alongside the conversation. Claude Code records them as `user` entries: the caveat before a `!` command and the command's input and output, `<system-reminder>` blocks, skill bodies, slash-command echoes and their output. Copied verbatim into another tool, these show up as messages the user typed, worded for Claude ("run directly in Claude Code", "its CLAUDE.md").
 
-For cross-provider conversions, casr lets the source translate its own records into a neutral type, and lets the target render that type natively:
+For cross-provider conversions, casr lets the source translate its own records into a neutral type, and lets the target render that type natively.
 
 ```rust
 // src/model.rs
@@ -844,10 +844,10 @@ fn render_harness_context(&self, context: &HarnessContext) -> String { context.p
 | A new `cwd` on the records, when the session moved | A `WorkingDirectory` before the first message in the new folder, plus one for the starting folder before the first message |
 | `isMeta` records starting with `<task-notification>`, `Another Claude session sent a message:`, `[Cross-session idle notice]` or `[Image: source:` | A `Notice` |
 | A non-meta record starting with `<task-notification>` (background task finished) | A `Notice` |
-| `<command-name>/name</command-name>` … `<command-args>args</command-args>` | The line the user typed: `/name args` |
+| `<command-name>/name</command-name>` … `<command-args>args</command-args>` | The line the user typed, `/name args` |
 | A slash command answered by `<local-command-stdout>` (such as `/effort`) | Dropped, with its output |
 | `<local-command-…>` records on their own | Dropped |
-| `<system-reminder>…</system-reminder>` inside a typed message | Stripped; the message is dropped if nothing else is left |
+| `<system-reminder>…</system-reminder>` inside a typed message | Stripped. The message is dropped if nothing else is left |
 | Every other `isMeta` record (the `!` caveat, reminders, skill bodies, injected tool docs) | Dropped |
 
 Translated records are marked synthetic (`extra.synthetic = true`) so the context budget treats them as context, not as the task. A session that never changed folders gets no working-directory records. Same-provider conversions (Claude Code to Claude Code) keep every record as it was.
@@ -860,7 +860,7 @@ Translated records are marked synthetic (`extra.synthetic = true`) so the contex
 | `WorkingDirectory` | `<environment_context>` `<cwd>/path</cwd>` `</environment_context>` (XML-escaped) | `Working directory: /path` |
 | `Notice` | `<codex_internal_context source="external_agent">` text `</codex_internal_context>` | The notice text |
 
-These are the forms Codex itself writes for the same events (its shell-command record also has an exit code and duration, which Claude Code doesn't record). The Codex writer gives them no `user_message` UI event, so the Codex transcript lists only what the user typed while the model still sees the context. Here is what a converted session looks like (from the `cc_harness_records.jsonl` test fixture):
+These are the forms Codex itself writes for the same events (its shell-command record also has an exit code and duration, which Claude Code doesn't record). The Codex writer gives them no `user_message` UI event, so the Codex transcript lists only what the user typed while the model still sees the context. A session converted from the `cc_harness_records.jsonl` test fixture looks like this.
 
 ```text
 response_item user       <environment_context><cwd>/data/projects/start</cwd></environment_context>
@@ -887,12 +887,12 @@ response_item assistant  Rename the tokenizer module.
 
 ## How Sessions Are Written for Codex
 
-Codex keeps two parallel records of a conversation in each rollout file, and a message written to only one of them is invisible to the other side:
+Codex keeps two parallel records of a conversation in each rollout file, and a message written to only one of them is invisible to the other side.
 
 - **`response_item`** lines are the model-visible history, replayed to the model on `codex resume`.
 - **`event_msg`** lines (`user_message`, `agent_message`) drive the UI transcript.
 
-The writer (`codex_events_for_message` in `src/providers/codex.rs`) emits, per canonical message:
+For each canonical message, the writer (`codex_events_for_message` in `src/providers/codex.rs`) emits these lines.
 
 | Canonical message | Lines written |
 |---|---|
@@ -906,7 +906,7 @@ The writer (`codex_events_for_message` in `src/providers/codex.rs`) emits, per c
 
 The order (UI event first, then the response item) matches Codex's own importer for external sessions.
 
-**Tool calls and results.** Codex parses message content into a closed set of block types (`input_text`, `output_text`, `input_image`). One unknown block, such as an Anthropic-style `tool_use`, makes Codex drop the whole message. casr therefore writes each call and result as an extra text block:
+**Tool calls and results.** Codex parses message content into a closed set of block types (`input_text`, `output_text`, `input_image`). One unknown block, such as an Anthropic-style `tool_use`, makes Codex drop the whole message. casr therefore writes each call and result as an extra text block.
 
 ```json
 {
@@ -922,7 +922,7 @@ Results use `[external_agent_tool_result]` (or `[external_agent_tool_result: err
 
 **File name.** `~/.codex/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl` (UTC).
 
-**Thread index.** `codex resume <id>` does not scan rollout files; it looks the ID up in the `threads` table of `~/.codex/state_*.sqlite` (the highest-numbered file wins). After writing the rollout, casr adds one row for the new session:
+**Thread index.** `codex resume <id>` does not scan rollout files. It looks the ID up in the `threads` table of `~/.codex/state_*.sqlite` (the highest-numbered file wins). After writing the rollout, casr adds one row for the new session.
 
 - It reads the table's schema and writes only columns that exist.
 - It copies environment values (`sandbox_policy`, `approval_mode`, `model`, `reasoning_effort` and so on) from your most recent user session, with safe defaults when there is none.
@@ -931,7 +931,7 @@ Results use `[external_agent_tool_result]` (or `[external_agent_tool_result: err
 
 If the state database is missing or registration fails, the conversion still succeeds with a warning that names the rollout file. `codex resume <id>` may then report that no saved session was found.
 
-**Reading Codex sessions** (Codex as the source): `session_meta` gives the ID and workspace; `response_item` lines become messages (`function_call_output`/`custom_tool_call_output` become tool-role messages); `event_msg/user_message` lines are de-duplicated against the mirrored `response_item`; `agent_message` lines are skipped; `agent_reasoning` becomes an assistant message authored `reasoning`. A `compacted` line replaces everything read so far with its `replacement_history`, so the converted session holds what Codex actually had in context, not the full archive.
+**Reading Codex sessions.** When Codex is the source, `session_meta` gives the ID and workspace, and `response_item` lines become messages (`function_call_output`/`custom_tool_call_output` become tool-role messages). `event_msg/user_message` lines are de-duplicated against the mirrored `response_item`, `agent_message` lines are skipped, and `agent_reasoning` becomes an assistant message authored `reasoning`. A `compacted` line replaces everything read so far with its `replacement_history`, so the converted session holds what Codex actually had in context, not the full archive.
 
 ---
 
@@ -939,15 +939,15 @@ If the state database is missing or registration fails, the conversion still suc
 
 Applied by `apply_context_budget` in `src/pipeline.rs` to every conversion that writes (cross-provider, or same-provider with `--enrich`). Steps 1 to 3 each add a warning when they change the session.
 
-1. **Drop reasoning traces** (messages authored `reasoning`) unless `--keep-reasoning`. Warning: `Dropped N source reasoning trace(s); pass --keep-reasoning to retain.`
+1. **Drop reasoning traces** (messages authored `reasoning`) unless `--keep-reasoning`. The warning is `Dropped N source reasoning trace(s); pass --keep-reasoning to retain.`
 
-2. **Trim tool results** longer than `--max-tool-output` characters (default 4,000). The first two-thirds and the last third are kept around a marker:
+2. **Trim tool results** longer than `--max-tool-output` characters (default 4,000). The first two-thirds and the last third are kept around this marker.
 
    ```text
    …[casr: 18234 chars elided]…
    ```
 
-3. **Drop the oldest turns** if the estimated size (characters / 4, counting text, tool names, arguments and results) is over `--max-context-tokens` (default 200,000). The pinned prefix is everything up to and including the first message that is not synthetic: the user's original task plus any synthetic context in front of it, such as an `--enrich` notice or the starting-folder record. After the prefix, casr keeps as many of the most recent messages as fit and drops the ones in between.
+3. **Drop the oldest turns** if the estimated size (characters / 4, counting text, tool names, arguments and results) is over `--max-context-tokens` (default 200,000). casr pins everything up to and including the first message that is not synthetic. That prefix holds the user's original task plus any synthetic context in front of it, such as an `--enrich` notice or the starting-folder record. After the prefix, casr keeps as many of the most recent messages as fit and drops the ones in between.
 
 4. **Repair tool pairs.** Tool calls whose results were dropped, and results whose calls were dropped, are removed (the Anthropic API rejects unpaired ones), along with messages left empty.
 
@@ -987,13 +987,13 @@ HarnessContext                      see Harness Record Translation
   ShellCommand { command, output } | WorkingDirectory(PathBuf) | Notice(String)
 ```
 
-Helpers used by the readers:
+The readers share these helpers.
 
 | Helper | What it does |
 |---|---|
 | `flatten_content` | Turns strings, arrays of `text`/`input_text`/`output_text` blocks, `tool_use` blocks (as `[Tool: name - description]`), arrays of strings and ChatGPT-style `{parts: [...]}` objects into one string |
-| `parse_timestamp` | Accepts integer or float epoch seconds or milliseconds, numeric strings, RFC 3339, and ISO-8601 without a zone (taken as UTC). Numbers below `100_000_000_000` are seconds; larger ones are milliseconds |
-| `normalize_role` | Case-insensitive: `user`; `assistant`/`model`/`agent`/`gemini` → Assistant; `tool`; `system`/`developer` → System; anything else → `Other` |
+| `parse_timestamp` | Accepts integer or float epoch seconds or milliseconds, numeric strings, RFC 3339, and ISO-8601 without a zone (taken as UTC). Numbers below `100_000_000_000` are seconds, and larger ones are milliseconds |
+| `normalize_role` | Case-insensitive. `user` → User, `assistant`/`model`/`agent`/`gemini` → Assistant, `tool` → Tool, `system`/`developer` → System, anything else → `Other` |
 | `reindex_messages` | Renumbers `idx` after filtering |
 | `effective_workspace` | The recorded workspace, else the current folder (never `/tmp`) |
 | `transcript_tail` | The last N turns as one-line snippets, for `info --peek` |
@@ -1002,14 +1002,14 @@ Helpers used by the readers:
 
 ## Session Resolution
 
-`ProviderRegistry::resolve_session` in `src/discovery.rs` is deterministic:
+`ProviderRegistry::resolve_session` in `src/discovery.rs` is deterministic and handles these cases.
 
-1. **`--source` looks like a path** (contains `/`, or starts with `.` or `~`): read that file directly; `~/` is expanded. A "virtual" path whose parent is a file is accepted too, for providers that keep many sessions in one file (`state.vscdb/<id>`, `opencode.db/<id>`, `.aider.chat.history.md/<id>`). The owning provider is the one whose session folder contains the path. Outside every provider's folders, casr checks the file's shape (Codex `session_meta`, Grok ACP updates, Factory `session_start`, OpenClaw or Pi-Agent `session` headers, Claude Code `sessionId`+`uuid`+`cwd`, ClawdBot bare `role`/`content`, Gemini `sessionId`+`messages`, ChatGPT `mapping`, `.vscdb` for Cursor). If that fails, every provider tries to parse it and the best parse wins: one with both a user and an assistant message first, then the most messages.
-2. **`--source` is an alias or slug:** only that provider is asked.
-3. **No `--source`:** every installed provider is asked whether it owns the ID, and all of them are asked (there is no early exit), so a collision is caught.
-4. **No match:** `SessionNotFound` listing the providers checked. **One match:** use it. **Several:** `AmbiguousSessionId` listing each provider and path.
+1. **`--source` looks like a path** (contains `/`, or starts with `.` or `~`). casr reads that file directly and expands `~/`. A "virtual" path whose parent is a file is accepted too, for providers that keep many sessions in one file (`state.vscdb/<id>`, `opencode.db/<id>`, `.aider.chat.history.md/<id>`). The owning provider is the one whose session folder contains the path. Outside every provider's folders, casr checks the file's shape (Codex `session_meta`, Grok ACP updates, Factory `session_start`, OpenClaw or Pi-Agent `session` headers, Claude Code `sessionId`+`uuid`+`cwd`, ClawdBot bare `role`/`content`, Gemini `sessionId`+`messages`, ChatGPT `mapping`, `.vscdb` for Cursor). If that fails, every provider tries to parse it and the best parse wins. A parse with both a user and an assistant message ranks first, then the one with the most messages.
+2. **`--source` is an alias or slug.** Only that provider is asked.
+3. **No `--source`.** Every installed provider is asked whether it owns the ID, and all of them are asked (there is no early exit), so a collision is caught.
+4. **The result.** With no match, casr fails with `SessionNotFound` and lists the providers it checked. With one match, it uses that one. With several, it fails with `AmbiguousSessionId` and lists each provider and path.
 
-How providers recognize their IDs: Claude Code looks for `<id>.jsonl` in each project folder; Codex accepts a path relative to `sessions/`, a rollout file name ending in the ID, or a matching `session_meta.payload.id`; database-backed providers look the ID up in their database.
+Each provider recognizes its IDs in its own way. Claude Code looks for `<id>.jsonl` in each project folder. Codex accepts a path relative to `sessions/`, a rollout file name ending in the ID, or a matching `session_meta.payload.id`. Database-backed providers look the ID up in their database.
 
 ---
 
@@ -1017,18 +1017,18 @@ How providers recognize their IDs: Claude Code looks for `<id>.jsonl` in each pr
 
 `validate_session` in `src/pipeline.rs` runs after harness translation.
 
-**Errors (conversion stops with `ValidationError`):**
+**Errors.** These stop the conversion with `ValidationError`.
 
 - The session has no messages.
 - The session has no user message or no assistant message.
 
-**Warnings (shown, conversion continues):**
+**Warnings.** These are shown and the conversion continues.
 
 - No workspace recorded (casr then uses `--workspace` or the current folder, with its own warning).
 - No message has a timestamp.
 - Fewer than 3 messages.
 
-**Info (shown with `--verbose`):**
+**Info.** These are shown with `--verbose`.
 
 - The session contains tool calls, whose semantics may not carry over exactly.
 - A tool result refers to a tool call ID that isn't in the session.
@@ -1041,18 +1041,18 @@ How providers recognize their IDs: Claude Code looks for `<id>.jsonl` in each pr
 
 After writing, casr reads the first written file with the target's own reader and compares it to what it meant to write:
 
-- the number of messages must match;
-- each message's role bucket must match (`assistant`, or `user` for every other role, because formats like Claude Code JSONL only have user and assistant entries);
-- each message's text must match exactly.
+- The number of messages must match.
+- Each message's role bucket must match (`assistant`, or `user` for every other role, because formats like Claude Code JSONL only have user and assistant entries).
+- Each message's text must match exactly.
 
 On a mismatch or a read failure, casr removes the written files, restores the `--force` backup if there was one, and fails with `VerifyFailed` (for example `message count mismatch: wrote 12 messages, read back 11; rollback succeeded`).
 
 ### Atomic writes
 
-`pipeline::atomic_write`, used by every writer that produces session files (Cursor and OpenCode insert into their SQLite databases instead):
+Every writer that produces session files goes through `pipeline::atomic_write` (Cursor and OpenCode insert into their SQLite databases instead). It takes four steps.
 
 1. Create parent folders.
-2. If the target exists: without `--force`, fail with `SessionConflict`; with `--force`, rename it to `<name>.bak`, or `<name>.bak.1` … `<name>.bak.99` if taken.
+2. If the target exists, fail with `SessionConflict` unless `--force` is given. With `--force`, rename it to `<name>.bak`, or to `<name>.bak.1` … `<name>.bak.99` if that is taken.
 3. Write the content to `.casr-tmp-<uuid>` in the same folder, flush and `fsync`.
 4. Rename the temp file onto the target path.
 
@@ -1064,11 +1064,11 @@ Most writers mint a new session ID for every conversion, so conflicts are rare.
 
 ## How `casr list` Works
 
-`list` is built for "what did I do in this project?":
+`list` is built to answer "what did I do in this project?"
 
-- **Scope.** Without flags it shows sessions recorded in the current folder. Most providers also match sessions recorded in its subfolders; Claude Code and Gemini CLI, which file sessions under a per-folder key, match the exact folder. `--workspace` picks another folder; `--all` shows everything. Workspace matching accepts several spellings of the same folder: trailing slashes, symlinks resolved by `canonicalize`, and macOS's `/private/var` vs `/var`.
-- **Fast paths.** For Claude Code and Gemini CLI, casr computes the project folder from the workspace (Claude Code's path key, Gemini's SHA-256 hash) and reads only that folder. Providers that keep many sessions in one database implement `list_sessions()`. Others fall back to a directory walk (depth 4; `.jsonl`, `.json`, `.vscdb`, `.md`, `.db`, `.sqlite`).
-- **Probe cap.** When sorting by date, casr parses only the most recently modified candidates: `max(limit × 3, 30)` when scoped to a workspace, `max(limit × 8, 30)` with `--all`. `--limit 0` lifts the cap.
+- **Scope.** Without flags it shows sessions recorded in the current folder. Most providers also match sessions recorded in its subfolders, but Claude Code and Gemini CLI, which file sessions under a per-folder key, match the exact folder. `--workspace` picks another folder, and `--all` shows everything. Workspace matching accepts several spellings of the same folder: trailing slashes, symlinks resolved by `canonicalize`, and macOS's `/private/var` vs `/var`.
+- **Fast paths.** For Claude Code and Gemini CLI, casr computes the project folder from the workspace (Claude Code's path key, Gemini's SHA-256 hash) and reads only that folder. Providers that keep many sessions in one database implement `list_sessions()`. Others fall back to a directory walk, 4 levels deep, over `.jsonl`, `.json`, `.vscdb`, `.md`, `.db` and `.sqlite` files.
+- **Probe cap.** When sorting by date, casr parses only the most recently modified candidates, `max(limit × 3, 30)` of them when scoped to a workspace and `max(limit × 8, 30)` with `--all`. `--limit 0` lifts the cap.
 - **Parallel parsing.** At 256 candidates or more per provider, sessions are parsed in parallel with rayon.
 - **Last Active** is the later of the session's last timestamp and the file's modification time.
 
@@ -1078,9 +1078,9 @@ Most writers mint a new session ID for every conversion, so conflicts are rare.
 
 ### Claude Code
 
-- **Files:** `~/.claude/projects/<project-key>/<session-id>.jsonl`. The project key is the workspace path with every non-alphanumeric character replaced by `-` (`/data/projects/my_app` → `-data-projects-my-app`). `claude --resume` only finds sessions under the key of the folder it runs in.
-- **Reading:** only `user` and `assistant` entries become messages. Text blocks become content, `tool_use`/`tool_result` blocks become structured tool calls and results, and other blocks (thinking, images) are skipped. The **latest** `cwd` is the workspace; `gitBranch` follows the folder it was recorded in and `HEAD` is ignored. The session ID comes from the first `sessionId`, else the file name. The title is the latest `away_summary` recap, else the first user message that isn't harness chrome. The native name (shown by `list`) is the `/rename` custom title, else the AI title, else a `summary` entry, else the `away_summary`.
-- **Writing:** one JSONL entry per message, linked by `parentUuid`. Every non-assistant role becomes a `user` entry. Tool calls and results are native `tool_use`/`tool_result` blocks; tool inputs are coerced to JSON objects, since the Anthropic API requires that. Each entry carries `cwd` (the workspace), `sessionId` (a new UUIDv4), `version: "casr"` and `gitBranch: "main"`. The file ends with a newline, so the first record Claude Code appends on resume isn't glued to the last line.
+- **Files.** Sessions live in `~/.claude/projects/<project-key>/<session-id>.jsonl`. The project key is the workspace path with every non-alphanumeric character replaced by `-` (`/data/projects/my_app` → `-data-projects-my-app`). `claude --resume` only finds sessions under the key of the folder it runs in.
+- **Reading.** Only `user` and `assistant` entries become messages. Text blocks become content, `tool_use`/`tool_result` blocks become structured tool calls and results, and other blocks (thinking, images) are skipped. The **latest** `cwd` is the workspace. `gitBranch` follows the folder it was recorded in, and `HEAD` is ignored. The session ID comes from the first `sessionId`, else the file name. The title is the latest `away_summary` recap, else the first user message that isn't harness chrome. The native name (shown by `list`) is the `/rename` custom title, else the AI title, else a `summary` entry, else the `away_summary`.
+- **Writing.** casr writes one JSONL entry per message, linked by `parentUuid`. Every non-assistant role becomes a `user` entry. Tool calls and results are native `tool_use`/`tool_result` blocks. Tool inputs are coerced to JSON objects, since the Anthropic API requires that. Each entry carries `cwd` (the workspace), `sessionId` (a new UUIDv4), `version: "casr"` and `gitBranch: "main"`. The file ends with a newline, so the first record Claude Code appends on resume isn't glued to the last line.
 
 ### Codex
 
@@ -1088,30 +1088,30 @@ See [How Sessions Are Written for Codex](#how-sessions-are-written-for-codex).
 
 ### Gemini CLI
 
-- **Files:** `~/.gemini/tmp/<sha256-of-workspace-path>/chats/session-*.json`, one JSON object per session (`sessionId`, `projectHash`, `startTime`, `lastUpdated`, `messages`).
-- **Roles:** `user`; `gemini` or `model` for assistant replies.
-- **Writing:** `session-<YYYY-MM-DDThh-mm>-<id-prefix>.json` under the workspace's hash folder.
+- **Files.** Sessions live in `~/.gemini/tmp/<sha256-of-workspace-path>/chats/session-*.json`, one JSON object per session (`sessionId`, `projectHash`, `startTime`, `lastUpdated`, `messages`).
+- **Roles.** User messages are `user`, and assistant replies are `gemini` or `model`.
+- **Writing.** casr writes `session-<YYYY-MM-DDThh-mm>-<id-prefix>.json` under the workspace's hash folder.
 
 ### Antigravity CLI
 
-- **Files:** `~/.gemini/antigravity-cli/conversations/<uuid>.db` (SQLite with protobuf blobs, used to list conversations and as a title fallback) and `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` (the readable transcript).
-- **Steps:** `USER_EXPLICIT` → user (the `<USER_REQUEST>` wrapper is removed), `MODEL` → assistant, `SYSTEM` → system; housekeeping steps are skipped.
-- **Resume command** always pins the model: `agy --conversation <uuid> --model "Gemini 3.1 Pro (High)"`.
+- **Files.** Conversations live in `~/.gemini/antigravity-cli/conversations/<uuid>.db` (SQLite with protobuf blobs, used to list conversations and as a title fallback) and `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` (the readable transcript).
+- **Steps.** `USER_EXPLICIT` becomes user (the `<USER_REQUEST>` wrapper is removed), `MODEL` becomes assistant and `SYSTEM` becomes system. Housekeeping steps are skipped.
+- **Resume command.** casr prints `agy --conversation <uuid> --model "Gemini 3.1 Pro (High)"`, which always pins the model.
 
 ### Cursor
 
-- **Store:** `state.vscdb` SQLite under Cursor's config folder. Modern sessions live in `cursorDiskKV` (`composerData:<id>` for the session, `bubbleId:<composerId>:<bubbleId>` for each message); older ones in `ItemTable`.
-- **Addressing:** casr uses a virtual path `state.vscdb/<encoded-session-id>` for lookup and verification.
+- **Store.** Sessions live in the `state.vscdb` SQLite database under Cursor's config folder. Modern sessions are in `cursorDiskKV` (`composerData:<id>` for the session, `bubbleId:<composerId>:<bubbleId>` for each message), and older ones are in `ItemTable`.
+- **Addressing.** casr uses a virtual path `state.vscdb/<encoded-session-id>` for lookup and verification.
 
 ### Aider
 
-- **File:** `.aider.chat.history.md`, an append-only Markdown log holding many sessions. `# aider chat started at …` starts a session, `####` lines are user messages, `>` lines are tool output, other text is the assistant.
-- **IDs:** Aider has none, so casr derives one from the session's start time (`YYYY-MM-DDThh-mm-ss`) and addresses it as `<history-file>/<id>`.
-- **Writing:** casr appends a new `# aider chat started at …` session to `.aider.chat.history.md` in `AIDER_HOME` if it is set, else in the workspace. The whole file is rewritten atomically and the previous version is kept as `.aider.chat.history.md.bak` (then `.bak.1`, …), whether or not you pass `--force`.
+- **File.** Sessions live in `.aider.chat.history.md`, an append-only Markdown log holding many sessions. `# aider chat started at …` starts a session, `####` lines are user messages, `>` lines are tool output, other text is the assistant.
+- **IDs.** Aider has none, so casr derives one from the session's start time (`YYYY-MM-DDThh-mm-ss`) and addresses it as `<history-file>/<id>`.
+- **Writing.** casr appends a new `# aider chat started at …` session to `.aider.chat.history.md` in `AIDER_HOME` if it is set, else in the workspace. The whole file is rewritten atomically and the previous version is kept as `.aider.chat.history.md.bak` (then `.bak.1`, …), whether or not you pass `--force`.
 
 ### Others
 
-Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`; numeric IDs), OpenCode (see [Provider notes](#provider-notes)), ChatGPT (`mapping` tree JSON, unencrypted v1 only), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (flexible field names), Factory (`session_start` header plus `message` entries), OpenClaw and Pi-Agent (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Each provider file in `src/providers/` opens with a description of its format.
+The remaining formats are Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`, and numeric IDs), OpenCode (see [Provider notes](#provider-notes)), ChatGPT (`mapping` tree JSON, unencrypted v1 only), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (flexible field names), Factory (`session_start` header plus `message` entries), OpenClaw and Pi-Agent (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Each provider file in `src/providers/` opens with a description of its format.
 
 ---
 
@@ -1123,24 +1123,24 @@ Implement `Provider` (`src/providers/mod.rs`) in `src/providers/<name>.rs` and a
 |---|---|---|
 | `name()`, `slug()`, `cli_alias()` | Yes | Display name, slug stored in sessions, short alias |
 | `detect()` | Yes | Installed or not, with evidence strings (binary on `PATH`, data folder present) |
-| `session_roots()` | Yes | Folders where sessions live; used for `--source <path>` ownership and `list` walks |
+| `session_roots()` | Yes | Folders where sessions live, used for `--source <path>` ownership and `list` walks |
 | `owns_session(id)` | Yes | Return the session's path if this provider has it |
 | `read_session(path)` | Yes | Native format → `CanonicalSession` |
-| `write_session(session, opts)` | Yes | `CanonicalSession` → native format via `pipeline::atomic_write`; return paths, new ID and resume command |
+| `write_session(session, opts)` | Yes | `CanonicalSession` → native format via `pipeline::atomic_write`, returning paths, new ID and resume command |
 | `resume_command(id)` | Yes | The exact command a user should run |
 | `list_sessions()` | No | Enumerate sessions when several live in one file or database |
-| `translate_harness_records(session, target)` | No | Rewrite this tool's own harness records for another tool (default: no change) |
-| `render_harness_context(context)` | No | Render another tool's `HarnessContext` natively (default: plain text) |
+| `translate_harness_records(session, target)` | No | Rewrite this tool's own harness records for another tool (no change by default) |
+| `render_harness_context(context)` | No | Render another tool's `HarnessContext` natively (plain text by default) |
 
-Conventions:
+Follow these conventions.
 
 - Support an environment variable that relocates the provider's data, so tests and users can sandbox it.
 - Skip malformed lines with a `warn!` instead of failing, unless the session is unusable.
 - Keep the raw record in `message.extra` and provider fields in `session.metadata`.
-- Read your own output back exactly; the pipeline's verification will catch you otherwise.
+- Read your own output back exactly, or the pipeline's verification will catch you.
 - Never invent a workspace path.
 
-Tests to add: reader and writer unit tests next to the code, fixtures under `tests/fixtures/<provider>/`, round-trip tests (`read(write(read(x)))`), and CLI coverage through `list`, `info` and `resume`.
+Add reader and writer unit tests next to the code, fixtures under `tests/fixtures/<provider>/`, round-trip tests (`read(write(read(x)))`), and CLI coverage through `list`, `info` and `resume`.
 
 ---
 
@@ -1173,7 +1173,7 @@ cross_agent_session_resumer/
 └── docs/                   CASS porting notes and independence policy
 ```
 
-casr adapts some reader logic from [coding_agent_session_search](https://github.com/Dicklesworthstone/coding_agent_session_search) (CASS) but never depends on it at build or run time; `docs/cass-independence-policy.md` explains why, and CI enforces it.
+casr adapts some reader logic from [coding_agent_session_search](https://github.com/Dicklesworthstone/coding_agent_session_search) (CASS) but never depends on it at build or run time. `docs/cass-independence-policy.md` explains why, and CI enforces it.
 
 ---
 
@@ -1185,7 +1185,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Run part of the suite:
+These commands run part of the suite.
 
 ```bash
 cargo test --lib                          # unit tests next to the code
@@ -1194,7 +1194,7 @@ cargo test --test roundtrip_test          # cross-provider round-trip matrix
 cargo test --lib providers::codex         # one module's unit tests
 ```
 
-Integration suites in `tests/`:
+The integration suites live in `tests/`.
 
 | Suite | Covers |
 |---|---|
@@ -1211,7 +1211,7 @@ Integration suites in `tests/`:
 | `scalability_test.rs` | Large-session performance |
 | `trace_event_test.rs`, `verbose_trace_test.rs` | Logging output |
 
-Shell harnesses:
+There are also three shell harnesses.
 
 ```bash
 bash scripts/e2e_test.sh            # full matrix, error cases and JSON output, in temp homes
@@ -1242,7 +1242,7 @@ If the tool keeps its data somewhere unusual, set its override variable (see [Co
 
 ### `Session '<id>' found in multiple providers`
 
-Two tools claim the same ID. The message lists them; choose one:
+Two tools claim the same ID. The message lists them, so choose one with `--source`.
 
 ```bash
 casr resume cc <id> --source cod
@@ -1250,7 +1250,7 @@ casr resume cc <id> --source cod
 
 ### `Unknown provider alias '<x>'`
 
-The message lists every valid alias. Common slips: `codex` and `cod` both work, but `cx` does not; `claude`, `cc` and `claude-code` all work.
+The message lists every valid alias. For example, `codex` and `cod` both work, but `cx` does not. `claude`, `cc` and `claude-code` all work.
 
 ### Codex says "No saved session found with ID"
 
@@ -1258,7 +1258,7 @@ casr couldn't register the session in Codex's thread index. Look for a warning l
 
 ### Claude Code says the session doesn't exist
 
-`claude --resume` only looks in the project folder for the directory you run it from. Run it from the session's workspace, or convert again with the folder you want:
+`claude --resume` only looks in the project folder for the directory you run it from. Run it from the session's workspace, or convert again with the folder you want.
 
 ```bash
 casr resume cc <id> --workspace ~/projects/myapp
@@ -1271,7 +1271,7 @@ The source session is one-sided, for example a session that was opened and close
 
 ### `Written file(s) could not be read back (…). This is a bug in casr.`
 
-The writer and reader disagree. casr has already removed the written files and restored any backup. Re-run with `--trace` to see where they differ:
+The writer and reader disagree. casr has already removed the written files and restored any backup. Re-run with `--trace` to see where they differ.
 
 ```bash
 casr resume cod <id> --trace 2> casr-trace.log
@@ -1279,11 +1279,11 @@ casr resume cod <id> --trace 2> casr-trace.log
 
 ### `Antigravity (agy) is read/resume-only`
 
-casr can't create Antigravity conversations. Convert from `agy` to another tool instead: `casr resume cc <agy-uuid> --source agy`.
+casr can't create Antigravity conversations. Convert from `agy` to another tool instead, for example with `casr resume cc <agy-uuid> --source agy`.
 
 ### The target has less history than the source
 
-The context budget trimmed it; the warnings say what was dropped. Send everything with:
+The context budget trimmed it, and the warnings say what was dropped. To send everything, run this.
 
 ```bash
 casr resume cod <id> --max-context-tokens 0 --max-tool-output 0
@@ -1291,7 +1291,7 @@ casr resume cod <id> --max-context-tokens 0 --max-tool-output 0
 
 ### `--workspace … does not exist`
 
-A warning, not an error. The session is written with that folder; create it before resuming, or Claude Code won't find the session.
+casr only warns about this and still writes the session with that folder. Create the folder before resuming, or Claude Code won't find the session.
 
 ### Wrong source tool detected
 
@@ -1303,29 +1303,29 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 
 | Area | Current state |
 |---|---|
-| Images | Not carried over. Claude Code image blocks are dropped; the target sees `[Image #1]`-style text with no picture. A Claude Code `[Image: source: …]` note survives as a notice, so the target learns the file path but not the pixels |
+| Images | Not carried over. Claude Code image blocks are dropped, and the target sees `[Image #1]`-style text with no picture. A Claude Code `[Image: source: …]` note survives as a notice, so the target learns the file path but not the pixels |
 | Thinking and reasoning | Claude Code thinking blocks are not read. Reasoning traces from Codex, Grok, Kiro and OpenCode are dropped unless `--keep-reasoning` |
-| Harness translation | Implemented for Claude Code sources only. Native rendering exists for Codex; other targets get plain text. Records from other sources pass through unchanged |
-| Antigravity CLI | Read only; can't be a target |
-| OpenCode | Writes only into the legacy database layout; 1.x and 2.x databases are read only |
-| ChatGPT | Only unencrypted v1 desktop conversations; default location is macOS only |
-| Resume commands | Cursor, Cline and OpenCode can only be opened, not resumed by ID; Amp is resumed by referencing the thread in a new prompt |
-| Codex thread index | Needs an existing `~/.codex/state_*.sqlite` with a schema casr can fill; otherwise `codex resume <id>` may not find the session |
+| Harness translation | Implemented for Claude Code sources only. Native rendering exists for Codex, and other targets get plain text. Records from other sources pass through unchanged |
+| Antigravity CLI | Read only, so it can't be a target |
+| OpenCode | Writes only into the legacy database layout. 1.x and 2.x databases are read only |
+| ChatGPT | Only unencrypted v1 desktop conversations, and the default location is macOS only |
+| Resume commands | Cursor, Cline and OpenCode can only be opened, not resumed by ID. Amp is resumed by referencing the thread in a new prompt |
+| Codex thread index | Needs an existing `~/.codex/state_*.sqlite` with a schema casr can fill. Otherwise `codex resume <id>` may not find the session |
 | Claude Code output | Every written entry has `gitBranch: "main"` and `version: "casr"`, whatever the source recorded |
 | Tool side effects | Tool calls are history. The target does not re-run them and doesn't know their results beyond the recorded (possibly trimmed) output |
 | Snapshot | A conversion copies the session as it is at that moment. Later turns in either tool stay separate |
-| Format drift | Provider formats are undocumented and change; a new version of a tool can need reader or writer updates |
-| Prebuilt binaries | None for this fork; upstream binaries lack the fork's changes |
+| Format drift | Provider formats are undocumented and change, so a new version of a tool can need reader or writer updates |
+| Prebuilt binaries | None for this fork, and upstream binaries lack the fork's changes |
 
 ---
 
 ## Editor and Terminal Integrations
 
-Community-built shortcuts that wrap casr:
+One community-built shortcut wraps casr.
 
-- **iTerm2 (macOS):** [pirate/iterm-agent-fork](https://github.com/pirate/iterm-agent-fork), a hotkey that forks the active session into a different coding agent through casr.
+- **iTerm2 (macOS).** [pirate/iterm-agent-fork](https://github.com/pirate/iterm-agent-fork) is a hotkey that forks the active session into a different coding agent through casr.
 
-These are external projects and use whichever casr is on your `PATH`.
+It is an external project and uses whichever casr is on your `PATH`.
 
 ---
 
@@ -1337,7 +1337,7 @@ No. It only reads the source. It writes new files into the target tool's storage
 
 ### Can I convert the Claude Code session I'm in right now?
 
-Yes: `casr resume cod "$CLAUDE_CODE_SESSION_ID"`, typed after `!` or run by Claude. The conversion captures the session up to that moment.
+Yes. Type `casr resume cod "$CLAUDE_CODE_SESSION_ID"` after `!`, or have Claude run it. The conversion captures the session up to that moment.
 
 ### Why does every conversion produce a new session ID?
 
@@ -1345,11 +1345,11 @@ Writers mint a fresh UUID so a conversion never overwrites an earlier one or the
 
 ### How do I know which casr I'm running?
 
-`casr --version`. Upstream and this fork are both `0.5.0`; the git SHA in parentheses tells them apart.
+Run `casr --version`. Upstream and this fork are both `0.5.0`, but the git SHA in parentheses tells them apart.
 
 ### What if the target file already exists?
 
-casr stops with `SessionConflict`. With `--force` it renames the old file to `.bak` (then `.bak.1`, …) and writes the new one. Because most writers use a new ID each time, this rarely happens. Shared index files are the exception: Aider always appends to `.aider.chat.history.md`, and Cline always adds the new task to `state/taskHistory.json`; both keep the previous file as a `.bak`.
+casr stops with `SessionConflict`. With `--force` it renames the old file to `.bak` (then `.bak.1`, …) and writes the new one. Because most writers use a new ID each time, this rarely happens. Shared index files are the exception. Aider always appends to `.aider.chat.history.md`, and Cline always adds the new task to `state/taskHistory.json`. Both keep the previous file as a `.bak`.
 
 ### Can I convert within the same provider?
 
@@ -1357,7 +1357,7 @@ Yes, but without `--enrich` it is a no-op that prints the original resume comman
 
 ### Does the target tool need to be installed?
 
-No. casr warns that the target isn't detected and writes the files anyway; you need the tool only to resume.
+No. casr warns that the target isn't detected and writes the files anyway. You need the tool only to resume.
 
 ### Why did `--dry-run` report more messages than the real conversion?
 
@@ -1365,7 +1365,7 @@ The dry run stops before the context budget, which can drop reasoning traces and
 
 ### Why doesn't the Codex UI show the shell commands I ran in Claude Code?
 
-They are written as Codex context records for the model only, the way Codex records its own shell commands and folder changes. The model sees them; the transcript lists only what you typed.
+They are written as Codex context records for the model only, the way Codex records its own shell commands and folder changes. The model sees them, but the transcript lists only what you typed.
 
 ### Can I script casr?
 
@@ -1377,13 +1377,13 @@ Yes. Use `--json`, check the exit code (`0` success, `1` failure, `2` usage erro
 
 ### Is my data sent anywhere?
 
-No. casr reads and writes local files only; it makes no network requests.
+No. casr reads and writes local files only and makes no network requests.
 
 ---
 
 ## About Contributions
 
-This repository is a fork. casr was created by Jeffrey Emanuel, and his policy for the original project follows. Please don't report problems with this fork's changes to the upstream project; that code isn't in it.
+This repository is a fork. casr was created by Jeffrey Emanuel, and his policy for the original project follows. Please don't report problems with this fork's changes to the upstream project, because that code isn't in it.
 
 *About Contributions:* Please don't take this the wrong way, but I do not accept outside contributions for any of my projects. I simply don't have the mental bandwidth to review anything, and it's my name on the thing, so I'm responsible for any problems it causes; thus, the risk-reward is highly asymmetric from my perspective. I'd also have to worry about other "stakeholders," which seems unwise for tools I mostly make for myself for free. Feel free to submit issues, and even PRs if you want to illustrate a proposed fix, but know I won't merge them directly. Instead, I'll have Claude or Codex review submissions via `gh` and independently decide whether and how to address them. Bug reports in particular are welcome. Sorry if this offends, but I want to avoid wasted time and hurt feelings. I understand this isn't in sync with the prevailing open-source ethos that seeks community contributions, but it's the only way I can move at this velocity and keep my sanity.
 
