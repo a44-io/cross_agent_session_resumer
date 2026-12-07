@@ -8,9 +8,16 @@
 //! Each line: `{ "type": "session_meta|response_item|event_msg", "timestamp": …, "payload": {…} }`
 //!
 //! - `session_meta` → workspace (`payload.cwd`), session ID (`payload.id`).
-//! - `response_item` → main conversational messages (`payload.role`, `payload.content`).
+//! - `response_item` → main conversational messages (`payload.role`, `payload.content`);
+//!   this is the model-visible history Codex replays on resume.
 //! - `event_msg` → sub-typed: `user_message`, `agent_reasoning` (conversational);
+//!   `agent_message` (UI mirror of an assistant reply, skipped on read);
 //!   `token_count`, `turn_aborted` (non-conversational).
+//!
+//! The writer mirrors each user prompt and assistant reply into both a
+//! `response_item` (what the model sees) and an `event_msg` (what the Codex UI
+//! shows), and writes tool calls/results as text blocks Codex can parse. See
+//! `codex_events_for_message` and `codex_response_content`.
 //!
 //! ## Legacy JSON format
 //!
@@ -751,68 +758,89 @@ fn register_thread_in_db(
 ///
 /// `msg_ts` is the event timestamp as an RFC3339 string, matching the
 /// top-level `timestamp` format current Codex readers expect.
+///
+/// Codex keeps two parallel records of a conversation, and a message written
+/// to only one of them is invisible to the other side:
+///
+/// - `response_item`s are the model-visible history replayed on resume. A
+///   prompt written only as `event_msg(user_message)` never reaches the model.
+/// - `event_msg`s (`user_message`, `agent_message`) drive the UI transcript
+///   (`codex resume`, app-server `thread/read`). A reply written only as a
+///   `response_item` never shows up in the resumed conversation.
+///
+/// Conversational turns are therefore mirrored into both, in the same order
+/// Codex's own external-session importer uses (UI event first, then the
+/// response item). The reader collapses the mirrored user pair and ignores
+/// `agent_message`, so read-back sees exactly one message per canonical
+/// message.
 fn codex_events_for_message(msg: &CanonicalMessage, msg_ts: &str) -> Vec<serde_json::Value> {
-    // User messages that carry tool payloads must be serialized as response_item
-    // envelopes; event_msg/user_message cannot represent tool_use/tool_result blocks.
-    let user_needs_response_item = msg.role == MessageRole::User
-        && (!msg.tool_calls.is_empty() || !msg.tool_results.is_empty());
-
-    match msg.role {
-        MessageRole::User if !user_needs_response_item => vec![serde_json::json!({
+    if msg.role == MessageRole::Assistant && msg.author.as_deref() == Some("reasoning") {
+        return vec![serde_json::json!({
             "type": "event_msg",
             "timestamp": msg_ts,
             "payload": {
-                "type": "user_message",
-                "message": msg.content,
+                "type": "agent_reasoning",
+                "text": msg.content,
             }
-        })],
-        MessageRole::User => vec![serde_json::json!({
-            "type": "response_item",
-            "timestamp": msg_ts,
-            "payload": {
-                "type": "message",
-                "role": codex_role_string(&msg.role),
-                "content": codex_response_content(msg),
-            }
-        })],
-        MessageRole::Assistant if msg.author.as_deref() == Some("reasoning") => {
-            vec![serde_json::json!({
+        })];
+    }
+
+    let content = codex_response_content(msg);
+    let mut events = Vec::with_capacity(3);
+
+    match msg.role {
+        // A user turn that only carries tool payloads is the tail of the
+        // previous assistant turn, not a prompt: it gets no UI entry.
+        MessageRole::User if msg.tool_calls.is_empty() && msg.tool_results.is_empty() => {
+            events.push(serde_json::json!({
                 "type": "event_msg",
                 "timestamp": msg_ts,
                 "payload": {
-                    "type": "agent_reasoning",
-                    "text": msg.content,
+                    "type": "user_message",
+                    "message": msg.content,
                 }
-            })]
+            }));
         }
-        MessageRole::Assistant
-        | MessageRole::Tool
-        | MessageRole::System
-        | MessageRole::Other(_) => {
-            let mut events = vec![serde_json::json!({
-                "type": "response_item",
-                "timestamp": msg_ts,
-                "payload": {
-                    "type": "message",
-                    "role": codex_role_string(&msg.role),
-                    "content": codex_response_content(msg),
-                }
-            })];
-
-            if let Some(info) = codex_token_count_info(&msg.extra) {
+        MessageRole::Assistant => {
+            let display = codex_content_display_text(&content);
+            if !display.trim().is_empty() {
                 events.push(serde_json::json!({
                     "type": "event_msg",
                     "timestamp": msg_ts,
                     "payload": {
-                        "type": "token_count",
-                        "info": info,
+                        "type": "agent_message",
+                        "message": display,
                     }
                 }));
             }
-
-            events
         }
+        _ => {}
     }
+
+    events.push(serde_json::json!({
+        "type": "response_item",
+        "timestamp": msg_ts,
+        "payload": {
+            "type": "message",
+            "role": codex_role_string(&msg.role),
+            "content": content,
+        }
+    }));
+
+    if msg.role != MessageRole::User
+        && let Some(info) = codex_token_count_info(&msg.extra)
+    {
+        events.push(serde_json::json!({
+            "type": "event_msg",
+            "timestamp": msg_ts,
+            "payload": {
+                "type": "token_count",
+                "info": info,
+            }
+        }));
+    }
+
+    events
 }
 
 fn codex_role_string(role: &MessageRole) -> String {
@@ -825,6 +853,27 @@ fn codex_role_string(role: &MessageRole) -> String {
     }
 }
 
+/// Sidecar field carrying a structured tool call on a rendered text block.
+const CASR_TOOL_CALL_FIELD: &str = "casr_tool_call";
+/// Sidecar field carrying a structured tool result on a rendered text block.
+const CASR_TOOL_RESULT_FIELD: &str = "casr_tool_result";
+/// Tag Codex's own external-session importer wraps foreign tool calls in.
+const EXTERNAL_AGENT_TOOL_CALL_TAG: &str = "external_agent_tool_call";
+/// Tag Codex's own external-session importer wraps foreign tool results in.
+const EXTERNAL_AGENT_TOOL_RESULT_TAG: &str = "external_agent_tool_result";
+
+/// Build the `content` array of a Codex `response_item` message.
+///
+/// Codex deserializes message content into a closed set of block types
+/// (`input_text`, `input_image`, `output_text`) with no catch-all, so a single
+/// foreign block (e.g. Anthropic-style `tool_use` / `tool_result`) makes Codex
+/// drop the whole message, text included. Tool calls and results are
+/// therefore written as text blocks the model can read, rendered in the same
+/// `[external_agent_tool_call: …]` / `[external_agent_tool_result]` tags Codex's
+/// own importer uses for sessions from other agents. Each such block also
+/// carries the structured call/result in a sidecar field (Codex ignores
+/// unknown fields) so the reader can restore it losslessly and keep it out of
+/// the message text.
 fn codex_response_content(msg: &CanonicalMessage) -> serde_json::Value {
     let mut blocks: Vec<serde_json::Value> = Vec::new();
 
@@ -845,19 +894,25 @@ fn codex_response_content(msg: &CanonicalMessage) -> serde_json::Value {
 
     for tc in &msg.tool_calls {
         blocks.push(serde_json::json!({
-            "type": "tool_use",
-            "id": tc.id.as_deref().unwrap_or(""),
-            "name": tc.name,
-            "input": tc.arguments,
+            "type": text_type,
+            "text": render_tool_call(tc),
+            CASR_TOOL_CALL_FIELD: {
+                "id": tc.id,
+                "name": tc.name,
+                "input": tc.arguments,
+            },
         }));
     }
 
     for tr in &msg.tool_results {
         blocks.push(serde_json::json!({
-            "type": "tool_result",
-            "tool_use_id": tr.call_id.as_deref().unwrap_or(""),
-            "content": tr.content,
-            "is_error": tr.is_error,
+            "type": text_type,
+            "text": render_tool_result(tr),
+            CASR_TOOL_RESULT_FIELD: {
+                "tool_use_id": tr.call_id,
+                "content": tr.content,
+                "is_error": tr.is_error,
+            },
         }));
     }
 
@@ -870,6 +925,58 @@ fn codex_response_content(msg: &CanonicalMessage) -> serde_json::Value {
     }
 
     serde_json::Value::Array(blocks)
+}
+
+/// Render a tool call as model-readable text in Codex's importer tag format.
+fn render_tool_call(tc: &ToolCall) -> String {
+    let input = match &tc.arguments {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    };
+    match input {
+        Some(input) if !input.is_empty() => format!(
+            "[{EXTERNAL_AGENT_TOOL_CALL_TAG}: {}]\ninput: {input}\n[/{EXTERNAL_AGENT_TOOL_CALL_TAG}]",
+            tc.name
+        ),
+        _ => format!(
+            "[{EXTERNAL_AGENT_TOOL_CALL_TAG}: {}]\n[/{EXTERNAL_AGENT_TOOL_CALL_TAG}]",
+            tc.name
+        ),
+    }
+}
+
+/// Render a tool result as model-readable text in Codex's importer tag format.
+fn render_tool_result(tr: &ToolResult) -> String {
+    let label = if tr.is_error {
+        format!("[{EXTERNAL_AGENT_TOOL_RESULT_TAG}: error]")
+    } else {
+        format!("[{EXTERNAL_AGENT_TOOL_RESULT_TAG}]")
+    };
+    if tr.content.is_empty() {
+        format!("{label}\n[/{EXTERNAL_AGENT_TOOL_RESULT_TAG}]")
+    } else {
+        format!(
+            "{label}\n{}\n[/{EXTERNAL_AGENT_TOOL_RESULT_TAG}]",
+            tr.content
+        )
+    }
+}
+
+/// Join every text block of a written `content` array — the message text plus
+/// rendered tool calls/results — into the text shown in the Codex UI.
+fn codex_content_display_text(content: &serde_json::Value) -> String {
+    content
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| block.get("text").and_then(|v| v.as_str()))
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+        .unwrap_or_default()
 }
 
 fn codex_token_count_info(extra: &serde_json::Value) -> Option<serde_json::Value> {
@@ -1372,6 +1479,13 @@ fn codex_extract_text_content(content: Option<&serde_json::Value>) -> String {
                 match block {
                     serde_json::Value::String(s) => parts.push(s.clone()),
                     serde_json::Value::Object(obj) => {
+                        // Rendered tool call/result blocks are restored as
+                        // structured tool payloads, not message text.
+                        if obj.contains_key(CASR_TOOL_CALL_FIELD)
+                            || obj.contains_key(CASR_TOOL_RESULT_FIELD)
+                        {
+                            continue;
+                        }
                         let block_type = obj.get("type").and_then(|v| v.as_str());
                         if (matches!(
                             block_type,
@@ -1397,6 +1511,9 @@ fn codex_extract_text_content(content: Option<&serde_json::Value>) -> String {
 }
 
 /// Extract tool calls from Codex content blocks.
+///
+/// Recognizes both Anthropic-style `tool_use` blocks and the rendered text
+/// blocks casr writes, whose structured call lives in [`CASR_TOOL_CALL_FIELD`].
 fn codex_extract_tool_calls(content: Option<&serde_json::Value>) -> Vec<ToolCall> {
     let Some(serde_json::Value::Array(blocks)) = content else {
         return vec![];
@@ -1405,23 +1522,32 @@ fn codex_extract_tool_calls(content: Option<&serde_json::Value>) -> Vec<ToolCall
         .iter()
         .filter_map(|block| {
             let obj = block.as_object()?;
-            if obj.get("type")?.as_str()? != "tool_use" {
-                return None;
-            }
+            let call = match obj.get(CASR_TOOL_CALL_FIELD) {
+                Some(sidecar) => sidecar.as_object()?,
+                None if obj.get("type")?.as_str()? == "tool_use" => obj,
+                None => return None,
+            };
             Some(ToolCall {
-                id: obj.get("id").and_then(|v| v.as_str()).map(String::from),
-                name: obj
+                id: call.get("id").and_then(|v| v.as_str()).map(String::from),
+                name: call
                     .get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown")
                     .to_string(),
-                arguments: obj.get("input").cloned().unwrap_or(serde_json::Value::Null),
+                arguments: call
+                    .get("input")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
             })
         })
         .collect()
 }
 
 /// Extract tool results from Codex content blocks.
+///
+/// Recognizes both Anthropic-style `tool_result` blocks and the rendered text
+/// blocks casr writes, whose structured result lives in
+/// [`CASR_TOOL_RESULT_FIELD`].
 fn codex_extract_tool_results(content: Option<&serde_json::Value>) -> Vec<ToolResult> {
     let Some(serde_json::Value::Array(blocks)) = content else {
         return vec![];
@@ -1430,9 +1556,11 @@ fn codex_extract_tool_results(content: Option<&serde_json::Value>) -> Vec<ToolRe
         .iter()
         .filter_map(|block| {
             let obj = block.as_object()?;
-            if obj.get("type")?.as_str()? != "tool_result" {
-                return None;
-            }
+            let obj = match obj.get(CASR_TOOL_RESULT_FIELD) {
+                Some(sidecar) => sidecar.as_object()?,
+                None if obj.get("type")?.as_str()? == "tool_result" => obj,
+                None => return None,
+            };
             Some(ToolResult {
                 call_id: obj
                     .get("tool_use_id")
@@ -1564,7 +1692,10 @@ fn session_meta_id(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Codex, codex_events_for_message, rollout_path};
+    use super::{
+        CASR_TOOL_CALL_FIELD, CASR_TOOL_RESULT_FIELD, Codex, codex_events_for_message,
+        render_tool_call, render_tool_result, rollout_path,
+    };
     use serde_json::json;
     use std::path::Path;
 
@@ -1618,20 +1749,46 @@ mod tests {
         };
 
         let events = codex_events_for_message(&msg, "2026-02-09T06:07:08.000Z");
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0]["type"], "response_item");
-        assert_eq!(events[0]["payload"]["type"], "message");
-        let content_blocks = events[0]["payload"]["content"]
+        assert_eq!(events.len(), 3);
+
+        // UI mirror: the reply text plus rendered tool payloads.
+        assert_eq!(events[0]["type"], "event_msg");
+        assert_eq!(events[0]["payload"]["type"], "agent_message");
+        let display = events[0]["payload"]["message"].as_str().unwrap();
+        assert!(display.starts_with("Applied the patch"));
+        assert!(display.contains("[external_agent_tool_call: apply_patch]"));
+        assert!(display.contains("[external_agent_tool_result]\nok\n"));
+
+        // Model-visible history: only block types Codex can deserialize.
+        assert_eq!(events[1]["type"], "response_item");
+        assert_eq!(events[1]["payload"]["type"], "message");
+        let content_blocks = events[1]["payload"]["content"]
             .as_array()
             .expect("response_item content should be array");
-        assert!(content_blocks.iter().any(|b| b["type"] == "tool_use"));
-        assert!(content_blocks.iter().any(|b| b["type"] == "tool_result"));
+        assert_eq!(content_blocks.len(), 3);
+        assert!(content_blocks.iter().all(|b| b["type"] == "output_text"));
+        assert_eq!(content_blocks[0]["text"], "Applied the patch");
+        assert_eq!(
+            content_blocks[1]["text"],
+            "[external_agent_tool_call: apply_patch]\n\
+             input: {\"path\":\"src/providers/codex.rs\"}\n\
+             [/external_agent_tool_call]"
+        );
+        assert_eq!(content_blocks[1][CASR_TOOL_CALL_FIELD]["id"], "call-1");
+        assert_eq!(
+            content_blocks[2]["text"],
+            "[external_agent_tool_result]\nok\n[/external_agent_tool_result]"
+        );
+        assert_eq!(
+            content_blocks[2][CASR_TOOL_RESULT_FIELD]["tool_use_id"],
+            "call-1"
+        );
 
-        assert_eq!(events[1]["type"], "event_msg");
-        assert_eq!(events[1]["payload"]["type"], "token_count");
-        assert_eq!(events[1]["payload"]["info"]["input_tokens"], 11);
-        assert_eq!(events[1]["payload"]["info"]["output_tokens"], 22);
-        assert_eq!(events[1]["payload"]["info"]["total_tokens"], 33);
+        assert_eq!(events[2]["type"], "event_msg");
+        assert_eq!(events[2]["payload"]["type"], "token_count");
+        assert_eq!(events[2]["payload"]["info"]["input_tokens"], 11);
+        assert_eq!(events[2]["payload"]["info"]["output_tokens"], 22);
+        assert_eq!(events[2]["payload"]["info"]["total_tokens"], 33);
     }
 
     #[test]
@@ -1656,6 +1813,7 @@ mod tests {
         };
 
         let events = codex_events_for_message(&msg, "2026-02-09T06:07:08.000Z");
+        // Tool-only user turns are not prompts: no `user_message` UI entry.
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["type"], "response_item");
         assert_eq!(events[0]["payload"]["type"], "message");
@@ -1663,8 +1821,14 @@ mod tests {
         let blocks = events[0]["payload"]["content"]
             .as_array()
             .expect("response_item content should be array");
-        assert!(blocks.iter().any(|b| b["type"] == "tool_use"));
-        assert!(blocks.iter().any(|b| b["type"] == "tool_result"));
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks.iter().all(|b| b["type"] == "input_text"));
+        assert_eq!(blocks[0][CASR_TOOL_CALL_FIELD]["name"], "Read");
+        assert_eq!(blocks[1][CASR_TOOL_RESULT_FIELD]["content"], "fn main() {}");
+        assert_eq!(
+            blocks[1]["text"],
+            "[external_agent_tool_result]\nfn main() {}\n[/external_agent_tool_result]"
+        );
     }
 
     #[test]
@@ -1961,7 +2125,7 @@ not json
     use super::codex_role_string;
 
     #[test]
-    fn writer_user_event_format() {
+    fn writer_user_prompt_is_mirrored_to_ui_event_and_model_history() {
         let msg = CanonicalMessage {
             idx: 0,
             role: MessageRole::User,
@@ -1973,10 +2137,18 @@ not json
             extra: json!({}),
         };
         let events = codex_events_for_message(&msg, "2026-02-09T06:07:08.000Z");
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         assert_eq!(events[0]["type"], "event_msg");
         assert_eq!(events[0]["payload"]["type"], "user_message");
         assert_eq!(events[0]["payload"]["message"], "Hello from user");
+        // Without the response_item the prompt never reaches the model on resume.
+        assert_eq!(events[1]["type"], "response_item");
+        assert_eq!(events[1]["payload"]["role"], "user");
+        assert_eq!(
+            events[1]["payload"]["content"],
+            json!([{"type": "input_text", "text": "Hello from user"}])
+        );
+        assert_eq!(events[0]["timestamp"], events[1]["timestamp"]);
     }
 
     #[test]
@@ -2011,7 +2183,7 @@ not json
     }
 
     #[test]
-    fn writer_assistant_without_token_count_produces_one_event() {
+    fn writer_assistant_without_token_count_produces_ui_event_and_response_item() {
         let msg = CanonicalMessage {
             idx: 0,
             role: MessageRole::Assistant,
@@ -2025,10 +2197,182 @@ not json
         let events = codex_events_for_message(&msg, "2026-02-09T06:07:08.000Z");
         assert_eq!(
             events.len(),
-            1,
-            "Assistant without usage should produce one response_item"
+            2,
+            "Assistant without usage should produce an agent_message and a response_item"
         );
-        assert_eq!(events[0]["type"], "response_item");
+        // Without the agent_message the reply is missing from the resumed UI.
+        assert_eq!(events[0]["type"], "event_msg");
+        assert_eq!(events[0]["payload"]["type"], "agent_message");
+        assert_eq!(events[0]["payload"]["message"], "Simple reply");
+        assert_eq!(events[1]["type"], "response_item");
+        assert_eq!(events[1]["payload"]["role"], "assistant");
+    }
+
+    #[test]
+    fn writer_assistant_with_only_tool_calls_shows_rendered_calls_in_ui() {
+        let msg = CanonicalMessage {
+            idx: 0,
+            role: MessageRole::Assistant,
+            content: String::new(),
+            timestamp: None,
+            author: None,
+            tool_calls: vec![ToolCall {
+                id: Some("toolu_1".to_string()),
+                name: "Bash".to_string(),
+                arguments: json!({"command": "git status --short"}),
+            }],
+            tool_results: vec![],
+            extra: json!(null),
+        };
+        let events = codex_events_for_message(&msg, "2026-02-09T06:07:08.000Z");
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0]["payload"]["message"],
+            "[external_agent_tool_call: Bash]\n\
+             input: {\"command\":\"git status --short\"}\n\
+             [/external_agent_tool_call]"
+        );
+        let blocks = events[1]["payload"]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "no empty text block before the call");
+        assert_eq!(blocks[0]["type"], "output_text");
+    }
+
+    #[test]
+    fn render_tool_call_handles_string_and_null_arguments() {
+        let string_args = ToolCall {
+            id: None,
+            name: "apply_patch".to_string(),
+            arguments: json!("*** Begin Patch"),
+        };
+        assert_eq!(
+            render_tool_call(&string_args),
+            "[external_agent_tool_call: apply_patch]\ninput: *** Begin Patch\n[/external_agent_tool_call]"
+        );
+        let null_args = ToolCall {
+            id: None,
+            name: "noop".to_string(),
+            arguments: serde_json::Value::Null,
+        };
+        assert_eq!(
+            render_tool_call(&null_args),
+            "[external_agent_tool_call: noop]\n[/external_agent_tool_call]"
+        );
+    }
+
+    #[test]
+    fn render_tool_result_marks_errors_and_empty_output() {
+        let failed = ToolResult {
+            call_id: None,
+            content: "command failed".to_string(),
+            is_error: true,
+        };
+        assert_eq!(
+            render_tool_result(&failed),
+            "[external_agent_tool_result: error]\ncommand failed\n[/external_agent_tool_result]"
+        );
+        let empty = ToolResult {
+            call_id: None,
+            content: String::new(),
+            is_error: false,
+        };
+        assert_eq!(
+            render_tool_result(&empty),
+            "[external_agent_tool_result]\n[/external_agent_tool_result]"
+        );
+    }
+
+    #[test]
+    fn written_tool_session_reads_back_losslessly_with_codex_parseable_blocks() {
+        let messages = [
+            CanonicalMessage {
+                idx: 0,
+                role: MessageRole::User,
+                content: "Check the repo".to_string(),
+                timestamp: Some(1_700_000_000_000),
+                author: None,
+                tool_calls: vec![],
+                tool_results: vec![],
+                extra: json!(null),
+            },
+            CanonicalMessage {
+                idx: 1,
+                role: MessageRole::Assistant,
+                content: "Looking now.".to_string(),
+                timestamp: Some(1_700_000_001_000),
+                author: None,
+                tool_calls: vec![ToolCall {
+                    id: Some("toolu_1".to_string()),
+                    name: "Bash".to_string(),
+                    arguments: json!({"command": "git status --short"}),
+                }],
+                tool_results: vec![],
+                extra: json!(null),
+            },
+            CanonicalMessage {
+                idx: 2,
+                role: MessageRole::User,
+                content: String::new(),
+                timestamp: Some(1_700_000_002_000),
+                author: None,
+                tool_calls: vec![],
+                tool_results: vec![ToolResult {
+                    call_id: Some("toolu_1".to_string()),
+                    content: " M src/main.rs".to_string(),
+                    is_error: true,
+                }],
+                extra: json!(null),
+            },
+            CanonicalMessage {
+                idx: 3,
+                role: MessageRole::Assistant,
+                content: "One file is modified.".to_string(),
+                timestamp: Some(1_700_000_003_000),
+                author: None,
+                tool_calls: vec![],
+                tool_results: vec![],
+                extra: json!(null),
+            },
+        ];
+
+        let lines: Vec<String> = messages
+            .iter()
+            .flat_map(|m| {
+                let ts = jiff::Timestamp::from_millisecond(m.timestamp.unwrap()).unwrap();
+                codex_events_for_message(m, &format!("{ts:.3}"))
+            })
+            .map(|event| {
+                // Every response_item block must be a type Codex can deserialize.
+                if event["type"] == "response_item" {
+                    for block in event["payload"]["content"].as_array().unwrap() {
+                        let block_type = block["type"].as_str().unwrap();
+                        assert!(
+                            matches!(block_type, "input_text" | "output_text" | "input_image"),
+                            "Codex cannot parse content block type {block_type}"
+                        );
+                    }
+                }
+                event.to_string()
+            })
+            .collect();
+
+        let session = Codex
+            .read_jsonl(Path::new("/tmp/rollout-test.jsonl"), &lines.join("\n"))
+            .expect("written events should read back");
+
+        assert_eq!(session.messages.len(), messages.len());
+        for (written, read) in messages.iter().zip(&session.messages) {
+            assert_eq!(read.content, written.content);
+            assert_eq!(read.tool_calls.len(), written.tool_calls.len());
+            assert_eq!(read.tool_results.len(), written.tool_results.len());
+        }
+        let call = &session.messages[1].tool_calls[0];
+        assert_eq!(call.id.as_deref(), Some("toolu_1"));
+        assert_eq!(call.name, "Bash");
+        assert_eq!(call.arguments, json!({"command": "git status --short"}));
+        let result = &session.messages[2].tool_results[0];
+        assert_eq!(result.call_id.as_deref(), Some("toolu_1"));
+        assert_eq!(result.content, " M src/main.rs");
+        assert!(result.is_error);
     }
 
     // -----------------------------------------------------------------------

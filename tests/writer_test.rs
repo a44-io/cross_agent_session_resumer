@@ -499,11 +499,12 @@ fn writer_codex_output_valid_jsonl() {
 
     let content = std::fs::read_to_string(&written.paths[0]).unwrap();
     let lines: Vec<&str> = content.lines().collect();
-    // session_meta + 4 messages (2 user event_msg + 2 assistant response_item)
+    // session_meta + 4 messages, each mirrored as a UI event_msg
+    // (user_message / agent_message) plus a model-visible response_item.
     assert_eq!(
         lines.len(),
-        5,
-        "Codex should write session_meta + 4 message lines"
+        9,
+        "Codex should write session_meta + 2 lines per message"
     );
     for (i, line) in lines.iter().enumerate() {
         if let Err(e) = serde_json::from_str::<serde_json::Value>(line) {
@@ -749,17 +750,29 @@ fn writer_codex_assistant_messages_are_response_item() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
 
+    // Every message is model-visible history, so all four become response_items.
     let response_items: Vec<&serde_json::Value> = lines
         .iter()
         .filter(|l| l["type"] == "response_item")
         .collect();
     assert_eq!(
         response_items.len(),
-        2,
-        "Codex should have 2 response_item lines"
+        4,
+        "Codex should have a response_item for every message"
     );
-    assert_eq!(response_items[0]["payload"]["role"], "assistant");
-    assert_eq!(response_items[1]["payload"]["role"], "assistant");
+    let roles: Vec<&str> = response_items
+        .iter()
+        .map(|item| item["payload"]["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+
+    // Assistant replies are mirrored as agent_message so the resumed UI shows them.
+    let agent_messages: Vec<&str> = lines
+        .iter()
+        .filter(|l| l["type"] == "event_msg" && l["payload"]["type"] == "agent_message")
+        .map(|l| l["payload"]["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(agent_messages, ["I'll fix that now.", "Tests are passing."]);
 }
 
 #[test]
@@ -907,15 +920,42 @@ fn writer_codex_tool_calls_in_response_content() {
         .filter(|l| l["type"] == "response_item")
         .collect();
 
-    // First response_item should have tool_use in its content blocks.
-    let first_content = response_items[0]["payload"]["content"]
+    // Codex drops a whole message whose content holds a block type it cannot
+    // deserialize, so every block must be one of its ContentItem variants.
+    for item in &response_items {
+        for block in item["payload"]["content"].as_array().unwrap() {
+            let block_type = block["type"].as_str().unwrap();
+            assert!(
+                matches!(block_type, "input_text" | "output_text" | "input_image"),
+                "Codex cannot parse content block type {block_type}"
+            );
+        }
+    }
+
+    // The assistant response_item renders the call as text and keeps it structured.
+    let assistant_content = response_items[1]["payload"]["content"]
         .as_array()
         .expect("Codex response_item content should be array");
-    let has_tool_use = first_content.iter().any(|b| b["type"] == "tool_use");
+    let call_block = assistant_content
+        .iter()
+        .find(|b| b.get("casr_tool_call").is_some())
+        .expect("Codex response_item should carry the tool call");
+    assert_eq!(call_block["type"], "output_text");
+    assert_eq!(call_block["casr_tool_call"]["name"], "Read");
+    assert_eq!(call_block["casr_tool_call"]["id"], "tc-1");
     assert!(
-        has_tool_use,
-        "Codex response_item should contain tool_use block"
+        call_block["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[external_agent_tool_call: Read]"),
+        "tool call should be rendered for the model"
     );
+
+    // And it reads back as a structured tool call, not message text.
+    let readback = Codex.read_session(&written.paths[0]).unwrap();
+    assert_eq!(readback.messages[1].content, "I'll fix that now.");
+    assert_eq!(readback.messages[1].tool_calls.len(), 1);
+    assert_eq!(readback.messages[1].tool_calls[0].name, "Read");
 }
 
 // ===========================================================================

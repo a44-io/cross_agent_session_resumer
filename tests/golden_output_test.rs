@@ -696,20 +696,33 @@ mod codex_golden {
     #[test]
     fn golden_codex_user_messages_are_event_msg() {
         let (_, content) = write_codex_session(&simple_session());
-        // simple_session: User, Assistant, User → session_meta, event_msg, response_item, event_msg
+        // simple_session: User, Assistant, User → session_meta, then each
+        // message as a UI event_msg followed by its model-visible response_item.
         let lines: Vec<serde_json::Value> = content
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
+        assert_eq!(lines.len(), 7);
 
-        // Lines after session_meta: idx 1 is user (event_msg), idx 2 is assistant (response_item),
-        // idx 3 is user (event_msg).
+        // idx 1/2: first user prompt (event_msg, then mirrored response_item).
         assert_eq!(lines[1]["type"], "event_msg");
         assert_eq!(lines[1]["payload"]["type"], "user_message");
         assert_eq!(
             lines[1]["payload"]["message"].as_str().unwrap(),
             "Hello, please help me."
         );
+        assert_eq!(lines[2]["type"], "response_item");
+        assert_eq!(lines[2]["payload"]["role"], "user");
+        assert_eq!(lines[2]["payload"]["content"][0]["type"], "input_text");
+        assert_eq!(
+            lines[2]["payload"]["content"][0]["text"],
+            "Hello, please help me."
+        );
+
+        // idx 5/6: second user prompt.
+        assert_eq!(lines[5]["payload"]["type"], "user_message");
+        assert_eq!(lines[5]["payload"]["message"], "Thanks!");
+        assert_eq!(lines[6]["payload"]["role"], "user");
     }
 
     #[test]
@@ -720,13 +733,19 @@ mod codex_golden {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
 
-        assert_eq!(lines[2]["type"], "response_item");
-        assert_eq!(lines[2]["payload"]["role"], "assistant");
+        // idx 3: UI mirror of the assistant reply.
+        assert_eq!(lines[3]["type"], "event_msg");
+        assert_eq!(lines[3]["payload"]["type"], "agent_message");
+        assert_eq!(lines[3]["payload"]["message"], "Sure, I can help.");
+
+        // idx 4: model-visible assistant reply.
+        assert_eq!(lines[4]["type"], "response_item");
+        assert_eq!(lines[4]["payload"]["role"], "assistant");
 
         // Assistant turns serialize as `output_text` content blocks. Pre-bd-AMP
         // Codex emitted `input_text` for both roles; the conversion was fixed
         // in 6152b9a / f868918 to align with the native Codex schema.
-        let content_blocks = lines[2]["payload"]["content"].as_array().unwrap();
+        let content_blocks = lines[4]["payload"]["content"].as_array().unwrap();
         assert!(!content_blocks.is_empty());
         assert_eq!(content_blocks[0]["type"], "output_text");
         assert_eq!(content_blocks[0]["text"], "Sure, I can help.");
@@ -781,6 +800,18 @@ mod codex_golden {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
 
+        // Codex only deserializes these ContentItem block types; anything else
+        // makes it drop the whole message.
+        for entry in lines.iter().filter(|e| e["type"] == "response_item") {
+            for block in entry["payload"]["content"].as_array().unwrap() {
+                let block_type = block["type"].as_str().unwrap();
+                assert!(
+                    matches!(block_type, "input_text" | "output_text" | "input_image"),
+                    "Codex cannot parse content block type {block_type}"
+                );
+            }
+        }
+
         // Find the assistant response_item with the tool call.
         let tool_response = lines
             .iter()
@@ -788,14 +819,39 @@ mod codex_golden {
                 e["type"] == "response_item"
                     && e["payload"]["content"]
                         .as_array()
-                        .is_some_and(|arr| arr.iter().any(|b| b["type"] == "tool_use"))
+                        .is_some_and(|arr| arr.iter().any(|b| b.get("casr_tool_call").is_some()))
             })
-            .expect("should have a response_item with tool_use");
+            .expect("should have a response_item with a tool call");
+        assert_eq!(tool_response["payload"]["role"], "assistant");
 
         let blocks = tool_response["payload"]["content"].as_array().unwrap();
-        let tu = blocks.iter().find(|b| b["type"] == "tool_use").unwrap();
-        assert_eq!(tu["name"], "Read");
-        assert_eq!(tu["id"], "call-1");
+        let call = blocks
+            .iter()
+            .find(|b| b.get("casr_tool_call").is_some())
+            .unwrap();
+        assert_eq!(call["type"], "output_text");
+        assert_eq!(
+            call["text"],
+            "[external_agent_tool_call: Read]\n\
+             input: {\"file_path\":\"src/main.rs\"}\n\
+             [/external_agent_tool_call]"
+        );
+        assert_eq!(call["casr_tool_call"]["name"], "Read");
+        assert_eq!(call["casr_tool_call"]["id"], "call-1");
+
+        // The tool result rides on the following user turn the same way.
+        let result = lines
+            .iter()
+            .filter(|e| e["type"] == "response_item")
+            .flat_map(|e| e["payload"]["content"].as_array().unwrap())
+            .find(|b| b.get("casr_tool_result").is_some())
+            .expect("should have a rendered tool result");
+        assert_eq!(result["type"], "input_text");
+        assert_eq!(
+            result["text"],
+            "[external_agent_tool_result]\nfn main() {}\n[/external_agent_tool_result]"
+        );
+        assert_eq!(result["casr_tool_result"]["tool_use_id"], "call-1");
     }
 
     #[test]
