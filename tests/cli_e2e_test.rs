@@ -836,28 +836,28 @@ fn cli_resume_cc_to_codex_translates_harness_records() {
         ]
     );
 
-    // The model sees the `!` command, the folder change and the notification
-    // as Codex's own context records.
+    // The model sees the `!` command, both folders and the notification as
+    // Codex's own context records.
     let model_user_texts: Vec<&str> = entries
         .iter()
         .filter(|e| e["type"] == "response_item" && e["payload"]["role"] == "user")
         .map(|e| e["payload"]["content"][0]["text"].as_str().unwrap())
         .collect();
-    for opener in [
-        "<user_shell_command>",
-        "<environment_context>",
-        "<codex_internal_context",
+    for (opener, expected) in [
+        ("<user_shell_command>", 1),
+        ("<environment_context>", 2),
+        ("<codex_internal_context", 1),
     ] {
         assert_eq!(
             model_user_texts
                 .iter()
                 .filter(|text| text.starts_with(opener))
                 .count(),
-            1,
-            "expected one {opener} record"
+            expected,
+            "{opener} records"
         );
     }
-    assert_eq!(model_user_texts.len(), 6);
+    assert_eq!(model_user_texts.len(), 7);
 }
 
 #[test]

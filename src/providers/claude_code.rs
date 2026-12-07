@@ -788,8 +788,8 @@ const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
 ///   record after it) becomes one [`HarnessContext::ShellCommand`].
 /// - A folder change (`/cd`), seen as a new `cwd` on the records, becomes a
 ///   [`HarnessContext::WorkingDirectory`] ahead of the first message recorded
-///   in the new folder. The starting folder is not restated: the context
-///   budget pins the first message as the task.
+///   in the new folder. A session that moved also gets one for the folder it
+///   started in, ahead of its first message.
 /// - Background-task notifications, messages from other sessions and notes
 ///   naming an attached image become [`HarnessContext::Notice`]s.
 /// - A slash command becomes the line the user typed (`/name args`). A local
@@ -797,6 +797,14 @@ const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
 /// - `<system-reminder>` blocks are stripped from what the user typed.
 /// - Every other `isMeta` record and the `!` command caveat are dropped.
 fn translate_harness_records(session: &mut CanonicalSession, target: &dyn Provider) {
+    let mut folders = session
+        .messages
+        .iter()
+        .filter_map(|m| m.extra.get("cwd").and_then(serde_json::Value::as_str));
+    let session_moved = folders
+        .next()
+        .is_some_and(|first| folders.any(|cwd| cwd != first));
+
     let mut records = std::mem::take(&mut session.messages).into_iter().peekable();
     let mut messages = Vec::with_capacity(records.len());
     let mut cwd: Option<String> = None;
@@ -820,10 +828,10 @@ fn translate_harness_records(session: &mut CanonicalSession, target: &dyn Provid
         if let Some(record_cwd) = msg.extra.get("cwd").and_then(serde_json::Value::as_str)
             && cwd.as_deref() != Some(record_cwd)
         {
-            if cwd.is_some() {
-                let moved = HarnessContext::WorkingDirectory(PathBuf::from(record_cwd));
+            if session_moved {
+                let folder = HarnessContext::WorkingDirectory(PathBuf::from(record_cwd));
                 messages.push(harness_context_message(
-                    target.render_harness_context(&moved),
+                    target.render_harness_context(&folder),
                     msg.timestamp,
                 ));
             }
@@ -1567,6 +1575,7 @@ not json at all
         assert_eq!(
             contents(&session),
             [
+                "<environment_context>\n  <cwd>/data/projects/start</cwd>\n</environment_context>",
                 "Why did the hook block that command?",
                 "It matched a destructive-command pattern.",
                 "<user_shell_command>\n<command>\ngit clone https://example.com/tool.git\n</command>\n<result>\nOutput:\nCloning into 'tool'...\nwarning: redirecting to https://example.com/tool.git/\n</result>\n</user_shell_command>",
@@ -1579,11 +1588,11 @@ not json at all
             ]
         );
         let indices: Vec<usize> = session.messages.iter().map(|m| m.idx).collect();
-        assert_eq!(indices, (0..9).collect::<Vec<_>>());
+        assert_eq!(indices, (0..10).collect::<Vec<_>>());
         // Rewritten records drop the raw text they no longer match; kept ones
         // keep it.
-        assert!(session.messages[2].extra.get("message").is_none());
-        assert!(session.messages[0].extra.get("message").is_some());
+        assert!(session.messages[3].extra.get("message").is_none());
+        assert!(session.messages[1].extra.get("message").is_some());
         assert_eq!(
             session.workspace.as_deref(),
             Some(Path::new("/data/projects/start/tool"))
@@ -1594,22 +1603,25 @@ not json at all
     fn translation_for_other_targets_is_plain_text() {
         let session = translated_fixture(&Gemini);
         let got = contents(&session);
-        assert_eq!(got.len(), 9);
+        assert_eq!(got.len(), 10);
+        assert_eq!(got[0], "Working directory: /data/projects/start");
         assert_eq!(
-            got[2],
+            got[3],
             "The user ran a shell command themselves (not a request):\n$ git clone https://example.com/tool.git\nCloning into 'tool'...\nwarning: redirecting to https://example.com/tool.git/"
         );
-        assert_eq!(got[3], "Working directory: /data/projects/start/tool");
-        assert!(got[6].starts_with("<task-notification>"));
+        assert_eq!(got[4], "Working directory: /data/projects/start/tool");
+        assert!(got[7].starts_with("<task-notification>"));
     }
 
     #[test]
-    fn translation_folder_notice_carries_the_next_message_timestamp() {
+    fn translation_folder_records_carry_the_next_message_timestamp() {
         let session = translated_fixture(&Codex);
-        let notice = &session.messages[3];
-        assert_eq!(notice.role, MessageRole::User);
-        assert_eq!(notice.timestamp, session.messages[4].timestamp);
-        assert_eq!(notice.extra["synthetic"], true);
+        for folder in [0, 4] {
+            let record = &session.messages[folder];
+            assert_eq!(record.role, MessageRole::User);
+            assert_eq!(record.timestamp, session.messages[folder + 1].timestamp);
+            assert_eq!(record.extra["synthetic"], true);
+        }
     }
 
     #[test]

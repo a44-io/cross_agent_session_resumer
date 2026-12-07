@@ -715,11 +715,21 @@ fn repair_tool_pairing(session: &mut CanonicalSession) {
     });
 }
 
+/// True for messages casr synthesized as context rather than conversation:
+/// `--enrich` notices and translated harness records.
+fn is_synthetic_context(msg: &CanonicalMessage) -> bool {
+    msg.extra
+        .get("synthetic")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 /// Fit a (cross-provider) session into a target-friendly context budget while
 /// preserving its meaning. Steps, in order:
 /// 1. Drop the source agent's hidden reasoning traces (another agent can't use them).
 /// 2. Truncate oversized tool observations.
-/// 3. Drop the oldest turns (excluding the first task message) if still over budget.
+/// 3. Drop the oldest turns (excluding the task message and any synthetic
+///    context ahead of it) if still over budget.
 /// 4. Repair orphaned tool_use/tool_result pairs that result from the dropping.
 ///
 /// Returns human-readable notes about what was elided — never silent.
@@ -764,14 +774,24 @@ fn apply_context_budget(
     }
 
     // 3. Enforce the token budget by dropping the oldest turns, pinning the
-    //    first (task) message and keeping the most recent history.
-    if max_tokens > 0 && canonical.messages.len() > 1 {
+    //    task and keeping the most recent history. The task is the first
+    //    message that is not synthetic context; context ahead of it (an
+    //    enrichment notice, the folder a session started in) stays with it.
+    let pinned_len = canonical
+        .messages
+        .iter()
+        .position(|m| !is_synthetic_context(m))
+        .map_or(canonical.messages.len(), |task| task + 1);
+    if max_tokens > 0 && canonical.messages.len() > pinned_len {
         let total: usize = canonical.messages.iter().map(estimate_message_tokens).sum();
         if total > max_tokens {
-            let pinned = estimate_message_tokens(&canonical.messages[0]);
+            let pinned: usize = canonical.messages[..pinned_len]
+                .iter()
+                .map(estimate_message_tokens)
+                .sum();
             let mut budget_left = max_tokens.saturating_sub(pinned);
             let mut keep_from = canonical.messages.len();
-            for i in (1..canonical.messages.len()).rev() {
+            for i in (pinned_len..canonical.messages.len()).rev() {
                 let t = estimate_message_tokens(&canonical.messages[i]);
                 if t > budget_left {
                     break;
@@ -779,10 +799,10 @@ fn apply_context_budget(
                 budget_left -= t;
                 keep_from = i;
             }
-            if keep_from > 1 {
-                let dropped = keep_from - 1;
+            if keep_from > pinned_len {
+                let dropped = keep_from - pinned_len;
                 let tail = canonical.messages.split_off(keep_from);
-                canonical.messages.truncate(1);
+                canonical.messages.truncate(pinned_len);
                 canonical.messages.extend(tail);
                 warnings.push(format!(
                     "Context budget (~{max_tokens} tokens) exceeded; dropped {dropped} older \
@@ -1572,6 +1592,34 @@ mod tests {
             warns.iter().any(|w| w.contains("Context budget")),
             "should emit context-budget warning"
         );
+    }
+
+    #[test]
+    fn budget_token_cap_pins_the_task_past_synthetic_context() {
+        let mut context = budget_msg(
+            MessageRole::User,
+            "<environment_context>start</environment_context>",
+        );
+        context.extra = serde_json::json!({ "synthetic": true });
+        let mut msgs = vec![context, budget_msg(MessageRole::User, "the original task")];
+        for _ in 0..50 {
+            msgs.push(budget_msg(MessageRole::Assistant, &"word ".repeat(500)));
+        }
+        msgs.push(budget_msg(MessageRole::Assistant, "FINAL RECENT MESSAGE"));
+        let mut s = budget_session(msgs);
+
+        apply_context_budget(&mut s, 2000, 0, true);
+
+        let kept: Vec<&str> = s.messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            &kept[..2],
+            [
+                "<environment_context>start</environment_context>",
+                "the original task"
+            ]
+        );
+        assert_eq!(kept.last(), Some(&"FINAL RECENT MESSAGE"));
+        assert!(kept.len() < 10, "older turns should be dropped");
     }
 
     #[test]
