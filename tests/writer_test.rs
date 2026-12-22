@@ -708,25 +708,89 @@ fn writer_cc_tool_calls_in_assistant_content() {
     assert_eq!(tool_block["id"], "tc-1");
 }
 
+/// `message.model` is for Claude Code's own models. Any other author is kept
+/// next to it, and is the author again when casr reads the session.
 #[test]
-fn writer_cc_model_name_on_assistant_entries() {
+fn writer_cc_names_only_models_claude_code_knows() {
     let _lock = CC_ENV.lock().unwrap();
     let tmp = tempfile::TempDir::new().unwrap();
     let _env = EnvGuard::set("CLAUDE_HOME", tmp.path());
 
-    let written = ClaudeCode
-        .write_session(&simple_session(), &WriteOptions { force: false })
-        .unwrap();
+    let (claude, gpt) = ("claude-opus-5-6", "gpt-6-codex");
+    let made_up = Some("<synthetic>");
+    // Role, author, the session's model, then `message.model` and `casrAuthor`.
+    let cases = [
+        (MessageRole::User, None, Some(claude), None, None),
+        (MessageRole::Assistant, None, None, made_up, None),
+        (
+            MessageRole::Assistant,
+            None,
+            Some(claude),
+            Some(claude),
+            None,
+        ),
+        (MessageRole::Assistant, None, Some(gpt), made_up, Some(gpt)),
+        (
+            MessageRole::Assistant,
+            Some(claude),
+            Some(gpt),
+            Some(claude),
+            None,
+        ),
+        (
+            MessageRole::Assistant,
+            Some(gpt),
+            Some(claude),
+            made_up,
+            Some(gpt),
+        ),
+        (
+            MessageRole::Assistant,
+            Some("reasoning"),
+            Some(claude),
+            made_up,
+            Some("reasoning"),
+        ),
+        (
+            MessageRole::Assistant,
+            Some("summary"),
+            None,
+            made_up,
+            Some("summary"),
+        ),
+        (
+            MessageRole::System,
+            Some("casr-enrichment"),
+            Some(claude),
+            None,
+            Some("casr-enrichment"),
+        ),
+    ];
+    for (role, author, session_model, model, kept) in cases {
+        let mut session = simple_session();
+        session.model_name = session_model.map(String::from);
+        session.messages.truncate(1);
+        session.messages[0].role = role.clone();
+        session.messages[0].author = author.map(String::from);
+        let written = ClaudeCode
+            .write_session(&session, &WriteOptions { force: false })
+            .unwrap();
 
-    let content = std::fs::read_to_string(&written.paths[0]).unwrap();
-    for (i, line) in content.lines().enumerate() {
-        let entry: serde_json::Value = serde_json::from_str(line).unwrap();
-        if entry["type"] == "assistant" {
-            assert!(
-                entry["message"]["model"].is_string(),
-                "CC assistant entry {i} should have message.model"
-            );
-        }
+        let context = format!("{role:?} by {author:?} in a session of {session_model:?}");
+        let content = std::fs::read_to_string(&written.paths[0]).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(content.trim()).unwrap();
+        assert_eq!(entry["message"]["model"].as_str(), model, "{context}");
+        assert_eq!(entry["casrAuthor"].as_str(), kept, "{context}");
+
+        let read = ClaudeCode.read_session(&written.paths[0]).unwrap();
+        let expected = kept.or(model.filter(|model| Some(*model) != made_up));
+        assert_eq!(read.messages[0].author.as_deref(), expected, "{context}");
+        let label = matches!(expected, Some("reasoning" | "summary" | "casr-enrichment"));
+        assert_eq!(
+            read.model_name.as_deref(),
+            expected.filter(|_| !label),
+            "{context}"
+        );
     }
 }
 

@@ -19,6 +19,7 @@
 //! - `Snippet` type — code snippet extraction is a CASS indexing feature.
 //! - Database `id` fields — casr has no database.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -63,7 +64,7 @@ pub struct CanonicalMessage {
     pub content: String,
     /// Message timestamp as epoch milliseconds.
     pub timestamp: Option<i64>,
-    /// Model name or `"user"` or `"reasoning"`.
+    /// Model name or one of [`AUTHOR_LABELS`].
     pub author: Option<String>,
     /// Tool invocations made in this message.
     pub tool_calls: Vec<ToolCall>,
@@ -97,6 +98,29 @@ pub struct ToolResult {
     pub call_id: Option<String>,
     pub content: String,
     pub is_error: bool,
+}
+
+/// Authors that say what a message is, and not which model wrote it.
+const AUTHOR_LABELS: [&str; 4] = ["user", "reasoning", "summary", "casr-enrichment"];
+
+/// The model named most often, and of several the one named last.
+pub fn most_used_model<'a>(models: impl Iterator<Item = &'a str> + Clone) -> Option<String> {
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for model in models.clone() {
+        *uses.entry(model).or_default() += 1;
+    }
+    models.max_by_key(|model| uses[model]).map(String::from)
+}
+
+/// The model that wrote most of a conversation.
+pub fn main_model(messages: &[CanonicalMessage]) -> Option<String> {
+    most_used_model(
+        messages
+            .iter()
+            .filter(|msg| msg.role == MessageRole::Assistant)
+            .filter_map(|msg| msg.author.as_deref())
+            .filter(|author| !AUTHOR_LABELS.contains(author)),
+    )
 }
 
 impl CanonicalMessage {

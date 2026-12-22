@@ -37,7 +37,7 @@ use tracing::{debug, info, trace, warn};
 use crate::discovery::DetectionResult;
 use crate::model::{
     CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
-    normalize_role, parse_timestamp, reindex_messages, truncate_title,
+    main_model, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
@@ -410,17 +410,19 @@ impl Provider for ClaudeCode {
             let timestamp = ts_value.and_then(parse_timestamp);
 
             // Extract model name (author).
-            let model = entry
-                .pointer("/message/model")
+            let author = entry
+                .get(AUTHOR_FIELD)
+                .or_else(|| entry.pointer("/message/model"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+                .filter(|author| *author != SYNTHETIC_MODEL)
+                .map(String::from);
 
             let message = CanonicalMessage {
                 idx: 0, // Re-indexed below.
                 role,
                 content,
                 timestamp,
-                author: model,
+                author,
                 tool_calls,
                 tool_results,
                 extra: entry,
@@ -448,10 +450,6 @@ impl Provider for ClaudeCode {
 
         let started_at = messages.iter().filter_map(|m| m.timestamp).min();
         let ended_at = messages.iter().filter_map(|m| m.timestamp).max();
-        let mut model_counts: HashMap<&str, usize> = HashMap::new();
-        for model in messages.iter().filter_map(|m| m.author.as_deref()) {
-            *model_counts.entry(model).or_insert(0) += 1;
-        }
 
         // Derive session ID from filename if not found in content.
         let session_id = session_id.unwrap_or_else(|| {
@@ -468,11 +466,7 @@ impl Provider for ClaudeCode {
             .filter(|s| !s.is_empty())
             .or_else(|| typed_title(&messages));
 
-        // Most common model name.
-        let model_name = model_counts
-            .into_iter()
-            .max_by_key(|(_, count)| *count)
-            .map(|(name, _)| name.to_string());
+        let model_name = main_model(&messages);
 
         // Build metadata.
         let mut metadata = serde_json::Map::new();
@@ -585,6 +579,13 @@ impl Provider for ClaudeCode {
                 "uuid": entry_uuid,
                 "timestamp": msg_ts,
             });
+            let author = source_author(msg, session.model_name.as_deref(), entry_type);
+            if let Some(author) = author
+                && entry["message"]["model"] != author
+            {
+                trace!(message = msg.idx, author, "no model of Claude Code");
+                entry[AUTHOR_FIELD] = author.into();
+            }
             if is_plain_user_record(msg)
                 && msg.content.starts_with(SYSTEM_REMINDER_OPEN)
                 && strip_system_reminders(&msg.content).is_empty()
@@ -792,6 +793,25 @@ fn build_message_content(msg: &CanonicalMessage) -> serde_json::Value {
     }
 }
 
+/// The model Claude Code gives assistant records that no model wrote. It knows
+/// no models but its own, and warns on resume if a record names another.
+const SYNTHETIC_MODEL: &str = "<synthetic>";
+
+/// Field of a record for an author that isn't one of Claude Code's models, so
+/// that it is still there when casr reads the session.
+const AUTHOR_FIELD: &str = "casrAuthor";
+
+/// Who wrote a message, for its record. The session's model wrote the answers
+/// that don't name one.
+fn source_author<'a>(
+    msg: &'a CanonicalMessage,
+    session_model_name: Option<&'a str>,
+    entry_type: &str,
+) -> Option<&'a str> {
+    let session_model = session_model_name.filter(|_| entry_type == "assistant");
+    msg.author.as_deref().or(session_model)
+}
+
 fn build_inner_message(
     msg: &CanonicalMessage,
     session_model_name: Option<&str>,
@@ -801,26 +821,20 @@ fn build_inner_message(
         "role": entry_type,
         "content": build_message_content(msg),
     });
-    if let Some(ref author) = msg.author {
-        inner_msg["model"] = serde_json::Value::String(author.clone());
-    } else if entry_type == "assistant"
-        && let Some(model) = session_model_name
-    {
-        inner_msg["model"] = serde_json::Value::String(model.to_string());
-    }
     // Claude Code's resume loader expects assistant messages to carry the full
     // Anthropic message envelope (id / type / model / stop_reason / usage),
     // the same shape its own API responses are persisted in. Without these
     // fields, `claude --resume` hangs on load and reports "Failed to resume
     // session". The source agent doesn't provide real values, so synthesize
-    // benign defaults; provenance is preserved in `model` when available.
+    // benign defaults.
     if entry_type == "assistant" {
+        inner_msg["model"] = source_author(msg, session_model_name, entry_type)
+            .filter(|author| author.starts_with("claude-"))
+            .unwrap_or(SYNTHETIC_MODEL)
+            .into();
         inner_msg["id"] =
             serde_json::Value::String(format!("msg_casr_{}", uuid::Uuid::new_v4().simple()));
         inner_msg["type"] = serde_json::Value::String("message".to_string());
-        if inner_msg.get("model").is_none() {
-            inner_msg["model"] = serde_json::Value::String("unknown".to_string());
-        }
         inner_msg["stop_reason"] = serde_json::Value::String("end_turn".to_string());
         inner_msg["stop_sequence"] = serde_json::Value::Null;
         inner_msg["usage"] = serde_json::json!({

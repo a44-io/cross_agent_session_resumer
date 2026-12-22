@@ -482,11 +482,9 @@ mod cc_golden {
         let (_, content) = write_cc_session(&simple_session());
         let second: serde_json::Value =
             serde_json::from_str(content.lines().nth(1).unwrap()).unwrap();
-        assert_eq!(
-            second["message"]["model"].as_str().unwrap(),
-            "test-model",
-            "CC assistant message should have model field"
-        );
+        // Claude Code warns on resume about a model that isn't its own.
+        assert_eq!(second["message"]["model"], "<synthetic>");
+        assert_eq!(second["casrAuthor"], "test-model");
     }
 
     #[test]

@@ -48,13 +48,18 @@ use walkdir::WalkDir;
 use crate::discovery::DetectionResult;
 use crate::model::{
     CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
-    flatten_content, normalize_role, parse_timestamp, reindex_messages, truncate_title,
+    flatten_content, most_used_model, normalize_role, parse_timestamp, reindex_messages,
+    truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 use crate::subprocess;
 
 /// Codex provider implementation.
 pub struct Codex;
+
+/// Field of `session_meta` for the model of the converted session. Codex
+/// ignores it. In its own field for the model, Codex would try to use it.
+const SOURCE_MODEL_FIELD: &str = "casr_source_model";
 
 /// Generate the Codex rollout file path for a new session.
 ///
@@ -210,7 +215,7 @@ impl Provider for Codex {
         // `timestamp` as an RFC3339 *string* (not a numeric epoch). Emit the
         // string form both at the envelope level and inside the payload.
         let now_iso = format!("{now:.3}");
-        lines.push(serde_json::to_string(&serde_json::json!({
+        let mut meta = serde_json::json!({
             "type": "session_meta",
             "timestamp": now_iso,
             "payload": {
@@ -226,7 +231,11 @@ impl Provider for Codex {
                 "thread_source": "user",
                 "model_provider": "openai",
             }
-        }))?);
+        });
+        if let Some(model) = &session.model_name {
+            meta["payload"][SOURCE_MODEL_FIELD] = model.as_str().into();
+        }
+        lines.push(serde_json::to_string(&meta)?);
 
         // 2. Messages. Each envelope carries an RFC3339 string timestamp.
         for msg in &session.messages {
@@ -1201,6 +1210,8 @@ impl Codex {
         let mut started_at: Option<i64> = None;
         let mut ended_at: Option<i64> = None;
         let mut messages: Vec<CanonicalMessage> = Vec::new();
+        let mut models: Vec<String> = Vec::new();
+        let mut source_model: Option<String> = None;
         let mut skipped: usize = 0;
 
         // Each line comes with the first ordinal its file no longer contributes.
@@ -1252,7 +1263,14 @@ impl Codex {
                         if workspace.is_none() {
                             workspace = p.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
                         }
+                        if source_model.is_none() {
+                            source_model = p[SOURCE_MODEL_FIELD].as_str().map(String::from);
+                        }
                     }
+                }
+                // Codex writes one for each turn.
+                "turn_context" => {
+                    models.extend(envelope["payload"]["model"].as_str().map(String::from));
                 }
                 "response_item" => {
                     if let Some(p) = payload {
@@ -1467,6 +1485,7 @@ impl Codex {
         let mut session = self.build_session(
             path, session_id, workspace, started_at, ended_at, messages, skipped,
         )?;
+        session.model_name = most_used_model(models.iter().map(String::as_str)).or(source_model);
         session.warn_of_skipped_lines(skipped);
         if let Some(segment) = missing_base {
             warn!(path = %path.display(), segment, "start of the Codex session not found");
@@ -2637,6 +2656,34 @@ mod tests {
                 "{now}"
             );
         }
+    }
+
+    #[test]
+    fn reader_model_is_the_one_most_turns_used() {
+        let model = |source: Option<&str>, turns: &[&str]| {
+            let mut meta = json!({"type": "session_meta", "payload": {"id": "s", "cwd": "/w"}});
+            if let Some(source) = source {
+                meta["payload"]["casr_source_model"] = json!(source);
+            }
+            let turns = turns
+                .iter()
+                .map(|model| json!({"type": "turn_context", "payload": {"model": model}}));
+            let lines: Vec<String> = std::iter::once(meta)
+                .chain(turns)
+                .map(|line| line.to_string())
+                .collect();
+            Codex
+                .read_jsonl(Path::new("/tmp/rollout-test.jsonl"), &lines.join("\n"))
+                .expect("rollout should parse")
+                .model_name
+        };
+        assert_eq!(model(None, &[]), None);
+        assert_eq!(model(None, &["a", "a", "b"]).as_deref(), Some("a"));
+        // As often as each other: the one used last.
+        assert_eq!(model(None, &["a", "b"]).as_deref(), Some("b"));
+        // The model of the session casr converted, until Codex has a turn.
+        assert_eq!(model(Some("claude"), &[]).as_deref(), Some("claude"));
+        assert_eq!(model(Some("claude"), &["a"]).as_deref(), Some("a"));
     }
 
     #[test]

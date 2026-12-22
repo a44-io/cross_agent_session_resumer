@@ -52,7 +52,7 @@
 //! **read/resume-only** provider: [`Provider::write_session`] returns an
 //! actionable error rather than writing an un-resumable stub.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -61,7 +61,7 @@ use tracing::{debug, trace};
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, parse_timestamp,
+    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, main_model, parse_timestamp,
     reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
@@ -952,17 +952,6 @@ fn step_text(step: &serde_json::Value) -> &str {
         .filter_map(|key| step[*key].as_str())
         .find(|text| !text.trim().is_empty())
         .unwrap_or_default()
-}
-
-/// The model that wrote most of a conversation, and of several the one used
-/// last. Each model step records its own.
-fn main_model(messages: &[CanonicalMessage]) -> Option<String> {
-    let models = || messages.iter().filter_map(|m| m.author.as_deref());
-    let mut steps: HashMap<&str, usize> = HashMap::new();
-    for model in models() {
-        *steps.entry(model).or_default() += 1;
-    }
-    models().max_by_key(|model| steps[model]).map(String::from)
 }
 
 /// Convert a single transcript step into a [`CanonicalMessage`], or `None` if

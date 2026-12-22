@@ -923,6 +923,55 @@ fn cli_resume_to_codex_lists_the_thread_by_its_first_prompt() {
     );
 }
 
+/// Claude Code warns on resume about a model it doesn't know. Its own models
+/// survive a trip through Codex.
+#[test]
+fn cli_resume_to_claude_names_only_its_own_models() {
+    let casr = |tmp: &TempDir, args: &[&str]| -> serde_json::Value {
+        let output = casr_cmd(tmp).arg("--json").args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    // Role and model of each record.
+    let records = |written: &serde_json::Value| -> Vec<(String, Option<String>)> {
+        fs::read_to_string(written["written_paths"][0].as_str().unwrap())
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                let model = entry["message"]["model"].as_str().map(String::from);
+                (entry["type"].as_str().unwrap().to_string(), model)
+            })
+            .collect()
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let rollout = fixtures_dir().join("codex/codex_reasoning.jsonl");
+    let source = rollout.to_str().unwrap();
+    for flags in [&[][..], &["--keep-reasoning", "--enrich"]] {
+        let args = [&["resume", "cc", "x", "--source", source][..], flags].concat();
+        let records = records(&casr(&tmp, &args));
+        assert!(records.iter().any(|(role, _)| role == "assistant"));
+        for (role, model) in records {
+            let expected = (role == "assistant").then_some("<synthetic>");
+            assert_eq!(model.as_deref(), expected, "{flags:?} {role}");
+        }
+    }
+
+    let id = setup_cc_fixture(&tmp, "cc_simple");
+    let model = casr(&tmp, &["info", &id])["model_name"].clone();
+    assert!(model.as_str().unwrap().starts_with("claude-"), "{model}");
+    let codex = casr(&tmp, &["resume", "cod", &id]);
+    let back = casr(
+        &tmp,
+        &["resume", "cc", codex["target_session_id"].as_str().unwrap()],
+    );
+    for (role, found) in records(&back) {
+        let expected = (role == "assistant").then(|| model.as_str().unwrap());
+        assert_eq!(found.as_deref(), expected, "{role}");
+    }
+}
+
 /// A session that opens with a `!` command is titled by the first prompt, in
 /// casr's own output and in the tool it goes to.
 #[test]
