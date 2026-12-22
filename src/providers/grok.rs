@@ -319,10 +319,12 @@ impl MessageBuilder {
     }
 
     /// Append a streaming chunk, coalescing with the previous message when it
-    /// has the same kind.
+    /// has the same kind. What the agent says after a tool call is a message of
+    /// its own: it can depend on the result.
     fn push_chunk(&mut self, kind: ChunkKind, text: &str, ts: Option<i64>, author: Option<String>) {
         if self.last_kind == Some(kind)
             && let Some(last) = self.messages.last_mut()
+            && last.tool_calls.is_empty()
         {
             last.content.push_str(text);
             if last.timestamp.is_none() {
@@ -358,7 +360,8 @@ impl MessageBuilder {
     }
 
     /// Record a `tool_call` event. Attaches to the in-progress assistant
-    /// message when one is open, otherwise starts a new assistant message.
+    /// message, or starts a new one if there is none or if all calls of that
+    /// one are answered: the next call can depend on the results.
     fn push_tool_call(&mut self, update: &serde_json::Value, ts: Option<i64>) {
         let call = ToolCall {
             id: update
@@ -378,7 +381,11 @@ impl MessageBuilder {
         };
         let call_id = call.id.clone();
 
-        let target_idx = if self.last_kind == Some(ChunkKind::Agent) && !self.messages.is_empty() {
+        let open = self.last_kind == Some(ChunkKind::Agent)
+            && self.messages.last().is_some_and(|last| {
+                last.tool_calls.is_empty() || last.tool_results.len() < last.tool_calls.len()
+            });
+        let target_idx = if open {
             self.messages.len() - 1
         } else {
             self.push_new(
@@ -1094,6 +1101,10 @@ impl Provider for Grok {
     fn resume_command(&self, session_id: &str) -> String {
         format!("grok --resume {session_id}")
     }
+
+    fn keeps_results_with_calls(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1285,11 +1296,14 @@ mod tests {
         let (_guard, updates) = make_grok_tree(&lines, None);
         let session = Grok.read_session(&updates).expect("read");
 
-        // Tool activity does not break the assistant turn.
-        assert_eq!(session.messages.len(), 1);
+        // The text after the result stays after it.
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[1].role, MessageRole::Assistant);
+        assert_eq!(session.messages[1].content, " Done: hi.");
+        assert!(session.messages[1].tool_calls.is_empty());
         let msg = &session.messages[0];
         assert_eq!(msg.role, MessageRole::Assistant);
-        assert_eq!(msg.content, "Running echo. Done: hi.");
+        assert_eq!(msg.content, "Running echo.");
         assert_eq!(msg.tool_calls.len(), 1);
         assert_eq!(msg.tool_calls[0].id.as_deref(), Some("call_1"));
         assert_eq!(msg.tool_calls[0].name, "Run echo hi");
@@ -1298,6 +1312,46 @@ mod tests {
         assert_eq!(msg.tool_results[0].call_id.as_deref(), Some("call_1"));
         assert_eq!(msg.tool_results[0].content, "hi\n");
         assert!(!msg.tool_results[0].is_error);
+    }
+
+    #[test]
+    fn reader_keeps_parallel_calls_together_and_rounds_apart() {
+        let call = |id: &str| {
+            envelope(
+                json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": "read"}),
+                100,
+            )
+        };
+        let result = |id: &str| {
+            envelope(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed", "rawOutput": id}),
+                101,
+            )
+        };
+        // Two calls at once, answered the other way round, then a third.
+        let lines = vec![
+            call("a"),
+            call("b"),
+            result("b"),
+            result("a"),
+            call("c"),
+            result("c"),
+        ];
+        let (_guard, updates) = make_grok_tree(&lines, None);
+        let session = Grok.read_session(&updates).expect("read");
+        let calls: Vec<Vec<_>> = session
+            .messages
+            .iter()
+            .map(|m| {
+                m.tool_calls
+                    .iter()
+                    .filter_map(|c| c.id.as_deref())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(calls, [vec!["a", "b"], vec!["c"]]);
+        assert_eq!(session.messages[0].tool_results.len(), 2);
+        assert_eq!(session.messages[1].tool_results.len(), 1);
     }
 
     #[test]

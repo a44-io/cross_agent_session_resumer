@@ -118,7 +118,7 @@ fn read_session_from_seeded_home_matches_fixture_expectations() {
     assert_eq!(session.provider_slug, "grok");
     assert_eq!(session.workspace, Some(PathBuf::from(FIXTURE_WORKSPACE)));
     assert_eq!(session.model_name.as_deref(), Some("grok-build"));
-    assert_eq!(session.messages.len(), 5);
+    assert_eq!(session.messages.len(), 6);
     assert_eq!(session.messages[0].role, MessageRole::User);
     assert!(session.messages.iter().any(|m| !m.tool_calls.is_empty()));
     assert!(session.messages.iter().any(|m| !m.tool_results.is_empty()));

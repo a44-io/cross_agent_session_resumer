@@ -292,7 +292,7 @@ cross_agent_session_resumer/
 
 ### Provider System
 
-- casr is built around a `Provider` trait (`detect`, `session_roots`, `owns_session`, `read_session`, `write_session`, `resume_command`), plus hooks with defaults: `list_sessions`, `translate_harness_records` (source side), `render_harness_context`, `stores_tool_blocks` and `storable_text` (target side) and `finish_write` (target side, after read-back verification; Codex runs `codex migrate-rollouts` there).
+- casr is built around a `Provider` trait (`detect`, `session_roots`, `owns_session`, `read_session`, `write_session`, `resume_command`), plus hooks with defaults: `list_sessions`, `translate_harness_records` (source side), `render_harness_context`, `stores_tool_blocks`, `keeps_results_with_calls` and `storable_text` (target side) and `finish_write` (target side, after read-back verification; Codex runs `codex migrate-rollouts` there).
 - Core aliases:
   - `cc` -> Claude Code
   - `cod` -> Codex

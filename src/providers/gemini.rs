@@ -453,6 +453,10 @@ impl Provider for Gemini {
     fn resume_command(&self, session_id: &str) -> String {
         format!("gemini --resume {session_id}")
     }
+
+    fn keeps_results_with_calls(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------

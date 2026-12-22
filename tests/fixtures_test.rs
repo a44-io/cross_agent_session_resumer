@@ -383,10 +383,11 @@ fn fixture_grok_simple() {
     );
     // Thought chunk is a separate reasoning-authored assistant message.
     assert_eq!(session.messages[1].author.as_deref(), Some("reasoning"));
-    // tool_call + tool_call_update merged into the same assistant message,
-    // without breaking agent_message_chunk coalescing around them.
+    // tool_call + tool_call_update merged into the same assistant message.
+    // The text after them is a message of its own.
     let tool_msg = &session.messages[2];
-    assert_eq!(tool_msg.content, "Running the command now. done");
+    assert_eq!(tool_msg.content, "Running the command now.");
+    assert_eq!(session.messages[3].content, " done");
     assert_eq!(tool_msg.tool_calls.len(), 1);
     assert_eq!(tool_msg.tool_calls[0].id.as_deref(), Some("call_1"));
     assert_eq!(tool_msg.tool_calls[0].name, "Run echo hi");
@@ -425,12 +426,13 @@ fn fixture_grok_tools_real() {
         session.messages[1].content,
         "The user wants a summary of README.md."
     );
-    // …and the post-tool agent_message_chunk continues the SAME assistant
-    // message because the promptId marker is unchanged.
+    // …and the post-tool agent_message_chunk stays behind the result, although
+    // the promptId marker is unchanged.
     let tool_msg = &session.messages[2];
+    assert_eq!(tool_msg.content, "Reading README.md now.");
     assert_eq!(
-        tool_msg.content,
-        "Reading README.md now. It's a demo project with a short README."
+        session.messages[3].content,
+        " It's a demo project with a short README."
     );
     assert_eq!(tool_msg.tool_calls.len(), 1);
     // The status-null enrichment update replaced the internal tool name with
@@ -449,8 +451,8 @@ fn fixture_grok_tools_real() {
 
     // The second prompt (promptIndex 1) and its reply (new promptId) are
     // separate messages — the boundary markers break coalescing.
-    assert_eq!(session.messages[3].content, "thanks");
-    assert_eq!(session.messages[4].content, "You're welcome.");
+    assert_eq!(session.messages[4].content, "thanks");
+    assert_eq!(session.messages[5].content, "You're welcome.");
 }
 
 // ---------------------------------------------------------------------------

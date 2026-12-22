@@ -443,6 +443,12 @@ session unless your cwd matches the written workspace."
             resolved
                 .provider
                 .translate_harness_records(&mut canonical, target_provider);
+
+            // 3d. Give tool results the place the target expects them in.
+            if !target_provider.keeps_results_with_calls() {
+                let split = split_tool_results(&mut canonical);
+                debug!(split, "moved tool results out of assistant messages");
+            }
         }
 
         // 4. Validate.
@@ -629,6 +635,46 @@ This is a bug in casr; {rollback_detail}.",
             warnings: all_warnings,
         })
     }
+}
+
+/// Move the results that some tools (Gemini, Grok, OpenCode) keep with their
+/// calls into a [`MessageRole::Tool`] message right after, in the order of the
+/// calls. The Anthropic API accepts a result nowhere else. Returns how many
+/// messages had results to move.
+fn split_tool_results(session: &mut CanonicalSession) -> usize {
+    let mut split = 0;
+    let mut messages = Vec::with_capacity(session.messages.len());
+    for mut msg in std::mem::take(&mut session.messages) {
+        if msg.role != MessageRole::Assistant || msg.tool_results.is_empty() {
+            messages.push(msg);
+            continue;
+        }
+        split += 1;
+        let mut tool_results = std::mem::take(&mut msg.tool_results);
+        tool_results.sort_by_key(|result| {
+            msg.tool_calls
+                .iter()
+                .position(|call| call.id == result.call_id)
+                .unwrap_or(usize::MAX)
+        });
+        let results = CanonicalMessage {
+            idx: 0,
+            role: MessageRole::Tool,
+            content: String::new(),
+            timestamp: msg.timestamp,
+            author: None,
+            tool_calls: Vec::new(),
+            tool_results,
+            extra: serde_json::Value::Null,
+        };
+        if !msg.content.trim().is_empty() || !msg.tool_calls.is_empty() {
+            messages.push(msg);
+        }
+        messages.push(results);
+    }
+    session.messages = messages;
+    reindex_messages(&mut session.messages);
+    split
 }
 
 // ---------------------------------------------------------------------------
@@ -1612,6 +1658,81 @@ mod tests {
         );
         assert_eq!(kept.last(), Some(&"FINAL RECENT MESSAGE"));
         assert!(kept.len() < 10, "older turns should be dropped");
+    }
+
+    /// An assistant message with calls and results of the given ids.
+    fn round_msg(content: &str, calls: &[&str], results: &[&str]) -> CanonicalMessage {
+        let mut msg = budget_msg(MessageRole::Assistant, content);
+        msg.tool_calls
+            .extend(calls.iter().map(|id| crate::model::ToolCall {
+                id: Some(id.to_string()),
+                name: "Read".into(),
+                arguments: serde_json::json!({}),
+            }));
+        msg.tool_results
+            .extend(results.iter().map(|id| crate::model::ToolResult {
+                call_id: Some(id.to_string()),
+                content: format!("output of {id}"),
+                is_error: false,
+            }));
+        msg
+    }
+
+    #[test]
+    fn split_moves_results_behind_their_calls() {
+        let mut stray = round_msg("", &[], &["gone"]);
+        stray.timestamp = Some(7);
+        let mut s = budget_session(vec![
+            budget_msg(MessageRole::User, "hi"),
+            round_msg("Looking.", &["a", "b"], &["b", "a"]),
+            round_msg("", &["c", "d"], &["d"]),
+            stray,
+            round_msg("Done.", &[], &[]),
+        ]);
+        assert_eq!(split_tool_results(&mut s), 3);
+
+        let shape: Vec<_> = s
+            .messages
+            .iter()
+            .map(|m| {
+                let calls: Vec<_> = m
+                    .tool_calls
+                    .iter()
+                    .filter_map(|c| c.id.as_deref())
+                    .collect();
+                let results: Vec<_> = m
+                    .tool_results
+                    .iter()
+                    .filter_map(|r| r.call_id.as_deref())
+                    .collect();
+                (
+                    message_role_label(&m.role),
+                    m.content.as_str(),
+                    calls.join(" "),
+                    results.join(" "),
+                )
+            })
+            .collect();
+        let row = |role: &str, content: &'static str, calls: &str, results: &str| {
+            (role.to_string(), content, calls.into(), results.into())
+        };
+        assert_eq!(
+            shape,
+            [
+                row("user", "hi", "", ""),
+                row("assistant", "Looking.", "a b", ""),
+                row("tool", "", "", "a b"),
+                row("assistant", "", "c d", ""),
+                row("tool", "", "", "d"),
+                row("tool", "", "", "gone"),
+                row("assistant", "Done.", "", ""),
+            ]
+        );
+        assert_eq!(s.messages[5].timestamp, Some(7));
+        assert_eq!(s.messages[6].idx, 6);
+
+        assert_eq!(split_tool_results(&mut s), 0, "nothing left to move");
+        assert_eq!(s.messages.len(), 7);
     }
 
     #[test]

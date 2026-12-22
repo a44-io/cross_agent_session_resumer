@@ -764,11 +764,9 @@ fn build_message_content(msg: &CanonicalMessage) -> serde_json::Value {
                     "input": coerce_tool_input(&tc.arguments),
                 }));
             }
-            // Some source agents (e.g. Gemini) attach tool results directly to
-            // the assistant message. Preserve them so multi-hop conversions stay
-            // lossless. For the common Codex→Claude path, tool output is
-            // reclassified as Tool role in the Codex reader, so codex assistant
-            // messages never reach here with results.
+            // The pipeline has moved results to a message of their own
+            // (`split_tool_results`), because the API accepts none here. This
+            // only keeps those of a session that didn't come through it.
             for tr in &msg.tool_results {
                 blocks.push(serde_json::json!({
                     "type": "tool_result",

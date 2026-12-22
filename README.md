@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, and change 16 about Aider as a target.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, and change 17 about tool results from Gemini, Grok and OpenCode.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -154,6 +154,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 14 | **Antigravity reader, tool calls** | Tool results were read as things the assistant said, and the calls had no IDs. Claude Code got calls without an answer, and messages from background tasks looked typed by the user. | Each result is paired with its call, and system steps go through harness record translation. For this, Cursor and Codex as targets now store tool results as the user's side. Cursor rejected such sessions before, and Codex got a role that OpenAI's API doesn't accept. The Codex reader keeps parallel results that have the same time. |
 | 15 | **Cline, Amp and OpenClaw, tool calls** | A session in which the assistant called a tool without writing any text always failed verification, which is nearly every session with tools. The call was stored as text and as a block. Cline's reader skipped messages with only tool results. A text the user added to a tool result was lost on the way to Claude Code. | All three store each call and result once, as native blocks, and read them back with their IDs. |
 | 16 | **Aider as a target** | Nearly every real session failed verification. Messages of the same role merged, a prompt with several lines was split up, and headings, quotes and code comments in an answer were lost or given to someone else. Aider would not have shown its model any tool output. `--enrich` also failed for ChatGPT, whose reader skips system messages. | casr writes what Aider's own parser reads back as the same conversation. ChatGPT files mark the system messages casr wrote, and only those are read. |
+| 17 | **Gemini, Grok and OpenCode as sources, tool results** | These tools keep a result with its call. casr wrote it into the assistant's message, where the Anthropic API accepts none, and Claude Code left all tool output out of the resumed session. The Grok reader also put what the agent said after a tool call in front of it. | A result goes into a message of its own right after the call. Gemini and Grok as targets still keep it with the call. Text that follows a tool call in Grok stays behind it. |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -823,7 +824,7 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 2. **Resolve the source.** Find the provider and file that own the session ID (see [Session Resolution](#session-resolution)).
 3. **Read** the source file into a `CanonicalSession`.
 4. **Settle the workspace.** `--workspace` wins and is made absolute (warning if the folder doesn't exist). Otherwise the recorded workspace is kept. If the source recorded none, casr uses the current folder and warns that cwd-keyed tools such as Claude Code must then be resumed from that folder.
-5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Claude Code and Antigravity implement this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation).
+5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Claude Code and Antigravity implement this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation). Then move tool results that the source keeps with their calls into a message of their own right after, unless the target keeps them there too (`Provider::keeps_results_with_calls`).
 6. **Validate.** Errors stop the conversion with `ValidationError`, warnings are collected, and info notes are logged at debug level. See [Validation Rules](#validation-rules).
 7. **Enrich.** With `--enrich`, prepend a conversion notice and a recent-conversation snapshot as synthetic system messages.
 8. **Dry run stops here** and reports the message count and warnings.
@@ -1187,6 +1188,7 @@ Implement `Provider` (`src/providers/mod.rs`) in `src/providers/<name>.rs` and a
 | `translate_harness_records(session, target)` | No | Rewrite this tool's own harness records for another tool (no change by default) |
 | `render_harness_context(context)` | No | Render another tool's `HarnessContext` natively (plain text by default) |
 | `stores_tool_blocks()` | No | Return `true` if the writer stores tool calls and results in a form of their own and the reader returns them apart from the text. Otherwise the pipeline describes them in the text (default) |
+| `keeps_results_with_calls()` | No | Return `true` if the tool stores a result in the assistant's message, with its call. Otherwise the pipeline moves results into a message of their own (default) |
 | `storable_text(text)` | No | Return the text as this provider can store it, if it can't store it as it is, such as other line endings. Applied before writing, so that read-back compares like with like |
 
 Follow these conventions.

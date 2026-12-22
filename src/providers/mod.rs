@@ -95,6 +95,13 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Whether this provider stores a tool's result with its call, in the
+    /// assistant's message. The pipeline moves results into a message of their
+    /// own after it for all others, which is the default.
+    fn keeps_results_with_calls(&self) -> bool {
+        false
+    }
+
     /// The text of a message as this provider can store it, or `None` if it can
     /// store `text` as it is, which is the default. The pipeline applies this
     /// before writing, so that read-back compares what was meant to be stored.

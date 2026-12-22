@@ -2255,6 +2255,132 @@ fn cli_native_tool_blocks_survive_a_round_trip() {
     }
 }
 
+/// A Gemini and a Grok session with the same conversation: two calls at once,
+/// the second of which fails and is answered first, and an answer after them.
+/// Returns their provider aliases and ids.
+fn setup_attached_result_sessions(tmp: &TempDir) -> [(&'static str, &'static str); 2] {
+    const GEMINI_ID: &str = "22222222-2222-4333-8444-555555555555";
+    const GROK_ID: &str = "33333333-2222-4333-8444-555555555555";
+
+    let call = |id: &str, status: &str, output: &str| json!({"id": id, "name": "read", "args": {"path": id}, "status": status, "resultDisplay": output});
+    let chats = tmp.path().join("gemini/tmp/hash/chats");
+    fs::create_dir_all(&chats).unwrap();
+    let session = json!({
+        "sessionId": GEMINI_ID,
+        "startTime": "2026-01-01T00:00:00Z",
+        "lastUpdated": "2026-01-01T00:00:03Z",
+        "messages": [
+            {"type": "user", "timestamp": "2026-01-01T00:00:00Z", "content": "Compare the files."},
+            {"type": "gemini", "timestamp": "2026-01-01T00:00:01Z", "content": "Looking.", "toolCalls": [
+                call("t1", "success", "one"), call("t2", "error", "no such file"),
+            ]},
+            {"type": "gemini", "timestamp": "2026-01-01T00:00:03Z", "content": "Done."},
+        ],
+    });
+    fs::write(
+        chats.join(format!("session-{GEMINI_ID}.json")),
+        session.to_string(),
+    )
+    .unwrap();
+
+    let text = |kind: &str, text: &str| json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+    let start = |id: &str| json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": "read", "rawInput": {"path": id}});
+    let end = |id: &str, status: &str, output: &str| json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status, "rawOutput": output});
+    let updates = [
+        text("user_message_chunk", "Compare the files."),
+        text("agent_message_chunk", "Looking."),
+        start("t1"),
+        start("t2"),
+        end("t2", "failed", "no such file"),
+        end("t1", "completed", "one"),
+        text("agent_message_chunk", "Done."),
+    ];
+    let folder = tmp.path().join("grok/sessions/%2Fwork").join(GROK_ID);
+    fs::create_dir_all(&folder).unwrap();
+    let mut lines = String::new();
+    for (n, update) in updates.iter().enumerate() {
+        let line = json!({"timestamp": 1_767_225_600 + n, "method": "session/update", "params": {"sessionId": GROK_ID, "update": update}});
+        lines.push_str(&format!("{line}\n"));
+    }
+    fs::write(folder.join("updates.jsonl"), lines).unwrap();
+
+    [("gmi", GEMINI_ID), ("grk", GROK_ID)]
+}
+
+#[test]
+fn cli_results_kept_with_their_calls_reach_the_anthropic_formats() {
+    for target in ["cc", "cln"] {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("work");
+        fs::create_dir(&workspace).unwrap();
+        for (source, id) in setup_attached_result_sessions(&tmp) {
+            let there = casr_json(
+                &tmp,
+                &[
+                    "resume",
+                    target,
+                    id,
+                    "--source",
+                    source,
+                    "--workspace",
+                    workspace.to_str().unwrap(),
+                ],
+            );
+            let written = fs::read_to_string(there["written_paths"][0].as_str().unwrap()).unwrap();
+            let records: Vec<serde_json::Value> = if target == "cc" {
+                written
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect()
+            } else {
+                let history: Vec<serde_json::Value> = serde_json::from_str(&written).unwrap();
+                history
+                    .into_iter()
+                    .map(|message| json!({"type": message["role"], "message": message}))
+                    .collect()
+            };
+            let roles: Vec<_> = records
+                .iter()
+                .map(|record| record["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                roles,
+                ["user", "assistant", "user", "assistant"],
+                "{source} to {target}"
+            );
+            let (calls, errors) = check_claude_tool_rounds(&records);
+            assert_eq!(calls, ["t1", "t2"], "{source} to {target}");
+            assert_eq!(errors, 1, "{source} to {target}");
+            assert!(written.contains("no such file"), "{source} to {target}");
+        }
+    }
+}
+
+#[test]
+fn cli_results_stay_with_their_calls_between_gemini_and_grok() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join("work");
+    fs::create_dir(&workspace).unwrap();
+    let [(gemini, gemini_id), (grok, grok_id)] = setup_attached_result_sessions(&tmp);
+    for (source, id, target) in [(gemini, gemini_id, grok), (grok, grok_id, gemini)] {
+        let there = casr_json(
+            &tmp,
+            &[
+                "resume",
+                target,
+                id,
+                "--source",
+                source,
+                "--workspace",
+                workspace.to_str().unwrap(),
+            ],
+        );
+        let id = there["target_session_id"].as_str().unwrap();
+        let copy = casr_json(&tmp, &["info", id, "--source", target]);
+        assert_eq!(copy["messages"], 3, "{source} to {target}");
+    }
+}
+
 #[test]
 fn cli_antigravity_converts_to_every_target() {
     const ID: &str = "7a910000-0000-4000-8000-000000000001";

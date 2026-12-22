@@ -236,7 +236,8 @@ impl Cline {
                     "text": msg.content,
                 })
             });
-            // Some sources (Gemini) keep a result with its call.
+            // On an assistant message only if the session didn't come through
+            // the pipeline, which moves results to a message of their own.
             let results = msg.tool_results.iter().map(|tr| {
                 serde_json::json!({
                     "type": "tool_result",
