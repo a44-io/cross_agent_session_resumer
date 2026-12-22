@@ -40,9 +40,9 @@
 //!
 //! ## Resume mechanism
 //!
-//! `agy --conversation <uuid> --model "Gemini 3.1 Pro (High)"`. The model pin
-//! is mandatory (see [`AGY_REQUIRED_MODEL`]); `agy` MUST always run on
-//! "Gemini 3.1 Pro (High)" and no other model.
+//! `agy --conversation <uuid>`, without `--model`: `agy` then uses the model the
+//! user chose in it. It ignores a model it doesn't have (anymore), so the one
+//! recorded in the conversation would be no better.
 //!
 //! ## Write support
 //!
@@ -52,7 +52,7 @@
 //! **read/resume-only** provider: [`Provider::write_session`] returns an
 //! actionable error rather than writing an un-resumable stub.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -65,12 +65,6 @@ use crate::model::{
     reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
-
-/// The one model `agy` is allowed to run on. Mirrors the shell-side single
-/// source of truth in
-/// `agentic_coding_flywheel_setup/scripts/lib/agy_model_guard.sh`
-/// (`AGY_REQUIRED_MODEL`). Every `agy` invocation casr emits MUST pin this.
-pub const AGY_REQUIRED_MODEL: &str = "Gemini 3.1 Pro (High)";
 
 /// Numbers in agy's conversation databases, whose blobs are protobuf messages
 /// without a published schema. The names come from the descriptors in the agy
@@ -400,6 +394,7 @@ impl Provider for Antigravity {
             serde_json::Value::String(transcript.to_string_lossy().into_owned()),
         );
 
+        let model_name = main_model(&messages);
         let workspace = info.workspace();
         if let Some(parent_id) = info.parent_id {
             metadata.insert("parent_conversation_id".into(), parent_id.into());
@@ -431,7 +426,7 @@ impl Provider for Antigravity {
             messages,
             metadata: serde_json::Value::Object(metadata),
             source_path: path.to_path_buf(),
-            model_name: Some(AGY_REQUIRED_MODEL.to_string()),
+            model_name,
         })
     }
 
@@ -451,7 +446,7 @@ impl Provider for Antigravity {
     }
 
     fn resume_command(&self, session_id: &str) -> String {
-        format!("agy --conversation {session_id} --model \"{AGY_REQUIRED_MODEL}\"")
+        format!("agy --conversation {session_id}")
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -959,6 +954,17 @@ fn step_text(step: &serde_json::Value) -> &str {
         .unwrap_or_default()
 }
 
+/// The model that wrote most of a conversation, and of several the one used
+/// last. Each model step records its own.
+fn main_model(messages: &[CanonicalMessage]) -> Option<String> {
+    let models = || messages.iter().filter_map(|m| m.author.as_deref());
+    let mut steps: HashMap<&str, usize> = HashMap::new();
+    for model in models() {
+        *steps.entry(model).or_default() += 1;
+    }
+    models().max_by_key(|model| steps[model]).map(String::from)
+}
+
 /// Convert a single transcript step into a [`CanonicalMessage`], or `None` if
 /// the step is not a surfaceable conversation turn.
 fn step_to_message(step: &serde_json::Value) -> Option<CanonicalMessage> {
@@ -1001,13 +1007,15 @@ fn step_to_message(step: &serde_json::Value) -> Option<CanonicalMessage> {
     }
 
     let timestamp = step.get("created_at").and_then(parse_timestamp);
+    let model = step["model"].as_str().map(String::from);
+    let author = model.filter(|_| role == MessageRole::Assistant);
 
     Some(CanonicalMessage {
         idx: 0,
         role,
         content: effective_content,
         timestamp,
-        author: None,
+        author,
         tool_calls,
         tool_results: Vec::new(),
         extra: step.clone(),
@@ -1017,8 +1025,8 @@ fn step_to_message(step: &serde_json::Value) -> Option<CanonicalMessage> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AGY_REQUIRED_MODEL, Antigravity, ConversationInfo, conversation_info, file_uri_to_path,
-        hidden_reason, is_housekeeping_type, list_conversations_in, open_db, proto_values,
+        Antigravity, ConversationInfo, conversation_info, file_uri_to_path, hidden_reason,
+        is_housekeeping_type, list_conversations_in, main_model, open_db, proto_values,
         role_for_source, step_to_message, unwrap_system_message, unwrap_user_request,
     };
     use super::{StepReader, strip_result_header};
@@ -1605,17 +1613,57 @@ mod tests {
     }
 
     #[test]
-    fn resume_command_pins_required_model() {
-        let p = Antigravity;
-        let cmd =
-            <Antigravity as Provider>::resume_command(&p, "901d1db7-8590-4cb0-a7cb-35fac369d860");
+    fn resume_command_has_no_model_pin() {
         assert_eq!(
-            cmd,
-            "agy --conversation 901d1db7-8590-4cb0-a7cb-35fac369d860 --model \"Gemini 3.1 Pro (High)\""
+            Antigravity.resume_command("901d1db7-8590-4cb0-a7cb-35fac369d860"),
+            "agy --conversation 901d1db7-8590-4cb0-a7cb-35fac369d860"
         );
-        // The mandated model must appear verbatim.
-        assert!(cmd.contains(AGY_REQUIRED_MODEL));
-        assert!(cmd.contains("--conversation"));
+    }
+
+    #[test]
+    fn each_answer_keeps_the_model_that_wrote_it() {
+        let answer = |model: Option<&str>| {
+            let mut step = json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "ok"});
+            if let Some(model) = model {
+                step["model"] = json!(model);
+            }
+            step
+        };
+        for (steps, main) in [
+            (vec![], None),
+            (vec![answer(None)], None),
+            (vec![answer(Some("neon")), answer(None)], Some("neon")),
+            (
+                vec![
+                    answer(Some("neon")),
+                    answer(Some("neon")),
+                    answer(Some("carbon")),
+                ],
+                Some("neon"),
+            ),
+            // As often as each other: the one used last.
+            (
+                vec![answer(Some("neon")), answer(Some("carbon"))],
+                Some("carbon"),
+            ),
+        ] {
+            let messages = read_steps(&steps);
+            let authors: Vec<_> = messages.iter().map(|m| m.author.as_deref()).collect();
+            let recorded: Vec<_> = steps.iter().map(|s| s["model"].as_str()).collect();
+            assert_eq!(authors, recorded);
+            assert_eq!(main_model(&messages).as_deref(), main, "{recorded:?}");
+        }
+
+        // Only answers have an author.
+        let others = read_steps(&[
+            json!({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi", "model": "neon"}),
+            json!({"source": "MODEL", "type": "VIEW_FILE", "content": "text", "model": "neon"}),
+        ]);
+        assert_eq!(
+            others.last().map(|m| m.role.clone()),
+            Some(MessageRole::Tool)
+        );
+        assert!(others.iter().all(|m| m.author.is_none()), "{others:?}");
     }
 
     #[test]
@@ -1703,7 +1751,7 @@ mod tests {
         "\n",
         r#"{"step_index":2,"source":"SYSTEM","type":"EPHEMERAL_MESSAGE","status":"DONE","created_at":"2026-06-11T20:14:42Z","content":"noise"}"#,
         "\n",
-        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-06-11T20:15:10Z","content":"The answer is 1234.","thinking":"reasoned"}"#,
+        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-06-11T20:15:10Z","content":"The answer is 1234.","thinking":"reasoned","model":"gemini-4-neon-xhigh"}"#,
     );
 
     #[test]
@@ -1746,7 +1794,7 @@ mod tests {
     }
 
     #[test]
-    fn read_session_parses_transcript_and_pins_model() {
+    fn read_session_parses_transcript() {
         let (_guard, cli_dir) =
             make_agy_tree(&[("901d1db7-8590-4cb0-a7cb-35fac369d860", SAMPLE_TRANSCRIPT)]);
         let db = cli_dir
@@ -1756,7 +1804,7 @@ mod tests {
 
         assert_eq!(session.provider_slug, "antigravity");
         assert_eq!(session.session_id, "901d1db7-8590-4cb0-a7cb-35fac369d860");
-        assert_eq!(session.model_name.as_deref(), Some(AGY_REQUIRED_MODEL));
+        assert_eq!(session.model_name.as_deref(), Some("gemini-4-neon-xhigh"));
         // Housekeeping SYSTEM steps dropped; only user + model remain.
         assert_eq!(session.messages.len(), 2);
         assert_eq!(session.messages[0].role, MessageRole::User);
@@ -1790,7 +1838,6 @@ mod tests {
         assert_eq!(session.session_id, "no-brain-uuid");
         assert_eq!(session.messages.len(), 0);
         assert!(session.title.is_none());
-        // Even with no transcript, the resume model is pinned.
-        assert_eq!(session.model_name.as_deref(), Some(AGY_REQUIRED_MODEL));
+        assert!(session.model_name.is_none());
     }
 }

@@ -874,12 +874,19 @@ assert_exit_ok "Antigravity→CC write succeeds"
 assert_json_field "agy→cc source is antigravity" ".source_provider" "antigravity"
 assert_json_field "agy→cc target is claude-code" ".target_provider" "claude-code"
 
-# An agy conversation reports the mandated model and the antigravity provider.
-log "TEST: Antigravity info reports provider + pinned model"
+# An agy conversation reports the model it recorded, and none if it has none.
+log "TEST: Antigravity info reports provider + recorded model"
 run_casr "info agy" --json info "$agy_sid" --source agy
 assert_exit_ok "info agy conversation succeeds"
 assert_json_field "agy info provider is antigravity" ".provider" "antigravity"
-assert_json_field "agy info model pinned" ".model_name" "Gemini 3.1 Pro (High)"
+assert_json_field "agy info without a recorded model" ".model_name" "null"
+agy_sid=$(setup_agy_fixture "7a910000-0000-4000-8000-000000000001")
+run_casr "info agy model" --json info "$agy_sid" --source agy
+assert_exit_ok "info agy conversation with a model succeeds"
+assert_json_field "agy info recorded model" ".model_name" "gemini-4-neon-xhigh"
+run_casr "resume agy->agy" --json resume agy "$agy_sid"
+assert_exit_ok "resume agy conversation in agy succeeds"
+assert_json_field "agy resume command" ".resume_command" "agy --conversation $agy_sid"
 
 # The folder of a conversation is in its database.
 log "TEST: Antigravity sessions belong to their project"

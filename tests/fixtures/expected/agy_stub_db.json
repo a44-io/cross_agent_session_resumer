@@ -8,9 +8,9 @@
   "roles": ["User", "Assistant", "Tool", "Tool", "Assistant"],
   "started_at_present": true,
   "ended_at_present": true,
-  "model_name": "Gemini 3.1 Pro (High)",
+  "model_name": null,
   "has_tool_calls": true,
   "has_tool_results": true,
   "known_lossy_fields": [],
-  "notes": "Antigravity (agy) conversation read from brain/<uuid>/.system_generated/logs/transcript.jsonl. Housekeeping SYSTEM steps (CONVERSATION_HISTORY, EPHEMERAL_MESSAGE) are dropped. The USER_REQUEST envelope is unwrapped for the title/content. The results have a type for each tool (VIEW_FILE, RUN_COMMAND). RUN_COMMAND has no call in the transcript, so the reader adds one. model_name is pinned to the mandated agy model."
+  "notes": "Antigravity (agy) conversation read from brain/<uuid>/.system_generated/logs/transcript.jsonl. Housekeeping SYSTEM steps (CONVERSATION_HISTORY, EPHEMERAL_MESSAGE) are dropped. The USER_REQUEST envelope is unwrapped for the title/content. The results have a type for each tool (VIEW_FILE, RUN_COMMAND). RUN_COMMAND has no call in the transcript, so the reader adds one. The steps name no model, unlike those of current agy versions."
 }

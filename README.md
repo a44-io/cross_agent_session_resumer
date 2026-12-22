@@ -302,7 +302,7 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 | Claude Code | `cc` | `claude-code` | Yes | Yes | Yes | `claude --resume <session-id>` |
 | Codex | `cod` | `codex` | Yes | Yes | Yes | `codex resume <session-id>` |
 | Gemini CLI (legacy) | `gmi` | `gemini` | Yes | Yes | Yes, in folders new to Gemini | `gemini --resume <session-id>` |
-| Antigravity CLI | `agy` | `antigravity` | Yes | **No** | Yes, its own sessions | `agy --conversation <uuid> --model "Gemini 3.1 Pro (High)"` |
+| Antigravity CLI | `agy` | `antigravity` | Yes | **No** | Yes, its own sessions | `agy --conversation <uuid>` |
 | Cursor | `cur` | `cursor` | Yes | Yes | No | `cursor .` |
 | Cline | `cln` | `cline` | Yes | Yes | No | `code .` |
 | Aider | `aid` | `aider` | Yes | Yes | No | `aider --restore-chat-history` |
@@ -1176,7 +1176,8 @@ See [How Sessions Are Written for Codex](#how-sessions-are-written-for-codex).
 - **Not listed.** `casr list` leaves out subagents, which another conversation started, and empty conversations, which Antigravity creates on every start. `casr info <id>` still reads them, and a subagent's metadata names its `parent_conversation_id`. A subagent can be converted by its ID, with its task as the prompt. An empty conversation can't.
 - **Steps.** `USER_EXPLICIT` becomes user (the `<USER_REQUEST>` wrapper is removed), a `PLANNER_RESPONSE` from `MODEL` becomes assistant, any other `MODEL` step is a tool result, and `SYSTEM` becomes system. Housekeeping steps are skipped.
 - **Tool calls.** Antigravity records no call IDs. Results follow their calls one by one and in the same order, so casr pairs them and makes up an ID from the step number (`agy_<step>_<n>`). A call that never got a result, for example because the stream broke off, gets an error result that says so. The `Created At:` and `Completed At:` lines ahead of a result are removed.
-- **Resume command.** casr prints `agy --conversation <uuid> --model "Gemini 3.1 Pro (High)"`, which always pins the model.
+- **Model.** Each answer keeps the model that `agy` recorded for it, such as `gemini-4-neon-xhigh`. The session's model is the one with the most answers.
+- **Resume command.** casr prints `agy --conversation <uuid>`, and `agy` uses the model you chose in it.
 
 ### Cursor
 

@@ -298,7 +298,7 @@ cross_agent_session_resumer/
 - Core aliases:
   - `cc` -> Claude Code
   - `cod` -> Codex
-  - `agy` -> Antigravity CLI (read/resume only; `agy --conversation <uuid> --model "Gemini 3.1 Pro (High)"`)
+  - `agy` -> Antigravity CLI (read/resume only; `agy --conversation <uuid>`)
   - `gmi` -> Gemini CLI (legacy)
   - `grk` -> Grok Build (read + write; `grok --resume <session-id>`)
 - Provider home overrides:

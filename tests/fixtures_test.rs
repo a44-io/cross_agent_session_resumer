@@ -487,11 +487,11 @@ fn fixture_agy_stub_db() {
     let expected = load_expected("agy_stub_db");
     assert_session_matches(&session, &expected, "agy_stub_db");
 
-    // Extra: the resume command must pin the mandated model and use --conversation.
+    // Extra: the resume command leaves the model to agy.
     let resume = Antigravity.resume_command(&session.session_id);
     assert_eq!(
         resume,
-        "agy --conversation aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee --model \"Gemini 3.1 Pro (High)\""
+        "agy --conversation aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     );
 
     // Extra: the tool-only planner step extracted its tool call.
