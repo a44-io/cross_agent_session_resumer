@@ -1183,7 +1183,10 @@ fn translate_user_record(
         && let Some(command) = tag_body(text, "bash-input")
     {
         let output = rest
-            .next_if(|next| record_starts_with(next, "<bash-stdout>"))
+            .next_if(|next| {
+                record_starts_with(next, "<bash-stdout>")
+                    || record_starts_with(next, "<bash-stderr>")
+            })
             .map(|next| shell_output(&next.content))
             .unwrap_or_default();
         let command = HarnessContext::ShellCommand {
@@ -1245,7 +1248,7 @@ fn record_starts_with(msg: &CanonicalMessage, opener: &str) -> bool {
 }
 
 /// The text between the first `<tag>` and the `</tag>` after it.
-fn tag_body<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+pub(crate) fn tag_body<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = text.find(&open)? + open.len();
@@ -1294,7 +1297,7 @@ fn strip_system_reminders(text: &str) -> String {
 }
 
 /// A user message carrying harness context rendered for the target.
-fn harness_context_message(content: String, timestamp: Option<i64>) -> CanonicalMessage {
+pub(crate) fn harness_context_message(content: String, timestamp: Option<i64>) -> CanonicalMessage {
     CanonicalMessage {
         idx: 0,
         role: MessageRole::User,
@@ -2294,6 +2297,19 @@ not json at all
                 "The user ran a shell command themselves (not a request):\n$ true",
                 "Next question",
             ]
+        );
+    }
+
+    #[test]
+    fn translation_joins_a_command_that_only_wrote_to_stderr() {
+        let mut session = read_cc_jsonl(
+            r#"{"type":"user","sessionId":"t4","message":{"role":"user","content":"<bash-input>ls x</bash-input>"},"uuid":"u1","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"user","sessionId":"t4","message":{"role":"user","content":"<bash-stderr>No such file</bash-stderr>"},"uuid":"u2","timestamp":"2026-01-01T00:00:01Z"}"#,
+        );
+        ClaudeCode.translate_harness_records(&mut session, &Gemini);
+        assert_eq!(
+            contents(&session),
+            ["The user ran a shell command themselves (not a request):\n$ ls x\nNo such file"]
         );
     }
 

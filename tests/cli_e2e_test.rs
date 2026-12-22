@@ -961,10 +961,65 @@ fn cli_codex_title_is_the_first_prompt() {
     assert_eq!(casr(&["info", id])["title"], "Fix the parser");
     let listed = casr(&["list", "--all"]);
     assert_eq!(listed["items"][0]["title"], "Fix the parser");
-    // Grok stores the title.
-    let written = casr(&["resume", "grk", id]);
-    let new_id = written["target_session_id"].as_str().unwrap();
-    assert_eq!(casr(&["info", new_id])["title"], "Fix the parser");
+    // Grok stores the title. Claude Code shows the first prompt of the session,
+    // so the instructions must not be in it.
+    for target in ["cc", "grk"] {
+        let written = casr(&["resume", target, id]);
+        let new_id = written["target_session_id"].as_str().unwrap();
+        let info = casr(&["info", new_id, "--source", target]);
+        assert_eq!(info["title"], "Fix the parser", "{target}");
+        assert_eq!(info["messages"], 2, "{target}");
+    }
+}
+
+/// Codex's form of the context turns into Claude Code's again.
+#[test]
+fn cli_claude_session_through_codex_keeps_its_prompts() {
+    let tmp = TempDir::new().unwrap();
+    let id = setup_cc_fixture(&tmp, "cc_harness_records");
+    let resume = |target: &str, id: &str| -> serde_json::Value {
+        let output = casr_cmd(&tmp)
+            .args(["--json", "resume", target, id])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{target}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let codex = resume("cod", &id);
+    let back = resume("cc", codex["target_session_id"].as_str().unwrap());
+
+    let content = fs::read_to_string(back["written_paths"][0].as_str().unwrap()).unwrap();
+    let (mut prompts, mut context) = (Vec::new(), Vec::new());
+    for line in content.lines() {
+        let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+        let Some(text) = entry["message"]["content"].as_str() else {
+            continue;
+        };
+        if entry["isMeta"] == true {
+            context.push(text.to_string());
+        } else {
+            prompts.push(text.to_string());
+        }
+    }
+    assert_eq!(
+        prompts,
+        [
+            "Why did the hook block that command?",
+            "/review the parser changes",
+            "Looks good. What should we rename?",
+        ]
+    );
+    let expected = [
+        "Working directory: /data/projects/start\n",
+        "$ git clone https://example.com/tool.git\n",
+        "Working directory: /data/projects/start/tool\n",
+        "<task-notification>",
+    ];
+    assert_eq!(context.len(), expected.len(), "{context:#?}");
+    for (text, expected) in context.iter().zip(expected) {
+        assert!(text.starts_with("<system-reminder>"), "{text}");
+        assert!(text.contains(expected), "{text}");
+    }
 }
 
 /// Claude Code warns on resume about a model it doesn't know. Its own models

@@ -51,7 +51,7 @@ use crate::model::{
     flatten_content, most_used_model, normalize_role, parse_timestamp, reindex_messages,
     truncate_title,
 };
-use crate::providers::claude_code::typed_title;
+use crate::providers::claude_code::{ClaudeCode, harness_context_message, tag_body, typed_title};
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 use crate::subprocess;
 
@@ -292,6 +292,21 @@ impl Provider for Codex {
 
     fn stores_tool_blocks(&self) -> bool {
         true
+    }
+
+    fn translate_harness_records(&self, session: &mut CanonicalSession, target: &dyn Provider) {
+        // Codex imports sessions of Claude Code with their records. They come
+        // first, because Claude Code's rules would strip context that is
+        // already rendered for it.
+        ClaudeCode.translate_harness_records(session, target);
+        let before = session.messages.len();
+        translate_codex_records(session, target);
+        debug!(
+            before,
+            after = session.messages.len(),
+            target = target.slug(),
+            "translated Codex harness records"
+        );
     }
 
     fn render_harness_context(&self, context: &HarnessContext) -> String {
@@ -837,6 +852,89 @@ fn is_codex_record(text: &str) -> bool {
         || (text.starts_with("# AGENTS.md instructions") && text.contains("<INSTRUCTIONS>"))
 }
 
+/// Rewrite the records Codex wrote for its own model, for a session headed to
+/// `target`. The inverse of [`render_codex_context`]:
+///
+/// - `<user_shell_command>` becomes a [`HarnessContext::ShellCommand`].
+/// - The folder in an `<environment_context>` becomes a
+///   [`HarnessContext::WorkingDirectory`] if the session moved.
+/// - What casr took over as `<codex_internal_context>`, and what a subagent
+///   reported, become [`HarnessContext::Notice`]s.
+/// - Everything else is about Codex and is dropped: `developer` messages
+///   (permissions, tools, skills), the project instructions, which the target
+///   loads itself, and Codex's other records.
+fn translate_codex_records(session: &mut CanonicalSession, target: &dyn Provider) {
+    let is_record = |msg: &CanonicalMessage| {
+        msg.role == MessageRole::User
+            && msg.tool_calls.is_empty()
+            && msg.tool_results.is_empty()
+            && is_codex_record(&msg.content)
+    };
+    let mut folders = session
+        .messages
+        .iter()
+        .filter(|msg| is_record(msg))
+        .filter_map(|msg| context_folder(&msg.content));
+    let session_moved = folders
+        .next()
+        .is_some_and(|first| folders.any(|folder| folder != first));
+
+    let mut current: Option<PathBuf> = None;
+    let mut messages = Vec::with_capacity(session.messages.len());
+    for msg in std::mem::take(&mut session.messages) {
+        if msg.role == MessageRole::System {
+            continue;
+        }
+        if !is_record(&msg) {
+            messages.push(msg);
+            continue;
+        }
+        let folder = context_folder(&msg.content).filter(|_| session_moved);
+        let context = if folder.is_some() && folder != current {
+            current.clone_from(&folder);
+            folder.map(HarnessContext::WorkingDirectory)
+        } else {
+            recorded_context(msg.content.trim())
+        };
+        if let Some(context) = context {
+            messages.push(harness_context_message(
+                target.render_harness_context(&context),
+                msg.timestamp,
+            ));
+        }
+    }
+    reindex_messages(&mut messages);
+    session.messages = messages;
+}
+
+/// The folder in an `<environment_context>`, which can follow the project
+/// instructions in one message.
+fn context_folder(text: &str) -> Option<PathBuf> {
+    let folder = tag_body(tag_body(text, "environment_context")?, "cwd")?;
+    Some(PathBuf::from(xml_unescape(folder)))
+}
+
+/// The part of a record of Codex that means something to another tool.
+fn recorded_context(text: &str) -> Option<HarnessContext> {
+    if text.starts_with("<user_shell_command>") {
+        // Codex puts the exit code and the duration ahead of the output.
+        let result = tag_body(text, "result").unwrap_or_default();
+        let output = result
+            .split_once("Output:\n")
+            .map_or("", |(_, output)| output);
+        return Some(HarnessContext::ShellCommand {
+            command: tag_body(text, "command")?.trim().to_string(),
+            output: output.trim_end().to_string(),
+        });
+    }
+    let opener = format!("<codex_internal_context source=\"{CODEX_CONTEXT_SOURCE}\">");
+    let notice = text
+        .strip_prefix(opener.as_str())
+        .and_then(|rest| rest.strip_suffix("</codex_internal_context>"))
+        .or_else(|| tag_body(text, "subagent_notification"))?;
+    Some(HarnessContext::Notice(notice.trim().to_string()))
+}
+
 /// Whether a message is something the user said. A user message can also be
 /// context, or carry the results of the assistant turn before it.
 fn is_prompt(msg: &CanonicalMessage) -> bool {
@@ -902,6 +1000,12 @@ fn xml_escape(text: &str) -> String {
         }
     }
     escaped
+}
+
+fn xml_unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 /// Build the Codex JSONL event(s) for one canonical message.
@@ -2207,7 +2311,7 @@ mod tests {
     use std::path::Path;
 
     use crate::model::{
-        CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult,
+        CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
         read_warnings_from_metadata,
     };
     use crate::providers::Provider;
@@ -3295,7 +3399,6 @@ not json
     }
 
     fn harness_contexts() -> [crate::model::HarnessContext; 3] {
-        use crate::model::HarnessContext;
         [
             HarnessContext::ShellCommand {
                 command: "ls".to_string(),
@@ -3304,6 +3407,125 @@ not json
             HarnessContext::WorkingDirectory("/w/a&b".into()),
             HarnessContext::Notice("<task-notification>done</task-notification>".to_string()),
         ]
+    }
+
+    /// What Gemini, which gets plain text, is told for these messages.
+    fn translated(messages: &[(&str, &str)]) -> Vec<String> {
+        let lines: Vec<String> = messages
+            .iter()
+            .map(|(role, text)| {
+                json!({"type": "response_item", "payload": {
+                    "type": "message", "role": role,
+                    "content": [{"type": "input_text", "text": text}]}})
+                .to_string()
+            })
+            .collect();
+        let mut session = Codex
+            .read_jsonl(Path::new("/tmp/rollout-test.jsonl"), &lines.join("\n"))
+            .expect("rollout should parse");
+        Codex.translate_harness_records(&mut session, &crate::providers::gemini::Gemini);
+        for (idx, msg) in session.messages.iter().enumerate() {
+            assert_eq!(msg.idx, idx);
+        }
+        session.messages.into_iter().map(|m| m.content).collect()
+    }
+
+    #[test]
+    fn records_about_codex_do_not_reach_other_tools() {
+        for (role, text) in [
+            (
+                "developer",
+                "<permissions instructions>\nx\n</permissions instructions>",
+            ),
+            ("developer", "Approved command prefix saved"),
+            (
+                "user",
+                "# AGENTS.md instructions for /w\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>",
+            ),
+            (
+                "user",
+                "<environment_context>\n  <cwd>/w</cwd>\n  <shell>zsh</shell>\n</environment_context>",
+            ),
+            ("user", "<recommended_plugins>\nx\n</recommended_plugins>"),
+            ("user", "<skill>\n<name>x</name>\n</skill>"),
+            ("user", "<turn_aborted>\nx\n</turn_aborted>"),
+            (
+                "user",
+                "<codex_internal_context source=\"goal\">\nx\n</codex_internal_context>",
+            ),
+            // From a session of Claude Code that Codex imported.
+            ("user", "<local-command-caveat>x</local-command-caveat>"),
+        ] {
+            assert_eq!(
+                translated(&[(role, text), ("user", "Hi"), ("assistant", "Hello")]),
+                ["Hi", "Hello"],
+                "{role}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn records_about_the_conversation_reach_other_tools() {
+        let shell = "The user ran a shell command themselves (not a request):\n$ ls";
+        for (text, expected) in [
+            (
+                "<user_shell_command>\n<command>\nls\n</command>\n<result>\nExit code: 0\nDuration: 0.1 seconds\nOutput:\na.rs\nb.rs\n</result>\n</user_shell_command>",
+                format!("{shell}\na.rs\nb.rs"),
+            ),
+            (
+                "<user_shell_command>\n<command>\nls\n</command>\n<result>\nOutput:\n\n</result>\n</user_shell_command>",
+                shell.to_string(),
+            ),
+            (
+                "<subagent_notification>\nagent 1 is done\n</subagent_notification>",
+                "agent 1 is done".to_string(),
+            ),
+            ("<bash-input>ls</bash-input>", shell.to_string()),
+        ] {
+            assert_eq!(translated(&[("user", text)]), [expected], "{text}");
+        }
+
+        // Folders count if there are several. The first can come after the
+        // project instructions, in the same message.
+        let folder = |path: &str| {
+            format!("<environment_context>\n  <cwd>{path}</cwd>\n</environment_context>")
+        };
+        let first = format!(
+            "# AGENTS.md instructions for /w\n\n<INSTRUCTIONS>\nx\n</INSTRUCTIONS>\n{}",
+            folder("/w")
+        );
+        assert_eq!(
+            translated(&[
+                ("user", &first),
+                ("user", "Hi"),
+                ("user", &folder("/w")),
+                ("user", &folder("/w/a&amp;b")),
+                ("user", "Now here"),
+            ]),
+            [
+                "Working directory: /w",
+                "Hi",
+                "Working directory: /w/a&b",
+                "Now here"
+            ]
+        );
+    }
+
+    /// What casr renders for Codex comes back as the same context.
+    #[test]
+    fn codex_context_translates_back() {
+        let mut contexts: Vec<HarnessContext> = harness_contexts().into();
+        contexts.push(HarnessContext::WorkingDirectory("/w/<c>".into()));
+        let rendered: Vec<String> = contexts
+            .iter()
+            .map(|context| Codex.render_harness_context(context))
+            .collect();
+        let messages: Vec<(&str, &str)> = rendered
+            .iter()
+            .map(|text| ("user", text.as_str()))
+            .collect();
+        let expected: Vec<String> = contexts.iter().map(HarnessContext::plain_text).collect();
+        assert_eq!(translated(&messages), expected);
     }
 
     #[test]

@@ -91,7 +91,7 @@ codex exec resume <new-session-id> "Review the approach in this session. What wo
 | **Automatic source detection** | You give a session ID, and casr asks every installed provider whether it owns that ID. It stops with a clear error if two do. |
 | **Read-back verification** | Every write is read back with the target's own reader and compared message by message. A mismatch rolls the write back. |
 | **Safe writes** | Session files are written to a temp file, fsynced and renamed into place. Existing files are never overwritten without `--force`, and `--force` keeps a `.bak`. The source session is only ever read. |
-| **Harness translation** | Claude Code's `!` commands, folder changes and background notices, and Antigravity's system messages, become context records the target understands. Reminders, skill bodies and local slash-command output are dropped. |
+| **Harness translation** | `!` commands, folder changes and background notices from Claude Code and Codex, and Antigravity's system messages, become context records the target understands. Reminders, skill bodies, project instructions and local slash-command output are dropped. |
 | **Context budget** | Cross-provider conversions drop the source agent's hidden reasoning, trim tool output to 4,000 characters each and cap history at about 200,000 tokens, while keeping the original task and the latest turns. |
 | **Built for scripts and agents** | `--json` output for `resume`, `list`, `info` and `providers`, stable exit codes, typed error names. |
 
@@ -278,7 +278,7 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 | Verify the written file | Yes, read-back with rollback | No | N/A | Rarely |
 | Atomic writes, conflict checks, backups | Yes | N/A | N/A | Rarely |
 | Machine-readable output | `--json` | No | Sometimes | Depends |
-| Translate harness records (`!` commands, folder moves) | Claude Code source only | No | No | No |
+| Translate harness records (`!` commands, folder moves) | Claude Code, Codex and Antigravity sources | No | No | No |
 
 **When casr fits.**
 
@@ -848,7 +848,7 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 2. **Resolve the source.** Find the provider and file that own the session ID (see [Session Resolution](#session-resolution)). Then ask the target whether it can take a session at all (`Provider::check_target`), unless the session is already its own.
 3. **Read** the source file into a `CanonicalSession`.
 4. **Settle the workspace.** `--workspace` wins and is made absolute (warning if the folder doesn't exist). Otherwise the recorded workspace is kept. If the source recorded none, casr uses the current folder and warns that cwd-keyed tools such as Claude Code must then be resumed from that folder.
-5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Claude Code and Antigravity implement this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation). Then put tool results where the target has them: with their calls for Gemini and Grok (`Provider::keeps_results_with_calls`), in a message of their own right after for all others.
+5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Claude Code, Codex and Antigravity implement this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation). Then put tool results where the target has them: with their calls for Gemini and Grok (`Provider::keeps_results_with_calls`), in a message of their own right after for all others.
 6. **Validate.** Errors stop the conversion with `ValidationError`, warnings are collected, and info notes are logged at debug level. See [Validation Rules](#validation-rules). Then ask the target about this session (`Provider::check_session`). Only OpenCode has a condition, that the workspace folder exists.
 7. **Enrich.** With `--enrich`, prepend a conversion notice and a recent-conversation snapshot as synthetic system messages.
 8. **Dry run stops here** and reports the message count and warnings.
@@ -904,6 +904,18 @@ A session that never changed folders gets no working-directory records. Same-pro
 | The first `SYSTEM_MESSAGE` of a conversation without a user prompt, which is a subagent's task | The prompt |
 | `CHECKPOINT` (Antigravity's summary of the conversation so far) | A `Notice` that starts with `Summary of the conversation up to this point:` |
 | `ERROR_MESSAGE` | A `Notice` |
+
+### Codex source
+
+| Codex record | Becomes |
+|---|---|
+| `<user_shell_command>` (a `!` command) | A `ShellCommand`, without the exit code and duration |
+| The `<cwd>` in an `<environment_context>`, when the session moved | A `WorkingDirectory` |
+| `<subagent_notification>`, and notices casr wrote (`<codex_internal_context source="external_agent">`) | A `Notice` |
+| `# AGENTS.md instructions` | Dropped, since the target loads the project's instructions itself |
+| `developer` messages (permissions, tools, skills, multi-agent notes) | Dropped |
+| Codex's other records (`<skill>`, `<recommended_plugins>`, `<turn_aborted>`, …) | Dropped |
+| Claude Code's records, in sessions Codex imported | As for a Claude Code source |
 
 Translated records are marked synthetic (`extra.synthetic = true`) so the context budget treats them as context, not as the task.
 
@@ -1429,7 +1441,7 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 |---|---|
 | Images | Not carried over. Claude Code image blocks are dropped, and the target sees `[Image #1]`-style text with no picture. A Claude Code `[Image: source: …]` note survives as a notice, so the target learns the file path but not the pixels |
 | Thinking and reasoning | Claude Code thinking blocks are not read. Reasoning traces from Codex, Grok, Kiro and OpenCode are dropped unless `--keep-reasoning` |
-| Harness translation | Implemented for Claude Code and Antigravity sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
+| Harness translation | Implemented for Claude Code, Codex and Antigravity sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
 | Tool calls in text-only targets | Pi-Agent, ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider get tool calls and results as text. Of a call's arguments, only the most telling one is kept |
 | Antigravity CLI | Read only, so it can't be a target |
 | OpenCode | As a target it needs OpenCode 2 on `PATH` and a workspace folder that exists. The import command is marked experimental in OpenCode, and casr was tested with 2.6.6 |
