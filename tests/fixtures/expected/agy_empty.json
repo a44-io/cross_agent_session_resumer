@@ -12,5 +12,5 @@
   "has_tool_calls": false,
   "has_tool_results": false,
   "known_lossy_fields": [],
-  "notes": "What the reader does today. The conversation can be read by its id; list shows it too (bd-1owy)."
+  "notes": "The conversation can be read by its id. list leaves it out."
 }

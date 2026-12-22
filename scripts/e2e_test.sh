@@ -863,6 +863,9 @@ log "TEST: Antigravity sessions belong to their project"
 reset_env
 agy_sid=$(setup_agy_fixture "7a910000-0000-4000-8000-000000000001")
 agy_ws="/tmp/casr-fixture/agy project"
+# Its subagent and a conversation nobody typed into: only the first is listed.
+setup_agy_fixture "7a910000-0000-4000-8000-000000000002" > /dev/null
+setup_agy_fixture "7a910000-0000-4000-8000-000000000003" > /dev/null
 run_casr "list agy project" --json list --workspace "$agy_ws" --provider agy
 assert_exit_ok "list for an agy project succeeds"
 assert_json_field "list for an agy project shows its conversation" ".items[].session_id" "$agy_sid"

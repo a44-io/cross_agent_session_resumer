@@ -150,7 +150,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 10 | **Claude Code, several accounts** | casr looked only in `CLAUDE_HOME` or `~/.claude` and ignored `CLAUDE_CONFIG_DIR`, the variable Claude Code itself reads. Sessions of a second account weren't found, and conversions into Claude Code landed in the first account. | Without `CLAUDE_HOME`, casr reads and writes in `CLAUDE_CONFIG_DIR`. |
 | 11 | **ChatGPT and OpenCode, message order** | Messages without a time, or with the same one, were read back in random order. Cline and Aider record no times, so converting their sessions to ChatGPT or OpenCode usually failed verification. | ChatGPT messages follow the links between them, and OpenCode messages keep the order they were written in. |
 | 12 | **Gemini and Pi writers, foreign records** | The Gemini writer copied fields from the source's raw records into its own files. ChatGPT's content has a shape Gemini can't read, so that conversion always failed. The Pi writer copied token counts the same way. | Both reuse a raw record only if it is in their own format, and build everything else from the canonical message. |
-| 13 | **Antigravity reader, workspace** | casr never knew the folder of an Antigravity conversation. `casr list` showed none of them for any project, and conversions landed in the current folder. | casr reads the folder from Antigravity's database. |
+| 13 | **Antigravity reader, workspace and list** | casr never knew the folder of an Antigravity conversation. `casr list` showed none of them for any project, and conversions landed in the current folder. `casr list --all` was full of untitled subagents and empty conversations. | casr reads the folder from Antigravity's database, and lists only conversations the user started. |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -1131,6 +1131,7 @@ See [How Sessions Are Written for Codex](#how-sessions-are-written-for-codex).
 
 - **Files.** Conversations live in `~/.gemini/antigravity-cli/conversations/<uuid>.db` (SQLite with protobuf blobs) and `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` (the readable transcript, where casr gets the messages).
 - **Workspace.** The folder, git root and repository name come from the database. If it can't be read, the folder comes from agy's cache, `cache/conversation_metadata.json`. casr opens the database so that no `-wal` or `-shm` files are left next to it.
+- **Not listed.** `casr list` leaves out subagents, which another conversation started, and empty conversations, which Antigravity creates on every start. `casr info <id>` still reads them, and a subagent's metadata names its `parent_conversation_id`. Neither can be converted, because they have no user message.
 - **Steps.** `USER_EXPLICIT` becomes user (the `<USER_REQUEST>` wrapper is removed), `MODEL` becomes assistant and `SYSTEM` becomes system. Housekeeping steps are skipped.
 - **Resume command.** casr prints `agy --conversation <uuid> --model "Gemini 3.1 Pro (High)"`, which always pins the model.
 

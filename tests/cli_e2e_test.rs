@@ -2026,7 +2026,8 @@ fn cli_antigravity_sessions_belong_to_their_project() {
             .map(|item| item["session_id"].as_str().unwrap().to_string())
             .collect()
     };
-    assert!(listed(WORKSPACE).contains(&ID.to_string()));
+    // Without its subagent and the conversation nobody typed into.
+    assert_eq!(listed(WORKSPACE), [ID]);
     assert!(listed("/tmp/casr-fixture/another project").is_empty());
 
     // Run from an unrelated folder, without --workspace.
@@ -2040,6 +2041,38 @@ fn cli_antigravity_sessions_belong_to_their_project() {
     assert!(!warnings.contains("no recorded workspace"), "{warnings}");
 
     assert_eq!(count_files(), files_before, "casr left files behind");
+}
+
+#[test]
+fn cli_antigravity_conversations_missing_from_list_are_still_reachable() {
+    const PARENT: &str = "7a910000-0000-4000-8000-000000000001";
+    const SUBAGENT: &str = "7a910000-0000-4000-8000-000000000002";
+    const EMPTY: &str = "7a910000-0000-4000-8000-000000000003";
+    let tmp = TempDir::new().unwrap();
+    setup_agy_fixtures(&tmp);
+
+    let list = casr_json(&tmp, &["list", "--all", "--provider", "agy"]);
+    let listed = list["items"].to_string();
+    assert!(listed.contains(PARENT));
+    assert!(!listed.contains(SUBAGENT) && !listed.contains(EMPTY));
+
+    let info = casr_json(&tmp, &["info", SUBAGENT, "--source", "agy"]);
+    assert_eq!(info["metadata"]["parent_conversation_id"], PARENT);
+    assert_eq!(info["title"], "Find every place that reads a.toml.");
+    let info = casr_json(&tmp, &["info", EMPTY, "--source", "agy"]);
+    assert_eq!(info["messages"], 0);
+    // Without a user message there is nothing to convert. The session is
+    // found, though, and the error says what is wrong with it.
+    for id in [SUBAGENT, EMPTY] {
+        casr_cmd(&tmp)
+            .args(["--json", "resume", "cc", id, "--source", "agy"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("ValidationError"));
+    }
+
+    let info = casr_json(&tmp, &["info", PARENT, "--source", "agy"]);
+    assert_eq!(info["metadata"].get("parent_conversation_id"), None);
 }
 
 #[test]

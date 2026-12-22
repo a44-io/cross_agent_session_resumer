@@ -270,8 +270,20 @@ impl Provider for Antigravity {
         }
     }
 
+    /// Leaves out subagents and empty conversations. `owns_session` still finds
+    /// them by id.
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
-        Some(Self::list_conversations())
+        let mut conversations = Self::list_conversations();
+        if let Some(cli_dir) = Self::cli_dir() {
+            conversations.retain(|(uuid, path)| {
+                let reason = hidden_reason(path, &cli_dir, uuid);
+                if let Some(reason) = reason {
+                    debug!(uuid, reason, "not listing Antigravity conversation");
+                }
+                reason.is_none()
+            });
+        }
+        Some(conversations)
     }
 
     fn owns_session(&self, session_id: &str) -> Option<PathBuf> {
@@ -357,11 +369,21 @@ impl Provider for Antigravity {
 
         reindex_messages(&mut messages);
 
+        let info = conversation_info(path, &cli_dir, &uuid);
+
         // Title from the first user message (its content is already unwrapped).
+        // A subagent has none: its task is a system message.
         let title = messages
             .iter()
             .find(|m| m.role == MessageRole::User)
-            .map(|m| truncate_title(&m.content, 100));
+            .map(|m| m.content.as_str())
+            .or_else(|| {
+                messages
+                    .iter()
+                    .find(|m| info.is_subagent && m.extra["type"] == "SYSTEM_MESSAGE")
+                    .map(|m| unwrap_system_message(&m.content))
+            })
+            .map(|text| truncate_title(text, 100));
 
         let mut metadata = serde_json::Map::new();
         metadata.insert(
@@ -377,8 +399,10 @@ impl Provider for Antigravity {
             serde_json::Value::String(transcript.to_string_lossy().into_owned()),
         );
 
-        let info = conversation_info(path, &cli_dir, &uuid);
         let workspace = info.workspace();
+        if let Some(parent_id) = info.parent_id {
+            metadata.insert("parent_conversation_id".into(), parent_id.into());
+        }
         if !info.workspace_uris.is_empty() {
             metadata.insert("workspace_uris".into(), info.workspace_uris.into());
         }
@@ -446,6 +470,9 @@ struct ConversationInfo {
     /// `owner/name`. The remote URL next to it is left alone, because it can
     /// hold an access token.
     repository: Option<String>,
+    /// Another conversation started this one, not the user.
+    is_subagent: bool,
+    parent_id: Option<String>,
 }
 
 impl ConversationInfo {
@@ -477,7 +504,26 @@ impl ConversationInfo {
                 info.workspace_uris.push(uri);
             }
         }
+        info.parent_id = texts(blob, &[field::PARENT_CONVERSATION_ID])?
+            .into_iter()
+            .next();
+        info.is_subagent =
+            info.parent_id.is_some() || !proto_values(blob, &[field::SUBAGENT_SPEC])?.is_empty();
         Some(info)
+    }
+
+    /// The same from an entry of agy's cache, which holds less.
+    fn from_cache(entry: &serde_json::Value) -> Self {
+        let uris = entry["summary"]["WorkspaceURIs"].as_array();
+        Self {
+            workspace_uris: uris
+                .into_iter()
+                .flatten()
+                .filter_map(|uri| uri.as_str().map(ToString::to_string))
+                .collect(),
+            is_subagent: entry["is_internal"] == true,
+            ..Self::default()
+        }
     }
 
     fn workspace(&self) -> Option<PathBuf> {
@@ -491,30 +537,54 @@ impl ConversationInfo {
 /// database can't be read or names no folder. The cache can lag behind and
 /// has no entry for some conversations. Problems never fail the read.
 fn conversation_info(db_path: &Path, cli_dir: &Path, uuid: &str) -> ConversationInfo {
-    let from_db = read_info(db_path).unwrap_or_else(|error| {
+    let from_db = open_db(db_path).and_then(|db| read_info(&db));
+    let mut info = from_db.unwrap_or_else(|error| {
         debug!(uuid, error = %format!("{error:#}"), "can't read the Antigravity database");
         ConversationInfo::default()
     });
-    let (info, source) = if from_db.workspace().is_some() {
-        (from_db, "db")
-    } else {
-        let workspace_uris = cached_workspace_uris(cli_dir, uuid);
-        let cached = ConversationInfo {
-            workspace_uris,
-            ..Default::default()
-        };
+    let mut source = "db";
+    if info.workspace().is_none() {
+        let cached = ConversationInfo::from_cache(&cache_entry(cli_dir, uuid));
+        source = "none";
         if cached.workspace().is_some() {
-            (cached, "cache")
-        } else {
-            (from_db, "none")
+            source = "cache";
+            info.workspace_uris = cached.workspace_uris;
         }
-    };
+        info.is_subagent |= cached.is_subagent;
+    }
     debug!(uuid, source, workspace = ?info.workspace(), "Antigravity workspace");
     info
 }
 
-fn read_info(db_path: &Path) -> anyhow::Result<ConversationInfo> {
-    let blob: Vec<u8> = open_db(db_path)?.query_row(
+/// Why a conversation is not one the user would resume, if so: `subagent`, or
+/// `empty` for one that agy created on start and nobody typed into. If neither
+/// the database nor the cache can tell, it counts as a normal one.
+fn hidden_reason(db_path: &Path, cli_dir: &Path, uuid: &str) -> Option<&'static str> {
+    let db = open_db(db_path).ok();
+    let entry = std::cell::LazyCell::new(|| cache_entry(cli_dir, uuid));
+
+    let is_subagent = db
+        .as_ref()
+        .and_then(|db| read_info(db).ok())
+        .unwrap_or_else(|| ConversationInfo::from_cache(&entry))
+        .is_subagent;
+    if is_subagent {
+        return Some("subagent");
+    }
+
+    let has_steps = db
+        .as_ref()
+        .and_then(|db| {
+            db.query_row("SELECT EXISTS (SELECT 1 FROM steps)", [], |row| row.get(0))
+                .ok()
+        })
+        .unwrap_or_else(|| entry["summary"]["NumSteps"] != 0);
+    let is_empty = !has_steps && !Antigravity::transcript_path(cli_dir, uuid).is_file();
+    is_empty.then_some("empty")
+}
+
+fn read_info(db: &Connection) -> anyhow::Result<ConversationInfo> {
+    let blob: Vec<u8> = db.query_row(
         "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
         [],
         |row| row.get(0),
@@ -522,19 +592,18 @@ fn read_info(db_path: &Path) -> anyhow::Result<ConversationInfo> {
     ConversationInfo::decode(&blob).context("the metadata is not valid protobuf")
 }
 
-/// `conversations.<uuid>.summary.WorkspaceURIs` in agy's cache.
-fn cached_workspace_uris(cli_dir: &Path, uuid: &str) -> Vec<String> {
+/// What agy's cache has on a conversation, or null.
+fn cache_entry(cli_dir: &Path, uuid: &str) -> serde_json::Value {
     let path = cli_dir.join("cache").join("conversation_metadata.json");
     let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+        return serde_json::Value::Null;
     };
-    let cache: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-    cache["conversations"][uuid]["summary"]["WorkspaceURIs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|uri| uri.as_str().map(ToString::to_string))
-        .collect()
+    let mut cache: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    cache
+        .pointer_mut("/conversations")
+        .and_then(|conversations| conversations.get_mut(uuid))
+        .map(serde_json::Value::take)
+        .unwrap_or_default()
 }
 
 /// Open a conversation database for reading, without leaving files behind.
@@ -653,6 +722,22 @@ fn unwrap_user_request(content: &str) -> String {
     text.trim().to_string()
 }
 
+/// The text of a `SYSTEM_MESSAGE` step without agy's wrapper: a sentence for
+/// the model, then
+/// `<SYSTEM_MESSAGE>\n[Message] timestamp=… sender=… priority=… content=TEXT\n</SYSTEM_MESSAGE>`.
+fn unwrap_system_message(content: &str) -> &str {
+    let text = content
+        .split_once("<SYSTEM_MESSAGE>\n")
+        .map_or(content, |(_, text)| text)
+        .trim();
+    let text = text.strip_suffix("</SYSTEM_MESSAGE>").unwrap_or(text);
+    let text = match text.split_once(" content=") {
+        Some((fields, text)) if fields.starts_with("[Message] ") => text,
+        _ => text,
+    };
+    text.trim()
+}
+
 /// Extract tool calls from a transcript step's `tool_calls` array, if present.
 fn extract_tool_calls(step: &serde_json::Value) -> Vec<crate::model::ToolCall> {
     let Some(arr) = step.get("tool_calls").and_then(|v| v.as_array()) else {
@@ -736,8 +821,8 @@ fn step_to_message(step: &serde_json::Value) -> Option<CanonicalMessage> {
 mod tests {
     use super::{
         AGY_REQUIRED_MODEL, Antigravity, ConversationInfo, conversation_info, file_uri_to_path,
-        is_housekeeping_type, list_conversations_in, open_db, proto_values, role_for_source,
-        step_to_message, unwrap_user_request,
+        hidden_reason, is_housekeeping_type, list_conversations_in, open_db, proto_values,
+        role_for_source, step_to_message, unwrap_system_message, unwrap_user_request,
     };
     use crate::model::MessageRole;
     use crate::providers::Provider;
@@ -815,6 +900,8 @@ mod tests {
                 workspace_uris: vec!["file:///work/b".into(), "file:///work/a".into()],
                 git_root_uri: Some("file:///work".into()),
                 repository: Some("o/r".into()),
+                is_subagent: false,
+                parent_id: None,
             })
         );
 
@@ -823,6 +910,86 @@ mod tests {
         let info = ConversationInfo::decode(&blob).unwrap();
         assert_eq!(info.workspace(), Some(PathBuf::from("/work/a")));
         assert_eq!(ConversationInfo::decode(b"").unwrap().workspace(), None);
+    }
+
+    #[test]
+    fn metadata_tells_subagents_apart() {
+        let decode = |blob: &[u8]| {
+            let info = ConversationInfo::decode(blob).unwrap();
+            (info.is_subagent, info.parent_id)
+        };
+        assert_eq!(decode(&proto(6, b"root")), (false, None));
+        assert_eq!(decode(&proto(5, b"")), (false, None), "an empty parent");
+        assert_eq!(decode(&proto(5, b"top")), (true, Some("top".into())));
+        assert_eq!(decode(&proto(8, b"")), (true, None), "only the spec");
+    }
+
+    #[test]
+    fn system_messages_lose_their_wrapper() {
+        let wrapped = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. Note.\n\n\
+             <SYSTEM_MESSAGE>\n[Message] timestamp=t sender=s priority=p content=Find a content=b.\nThen stop.\n</SYSTEM_MESSAGE>";
+        assert_eq!(
+            unwrap_system_message(wrapped),
+            "Find a content=b.\nThen stop."
+        );
+        assert_eq!(
+            unwrap_system_message("<SYSTEM_MESSAGE>\nset content=b\n</SYSTEM_MESSAGE>"),
+            "set content=b"
+        );
+        assert_eq!(unwrap_system_message("plain text"), "plain text");
+    }
+
+    #[test]
+    fn subagents_and_empty_conversations_are_hidden() {
+        let (_guard, cli_dir) = make_agy_tree(&[("one", SAMPLE_TRANSCRIPT)]);
+        let path = cli_dir.join("conversations").join("one.db");
+        let transcript = Antigravity::transcript_path(&cli_dir, "one");
+        let reason = || hidden_reason(&path, &cli_dir, "one");
+        let write = |metadata: &[u8], steps: i64| {
+            let _ = std::fs::remove_file(&path);
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE trajectory_metadata_blob (id TEXT, data BLOB);
+                 CREATE TABLE steps (idx INTEGER)",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO trajectory_metadata_blob VALUES ('main', ?1)",
+                [metadata],
+            )
+            .unwrap();
+            for idx in 0..steps {
+                db.execute("INSERT INTO steps VALUES (?1)", [idx]).unwrap();
+            }
+        };
+
+        write(&proto(6, b"root"), 2);
+        assert_eq!(reason(), None);
+        write(&proto(5, b"top"), 2);
+        assert_eq!(reason(), Some("subagent"));
+        write(&proto(6, b"root"), 0);
+        assert_eq!(reason(), None, "there is a transcript to read");
+        std::fs::remove_file(&transcript).unwrap();
+        assert_eq!(reason(), Some("empty"));
+        write(&proto(6, b"root"), 2);
+        assert_eq!(reason(), None, "steps without a transcript");
+
+        // An unreadable database: the cache decides, and if it can't either,
+        // the conversation is listed.
+        std::fs::write(&path, b"SQLite format 3\x00fixture").unwrap();
+        let cache = cli_dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        for (entry, expected) in [
+            (r#"{"two":{"is_internal":true}}"#, None),
+            (r#"{"one":{"is_internal":true}}"#, Some("subagent")),
+            (r#"{"one":{"summary":{"NumSteps":0}}}"#, Some("empty")),
+            (r#"{"one":{"summary":{"NumSteps":4}}}"#, None),
+            (r#"{"one":{}}"#, None),
+        ] {
+            let text = format!(r#"{{"conversations":{entry}}}"#);
+            std::fs::write(cache.join("conversation_metadata.json"), text).unwrap();
+            assert_eq!(reason(), expected, "{entry}");
+        }
     }
 
     #[test]

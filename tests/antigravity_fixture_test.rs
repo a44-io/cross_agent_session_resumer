@@ -288,6 +288,22 @@ impl Step {
         Self::new(idx, step_type, step_status::DONE).text("content", content)
     }
 
+    /// What another conversation or a task tells the model, in agy's wrapper.
+    fn message(idx: i64, sender: &str, text: &str) -> Self {
+        let time = time_at(idx);
+        Self::system(
+            idx,
+            step_type::SYSTEM_MESSAGE,
+            &format!(
+                "The following is a <SYSTEM_MESSAGE> not actually sent by the user. \
+                 It is provided by the system as important information to pay attention to.\n\n\
+                 <SYSTEM_MESSAGE>\n\
+                 [Message] timestamp={time} sender={sender} priority=MESSAGE_PRIORITY_HIGH content={text}\n\
+                 </SYSTEM_MESSAGE>"
+            ),
+        )
+    }
+
     /// `steps.metadata`: `{1: {1: seconds, 2: nanoseconds}}`.
     fn metadata(&self) -> Vec<u8> {
         let mut time = int(1, seconds_at(self.idx));
@@ -397,12 +413,7 @@ fn conversations() -> Vec<Conversation> {
         .set("input_tokens", 5000)
         .set("cache_read_tokens", 0)
         .set("output_tokens", 300),
-        Step::system(
-            14,
-            step_type::SYSTEM_MESSAGE,
-            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. \
-             Background task task-1 has finished.",
-        ),
+        Step::message(14, "task-1", "Background task task-1 has finished."),
         // The user pressed escape while the model was thinking.
         Step::planner(
             15,
@@ -424,11 +435,10 @@ fn conversations() -> Vec<Conversation> {
 
     // A subagent gets its task as a system message, not as user input.
     let subagent = vec![
-        Step::system(
+        Step::message(
             0,
-            step_type::SYSTEM_MESSAGE,
-            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. \
-             Your task: find every place that reads a.toml.",
+            TOP,
+            "Find every place that reads a.toml.\nReport file and line.",
         ),
         Step::planner(1, step_status::DONE, "Only main.c reads a.toml.", "", &[]),
     ];
