@@ -401,15 +401,23 @@ impl Provider for Gemini {
                 .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
                 .map(|dt| format!("{dt:.3}"));
 
+            // The raw record is in the source's format. Only Gemini's own can
+            // be written back as it was.
+            let native = if session.provider_slug == self.slug() {
+                &msg.extra
+            } else {
+                &serde_json::Value::Null
+            };
+
             let mut entry = serde_json::json!({
                 "type": msg_type,
-                "content": gemini_message_content(msg),
+                "content": gemini_message_content(msg, native),
             });
             if let Some(ref t) = ts {
                 entry["timestamp"] = serde_json::Value::String(t.clone());
             }
 
-            merge_gemini_extra_fields(&mut entry, &msg.extra);
+            merge_gemini_extra_fields(&mut entry, native);
             json_messages.push(entry);
         }
 
@@ -719,8 +727,10 @@ fn gemini_tool_call_result_text(call: &serde_json::Value) -> String {
     String::new()
 }
 
-fn gemini_message_content(msg: &CanonicalMessage) -> serde_json::Value {
-    if let Some(content) = msg.extra.get("content")
+/// The `content` of a message: the one from its `native` Gemini record if
+/// there is one, else built from the canonical message.
+fn gemini_message_content(msg: &CanonicalMessage, native: &serde_json::Value) -> serde_json::Value {
+    if let Some(content) = native.get("content")
         && !content.is_null()
     {
         return content.clone();
@@ -920,13 +930,18 @@ mod tests {
             }),
         };
 
-        let content = gemini_message_content(&msg);
+        let content = gemini_message_content(&msg, &msg.extra);
         assert_eq!(
             content,
             json!([
                 {"type": "text", "text": "primary"},
                 {"type": "grounding", "source": "doc://1"}
             ])
+        );
+        // Another tool's record: only the canonical text counts.
+        assert_eq!(
+            gemini_message_content(&msg, &serde_json::Value::Null),
+            json!("fallback")
         );
     }
 
@@ -951,7 +966,7 @@ mod tests {
             extra: serde_json::Value::Null,
         };
 
-        let content = gemini_message_content(&msg);
+        let content = gemini_message_content(&msg, &msg.extra);
         let blocks = content
             .as_array()
             .expect("tool-rich Gemini content should serialize as array");
@@ -1349,7 +1364,7 @@ mod tests {
             tool_results: vec![],
             extra: serde_json::Value::Null,
         };
-        let content = gemini_message_content(&msg);
+        let content = gemini_message_content(&msg, &msg.extra);
         assert!(
             content.is_string(),
             "Gemini content without extra should be plain string"

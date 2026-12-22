@@ -1981,6 +1981,37 @@ fn cli_converting_twice_mints_two_ids_and_keeps_the_source_id_unique() {
 }
 
 #[test]
+fn cli_gemini_files_hold_nothing_from_the_sources_raw_records() {
+    let tmp = TempDir::new().unwrap();
+    let cc_id = setup_cc_fixture(&tmp, "cc_simple");
+
+    for source in WRITABLE_TARGETS.iter().filter(|s| **s != "gmi") {
+        let source_id = if *source == "cc" {
+            cc_id.clone()
+        } else {
+            casr_json(&tmp, &["resume", source, &cc_id])["target_session_id"]
+                .as_str()
+                .expect("source id")
+                .to_string()
+        };
+        let resumed = casr_json(&tmp, &["resume", "gmi", &source_id, "--source", source]);
+        let written = resumed["written_paths"][0].as_str().expect("written path");
+        let root: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(written).expect("read Gemini file"))
+                .expect("Gemini file should be JSON");
+
+        for message in root["messages"].as_array().expect("messages") {
+            for key in message.as_object().expect("message object").keys() {
+                assert!(
+                    ["type", "content", "timestamp"].contains(&key.as_str()),
+                    "{source}: '{key}' was copied from the source record: {message}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn cli_same_provider_enrich_force_leaves_the_source_session_alone() {
     let tmp = TempDir::new().unwrap();
     let cc_id = setup_cc_fixture(&tmp, "cc_simple");

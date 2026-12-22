@@ -1365,27 +1365,37 @@ fn writer_gemini_extra_fields_preserved() {
     // Simulate grounding metadata on the assistant message.
     session.messages[1].extra = serde_json::json!({
         "type": "model",
-        "content": "I'll fix that now.",
+        "content": "The raw text.",
         "groundingMetadata": {"sourceCount": 2},
         "citations": [{"uri": "doc://ref1"}]
     });
+    let write = |session: &CanonicalSession| -> serde_json::Value {
+        let written = Gemini
+            .write_session(session, &WriteOptions { force: false })
+            .unwrap();
+        let content = std::fs::read_to_string(&written.paths[0]).unwrap();
+        let root: serde_json::Value = serde_json::from_str(&content).unwrap();
+        root["messages"][1].clone()
+    };
 
-    let written = Gemini
-        .write_session(&session, &WriteOptions { force: false })
-        .unwrap();
-
-    let content = std::fs::read_to_string(&written.paths[0]).unwrap();
-    let root: serde_json::Value = serde_json::from_str(&content).unwrap();
-    let msg1 = &root["messages"].as_array().unwrap()[1];
-
+    session.provider_slug = "gemini".to_string();
+    let native = write(&session);
+    assert_eq!(native["content"], "The raw text.");
     assert!(
-        msg1["groundingMetadata"].is_object(),
+        native["groundingMetadata"].is_object(),
         "Gemini should preserve groundingMetadata from extra"
     );
     assert!(
-        msg1["citations"].is_array(),
+        native["citations"].is_array(),
         "Gemini should preserve citations from extra"
     );
+
+    // The same record from another tool is not in Gemini's format.
+    session.provider_slug = "chatgpt".to_string();
+    let foreign = write(&session);
+    assert_eq!(foreign["content"], "I'll fix that now.");
+    assert!(foreign.get("groundingMetadata").is_none());
+    assert!(foreign.get("citations").is_none());
 }
 
 #[test]

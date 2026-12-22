@@ -485,51 +485,12 @@ impl Provider for PiAgent {
                 inner["model"] = serde_json::Value::String(author.clone());
             }
 
-            // Add usage field with the full structure Pi expects.
-            // Pi's footer.js sums: usage.input, usage.output, usage.cacheRead,
-            // usage.cacheWrite, and usage.cost.total — all must be present to
-            // avoid TypeError crashes.
-            let usage = msg
-                .extra
-                .get("message")
-                .and_then(|m| m.get("usage"))
-                .or_else(|| msg.extra.get("usage"))
-                .cloned()
-                .map(|mut u| {
-                    // Ensure all required fields exist even if the source
-                    // usage object is incomplete.
-                    let obj = u.as_object_mut();
-                    if let Some(map) = obj {
-                        for key in &["input", "output", "cacheRead", "cacheWrite", "totalTokens"] {
-                            map.entry((*key).to_string())
-                                .or_insert(serde_json::Value::Number(0.into()));
-                        }
-                        map.entry("cost".to_string()).or_insert_with(|| {
-                            serde_json::json!({
-                                "input": 0, "output": 0,
-                                "cacheRead": 0, "cacheWrite": 0, "total": 0
-                            })
-                        });
-                    }
-                    u
-                })
-                .unwrap_or_else(|| {
-                    serde_json::json!({
-                        "input": 0,
-                        "output": 0,
-                        "cacheRead": 0,
-                        "cacheWrite": 0,
-                        "totalTokens": 0,
-                        "cost": {
-                            "input": 0,
-                            "output": 0,
-                            "cacheRead": 0,
-                            "cacheWrite": 0,
-                            "total": 0
-                        }
-                    })
-                });
-            inner["usage"] = usage;
+            inner["usage"] = pi_usage(
+                msg.extra
+                    .get("message")
+                    .and_then(|m| m.get("usage"))
+                    .or_else(|| msg.extra.get("usage")),
+            );
 
             let ts_str = msg
                 .timestamp
@@ -577,10 +538,80 @@ impl Provider for PiAgent {
     }
 }
 
+/// The `usage` of a message, in the full shape Pi expects. Pi's footer sums
+/// `input`, `output`, `cacheRead`, `cacheWrite` and `cost.total`, and crashes
+/// if one is missing, so whatever `raw` lacks is 0.
+///
+/// `raw` comes from the source's record. It is only reused if it counts under
+/// Pi's names, as OpenClaw does too; Claude Code, for one, has its own.
+fn pi_usage(raw: Option<&serde_json::Value>) -> serde_json::Value {
+    const COUNTS: [&str; 4] = ["input", "output", "cacheRead", "cacheWrite"];
+
+    fn fill(object: &mut serde_json::Map<String, serde_json::Value>, extra_key: &str) {
+        for key in COUNTS.into_iter().chain([extra_key]) {
+            if !object.get(key).is_some_and(serde_json::Value::is_number) {
+                object.insert(key.to_string(), 0.into());
+            }
+        }
+    }
+
+    let mut usage = raw
+        .and_then(serde_json::Value::as_object)
+        .filter(|raw| {
+            COUNTS
+                .iter()
+                .any(|key| raw.get(*key).is_some_and(serde_json::Value::is_number))
+        })
+        .cloned()
+        .unwrap_or_default();
+    let mut cost = usage
+        .get("cost")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    fill(&mut usage, "totalTokens");
+    fill(&mut cost, "total");
+    usage.insert("cost".to_string(), cost.into());
+    usage.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn usage_is_complete_and_only_reused_in_pis_shape() {
+        let zeros = json!({
+            "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+        });
+        assert_eq!(pi_usage(None), zeros);
+        for foreign in [
+            json!(null),
+            json!(7),
+            json!({}),
+            json!({"input_tokens": 12, "output_tokens": 3}), // Claude Code
+        ] {
+            assert_eq!(pi_usage(Some(&foreign)), zeros, "{foreign}");
+        }
+
+        // Pi's own: gaps are filled, everything else stays.
+        let native = json!({
+            "input": 12, "output": null, "cacheRead": 5, "reasoning": 2,
+            "cost": {"total": 0.25}
+        });
+        assert_eq!(
+            pi_usage(Some(&native)),
+            json!({
+                "input": 12, "output": 0, "cacheRead": 5, "cacheWrite": 0, "totalTokens": 0,
+                "reasoning": 2,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.25}
+            })
+        );
+        let flat_cost = json!({"input": 1, "cost": 0.25});
+        assert_eq!(pi_usage(Some(&flat_cost))["cost"], zeros["cost"]);
+    }
 
     // -----------------------------------------------------------------------
     // Helper
