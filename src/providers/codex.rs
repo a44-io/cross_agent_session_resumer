@@ -60,8 +60,9 @@ pub struct Codex;
 ///
 /// Convention: `~/.codex/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<session-id>.jsonl`
 ///
-/// The session ID is a ULID (timestamp-prefixed UUID).
-pub fn rollout_path(sessions_dir: &Path, session_id: &str, now: &jiff::Timestamp) -> PathBuf {
+/// The date and time are those of the clock on the wall. Codex lists threads by
+/// them, so another zone would put the session between the wrong ones.
+pub fn rollout_path(sessions_dir: &Path, session_id: &str, now: &jiff::ZonedDateTime) -> PathBuf {
     let date_dir = now.strftime("%Y/%m/%d").to_string();
     let ts_part = now.strftime("%Y-%m-%dT%H-%M-%S").to_string();
     let filename = format!("rollout-{ts_part}-{session_id}.jsonl");
@@ -179,15 +180,19 @@ impl Provider for Codex {
         session: &CanonicalSession,
         opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        let target_session_id = uuid::Uuid::new_v4().to_string();
+        // Ordered by time, like Codex's own ids.
+        let target_session_id = uuid::Uuid::now_v7().to_string();
         let now = jiff::Timestamp::now();
+        // UTC if the system's time zone can't be determined.
+        let local = now.to_zoned_datetime(jiff::tz::TimeZone::system());
 
         let sessions_dir = Self::sessions_dir()
             .ok_or_else(|| anyhow::anyhow!("cannot determine Codex sessions directory"))?;
-        let target_path = rollout_path(&sessions_dir, &target_session_id, &now);
+        let target_path = rollout_path(&sessions_dir, &target_session_id, &local);
 
         debug!(
             target_session_id,
+            utc_offset = %local.offset(),
             target_path = %target_path.display(),
             "writing Codex session"
         );
@@ -252,37 +257,13 @@ impl Provider for Codex {
         //    can discover it. Codex does not resume from a bare JSONL file — it
         //    looks the id up in `~/.codex/state_*.sqlite` (`threads` table).
         //    Failure here is non-fatal: the rollout file is already written.
-        let first_user = session
-            .messages
-            .iter()
-            .find(|m| m.role == MessageRole::User)
-            .map(|m| m.content.as_str())
-            .unwrap_or("");
-        let title = session
-            .title
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| {
-                let t = truncate_title(first_user, 100);
-                if t.is_empty() {
-                    "Resumed session (via casr)".to_string()
-                } else {
-                    t
-                }
-            });
-        let first_user_message = first_user.to_string();
-        let preview = if first_user_message.trim().is_empty() {
-            title.clone()
-        } else {
-            first_user_message.clone()
-        };
+        let (title, first_prompt) = thread_labels(session);
         let warnings = Self::register_thread(
             &target_session_id,
             &outcome.target_path,
             &cwd,
             &title,
-            &first_user_message,
-            &preview,
+            &first_prompt,
             &now,
         );
 
@@ -370,8 +351,7 @@ impl Codex {
         rollout_path: &Path,
         cwd: &str,
         title: &str,
-        first_user_message: &str,
-        preview: &str,
+        first_prompt: &str,
         now: &jiff::Timestamp,
     ) -> Vec<String> {
         let Some(db_path) = Self::latest_state_db() else {
@@ -392,8 +372,7 @@ impl Codex {
             rollout_path,
             cwd,
             title,
-            first_user_message,
-            preview,
+            first_prompt,
             now,
         ) {
             Ok(()) => {
@@ -675,18 +654,13 @@ fn read_env_template(conn: &Connection, cols: &HashMap<String, ColInfo>) -> EnvT
 
 /// Upsert one `threads` row for the converted session. See module comment above
 /// for the safety posture. Only ever touches the row keyed by `session_id`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "maps the several thread columns Codex needs; a struct would not add clarity"
-)]
 fn register_thread_in_db(
     db_path: &Path,
     session_id: &str,
     rollout_path: &Path,
     cwd: &str,
     title: &str,
-    first_user_message: &str,
-    preview: &str,
+    first_prompt: &str,
     now: &jiff::Timestamp,
 ) -> anyhow::Result<()> {
     let mut conn = Connection::open_with_flags(
@@ -733,11 +707,8 @@ fn register_thread_in_db(
         ("sandbox_policy", Value::Text(env.sandbox_policy)),
         ("approval_mode", Value::Text(env.approval_mode)),
         ("memory_mode", Value::Text(env.memory_mode)),
-        (
-            "first_user_message",
-            Value::Text(first_user_message.to_string()),
-        ),
-        ("preview", Value::Text(preview.to_string())),
+        ("first_user_message", Value::Text(first_prompt.to_string())),
+        ("preview", Value::Text(first_prompt.to_string())),
         ("thread_source", Value::Text("user".to_string())),
         ("has_user_event", Value::Integer(1)),
         (
@@ -838,6 +809,38 @@ fn is_codex_context_text(text: &str) -> bool {
         .any(|opener| text.starts_with(opener))
 }
 
+/// Whether a message is something the user said. A user message can also be
+/// context, or carry the results of the assistant turn before it.
+fn is_prompt(msg: &CanonicalMessage) -> bool {
+    msg.role == MessageRole::User
+        && msg.tool_calls.is_empty()
+        && msg.tool_results.is_empty()
+        && !is_codex_context_text(&msg.content)
+}
+
+/// The title and the first prompt of a session, for Codex's thread list. Codex
+/// leaves out a thread without a first prompt, so the title stands in for it.
+fn thread_labels(session: &CanonicalSession) -> (String, String) {
+    let is_label = |text: &&str| !text.trim().is_empty() && !is_codex_context_text(text);
+    let prompt = session
+        .messages
+        .iter()
+        .filter(|msg| is_prompt(msg) && !crate::pipeline::is_synthetic_context(msg))
+        .map(|msg| msg.content.as_str())
+        .find(is_label);
+    let title = session.title.as_deref().filter(is_label).map_or_else(
+        || {
+            prompt.map_or_else(
+                || "Resumed session (via casr)".to_string(),
+                |prompt| truncate_title(prompt, 100),
+            )
+        },
+        String::from,
+    );
+    let prompt = prompt.map_or_else(|| title.clone(), String::from);
+    (title, prompt)
+}
+
 /// Render another harness's context the way Codex records the same thing:
 ///
 /// - a `!` command as `<user_shell_command>`, minus the exit code and
@@ -911,11 +914,7 @@ fn codex_events_for_message(msg: &CanonicalMessage, msg_ts: &str) -> Vec<serde_j
         // A user turn that only carries tool payloads is the tail of the
         // previous assistant turn, not a prompt: it gets no UI entry. Neither
         // does context, which Codex keeps out of the transcript.
-        MessageRole::User
-            if msg.tool_calls.is_empty()
-                && msg.tool_results.is_empty()
-                && !is_codex_context_text(&msg.content) =>
-        {
+        MessageRole::User if is_prompt(msg) => {
             events.push(serde_json::json!({
                 "type": "event_msg",
                 "timestamp": msg_ts,
@@ -2167,13 +2166,14 @@ fn sibling_rollouts(path: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::{
         CASR_TOOL_CALL_FIELD, CASR_TOOL_RESULT_FIELD, Codex, codex_events_for_message,
-        render_tool_call, render_tool_result, rollout_path,
+        render_tool_call, render_tool_result, rollout_path, thread_labels,
     };
     use serde_json::json;
     use std::path::Path;
 
     use crate::model::{
-        CanonicalMessage, MessageRole, ToolCall, ToolResult, read_warnings_from_metadata,
+        CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult,
+        read_warnings_from_metadata,
     };
     use crate::providers::Provider;
 
@@ -2597,22 +2597,121 @@ mod tests {
     }
 
     #[test]
-    fn rollout_path_includes_date_hierarchy_and_uuid_suffix() {
-        let now = "2026-02-09T06:07:08Z"
-            .parse::<jiff::Timestamp>()
-            .expect("valid timestamp");
-        let path = rollout_path(
-            Path::new("/tmp/codex/sessions"),
-            "019c40fd-3c51-7621-a418-68203585f589",
-            &now,
-        );
-        let path_str = path.to_string_lossy();
-        assert!(
-            path_str.ends_with(
-                "2026/02/09/rollout-2026-02-09T06-07-08-019c40fd-3c51-7621-a418-68203585f589.jsonl"
+    fn rollout_path_has_the_local_date_and_time_and_the_id() {
+        let id = "019c40fd-3c51-7621-a418-68203585f589";
+        for (now, zone, expected) in [
+            (
+                "2026-02-09T06:07:08Z",
+                "UTC",
+                "2026/02/09/rollout-2026-02-09T06-07-08",
             ),
-            "{path_str}"
+            // The evening before in Chicago, and the morning after in Tokyo.
+            (
+                "2026-12-13T05:30:00Z",
+                "America/Chicago",
+                "2026/12/12/rollout-2026-12-12T23-30-00",
+            ),
+            (
+                "2026-12-12T23:30:00Z",
+                "Asia/Tokyo",
+                "2026/12/13/rollout-2026-12-13T08-30-00",
+            ),
+            // The hour that comes twice when summer time ends.
+            (
+                "2026-11-01T06:30:00Z",
+                "America/Chicago",
+                "2026/11/01/rollout-2026-11-01T01-30-00",
+            ),
+            (
+                "2026-11-01T07:30:00Z",
+                "America/Chicago",
+                "2026/11/01/rollout-2026-11-01T01-30-00",
+            ),
+        ] {
+            let now = now
+                .parse::<jiff::Timestamp>()
+                .expect("valid timestamp")
+                .in_tz(zone)
+                .expect("known zone");
+            assert_eq!(
+                rollout_path(Path::new("/codex/sessions"), id, &now),
+                Path::new("/codex/sessions").join(format!("{expected}-{id}.jsonl")),
+                "{now}"
+            );
+        }
+    }
+
+    #[test]
+    fn thread_labels_come_from_what_the_user_typed() {
+        let user = |content: &str| CanonicalMessage {
+            idx: 0,
+            role: MessageRole::User,
+            content: content.to_string(),
+            timestamp: None,
+            author: None,
+            tool_calls: vec![],
+            tool_results: vec![],
+            extra: json!({}),
+        };
+        let labels = |title: Option<&str>, messages: Vec<CanonicalMessage>| {
+            thread_labels(&CanonicalSession {
+                session_id: "s".to_string(),
+                provider_slug: "claude-code".to_string(),
+                workspace: None,
+                title: title.map(String::from),
+                started_at: None,
+                ended_at: None,
+                messages,
+                metadata: json!({}),
+                source_path: "/s".into(),
+                model_name: None,
+            })
+        };
+        let pair = |title: &str, prompt: &str| (title.to_string(), prompt.to_string());
+
+        let mut before: Vec<CanonicalMessage> = harness_contexts()
+            .iter()
+            .map(|context| user(&Codex.render_harness_context(context)))
+            .collect();
+        before.push(CanonicalMessage {
+            tool_results: vec![ToolResult {
+                call_id: Some("call_1".to_string()),
+                content: "a.rs".to_string(),
+                is_error: false,
+            }],
+            ..user("a.rs")
+        });
+        before.push(CanonicalMessage {
+            extra: json!({ "synthetic": true }),
+            ..user("made by casr")
+        });
+        before.push(user("  "));
+
+        let mut messages = before.clone();
+        messages.extend([user("Summarise the repo"), user("Thanks")]);
+        assert_eq!(
+            labels(None, messages.clone()),
+            pair("Summarise the repo", "Summarise the repo")
         );
+        assert_eq!(
+            labels(Some("Repo summary"), messages.clone()),
+            pair("Repo summary", "Summarise the repo")
+        );
+        // A title can be context, too, and is then no title.
+        let context = before[0].content.clone();
+        assert_eq!(
+            labels(Some(&context), messages),
+            pair("Summarise the repo", "Summarise the repo")
+        );
+
+        // Nothing was typed. An empty prompt would hide the thread in Codex.
+        assert_eq!(
+            labels(Some("Repo summary"), before.clone()),
+            pair("Repo summary", "Repo summary")
+        );
+        let placeholder = "Resumed session (via casr)";
+        assert_eq!(labels(None, before), pair(placeholder, placeholder));
+        assert_eq!(labels(Some(" "), vec![]), pair(placeholder, placeholder));
     }
 
     #[test]

@@ -881,6 +881,81 @@ fn cli_resume_cc_to_codex_translates_harness_records() {
     assert_eq!(model_user_texts.len(), 7);
 }
 
+/// Codex lists threads by these columns. The moved session starts with a
+/// folder record, which must not show up as its first prompt.
+#[test]
+fn cli_resume_to_codex_lists_the_thread_by_its_first_prompt() {
+    let tmp = TempDir::new().unwrap();
+    let session_id = setup_cc_fixture(&tmp, "cc_harness_records");
+    let home = tmp.path().join("codex");
+    fs::create_dir_all(&home).unwrap();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL,
+         title TEXT NOT NULL, first_user_message TEXT NOT NULL, preview TEXT NOT NULL)",
+    )
+    .unwrap();
+
+    casr_cmd(&tmp)
+        .args(["resume", "cod", &session_id])
+        .assert()
+        .success();
+
+    let row: [String; 3] = db
+        .query_row(
+            "SELECT title, first_user_message, preview FROM threads",
+            [],
+            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]),
+        )
+        .unwrap();
+    assert_eq!(row, ["Why did the hook block that command?"; 3]);
+}
+
+/// Codex names its files by the clock on the wall and lists threads by them.
+#[cfg(unix)]
+#[test]
+fn cli_resume_to_codex_names_the_rollout_in_local_time() {
+    // POSIX zones, which need no time zone database.
+    for (zone, hours) in [("CST6", -6), ("JST-9", 9), ("UTC0", 0)] {
+        let tmp = TempDir::new().unwrap();
+        let session_id = setup_cc_fixture(&tmp, "cc_simple");
+        casr_cmd(&tmp)
+            .env("TZ", zone)
+            .args(["resume", "cod", &session_id])
+            .assert()
+            .success();
+
+        let sessions = tmp.path().join("codex/sessions");
+        let rollout = walkdir::WalkDir::new(&sessions)
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|e| e.file_type().is_file())
+            .expect("Codex rollout should be written");
+        let content = fs::read_to_string(rollout.path()).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(content.lines().next().unwrap()).unwrap();
+
+        // The time inside the file stays UTC.
+        let time = meta["payload"]["timestamp"].as_str().unwrap();
+        assert!(time.ends_with('Z'), "{zone}: {time}");
+        let local = time
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::fixed(jiff::tz::offset(hours)));
+        let id = meta["payload"]["id"].as_str().unwrap();
+        assert_eq!(
+            rollout.path().strip_prefix(&sessions).unwrap(),
+            Path::new(&format!(
+                "{}-{id}.jsonl",
+                local.strftime("%Y/%m/%d/rollout-%Y-%m-%dT%H-%M-%S")
+            )),
+            "{zone}"
+        );
+        let id: uuid::Uuid = id.parse().unwrap();
+        assert_eq!(id.get_version(), Some(uuid::Version::SortRand), "{zone}");
+    }
+}
+
 /// A stand-in `codex` on PATH, ahead of any real one. It logs how casr ran
 /// it, then answers like `codex migrate-rollouts --json` with `status` for
 /// the thread it was given, or fails the way a Codex without that command

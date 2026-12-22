@@ -975,14 +975,15 @@ The order (UI event first, then the response item) matches Codex's own importer 
 
 Results use `[external_agent_tool_result]` (or `[external_agent_tool_result: error]`) and a `casr_tool_result` field with `tool_use_id`, `content` and `is_error`. Codex ignores the extra field. casr's Codex reader restores the structured call or result from it and leaves the rendered text out of the message text, so a Codex session written by casr reads back exactly.
 
-**First line.** A `session_meta` line with a fresh UUIDv4 `id` (also as `session_id`), `cwd` (the settled workspace), an RFC 3339 `timestamp`, `originator: "casr"`, `cli_version` (casr's version), `source: "cli"`, `thread_source: "user"` and `model_provider: "openai"`.
+**First line.** A `session_meta` line with a fresh UUIDv7 `id` (also as `session_id`), `cwd` (the settled workspace), an RFC 3339 `timestamp`, `originator: "casr"`, `cli_version` (casr's version), `source: "cli"`, `thread_source: "user"` and `model_provider: "openai"`.
 
-**File name.** `~/.codex/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl` (UTC).
+**File name.** `~/.codex/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl`, with the local date and time, as Codex names its own. Codex orders its list by them. Sessions that earlier casr versions named in UTC keep their place, which is off by your UTC offset.
 
 **Thread index.** `codex resume <id>` does not scan rollout files. It looks the ID up in the `threads` table of `~/.codex/state_*.sqlite` (the highest-numbered file wins). After writing the rollout, casr adds one row for the new session.
 
 - It reads the table's schema and writes only columns that exist.
 - It copies environment values (`sandbox_policy`, `approval_mode`, `model`, `reasoning_effort` and so on) from your most recent user session, with safe defaults when there is none.
+- `first_user_message` and `preview`, which Codex shows in its list, hold the first prompt you typed. Without one they hold the title, since Codex hides threads that have neither.
 - It refuses, with a warning, if the schema has a required column it can't fill.
 - It writes in one transaction with a 5-second busy timeout, only ever touches the row with the new ID, and checks that the row landed.
 
