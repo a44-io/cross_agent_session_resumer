@@ -329,7 +329,10 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if cli.json {
-                let envelope = ErrorEnvelope::new(error_type_name(&e), format!("{e}"));
+                let candidates = e
+                    .downcast_ref::<casr::error::CasrError>()
+                    .map_or(&[][..], casr::error::CasrError::candidates);
+                let envelope = ErrorEnvelope::new(error_type_name(&e), format!("{e}"), candidates);
                 eprintln!(
                     "{}",
                     serde_json::to_string_pretty(&envelope).unwrap_or_default()

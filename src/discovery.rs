@@ -11,9 +11,12 @@
 //! 2. If `--source <alias>` → only search that provider.
 //! 3. Otherwise → search all installed providers, detect ambiguity.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Instant, SystemTime};
 
 use tracing::{debug, info, trace, warn};
+use walkdir::WalkDir;
 
 use crate::error::{Candidate, CasrError};
 use crate::model::{CanonicalSession, MessageRole};
@@ -219,8 +222,8 @@ impl ProviderRegistry {
         if !path.is_file() && !parent_is_file {
             return Err(CasrError::SessionNotFound {
                 session_id: session_id.to_string(),
-                providers_checked: vec!["(direct path)".to_string()],
-                sessions_scanned: 0,
+                providers_checked: vec![format!("{} (not a file)", path.display())],
+                candidates: Vec::new(),
             });
         }
 
@@ -352,11 +355,7 @@ impl ProviderRegistry {
                     ?roots,
                     "session not found in hinted provider"
                 );
-                Err(CasrError::SessionNotFound {
-                    session_id: session_id.to_string(),
-                    providers_checked: vec![provider.name().to_string()],
-                    sessions_scanned: 0,
-                })
+                Err(not_found(session_id, &[provider]))
             }
         }
     }
@@ -368,7 +367,7 @@ impl ProviderRegistry {
         debug!(session_id, "auto-resolving session across all providers");
 
         let mut matches: Vec<(&dyn Provider, PathBuf)> = Vec::new();
-        let mut providers_checked: Vec<String> = Vec::new();
+        let mut providers_checked: Vec<&dyn Provider> = Vec::new();
 
         for provider in &self.providers {
             let detection = provider.detect();
@@ -377,7 +376,7 @@ impl ProviderRegistry {
                 continue;
             }
 
-            providers_checked.push(provider.name().to_string());
+            providers_checked.push(provider.as_ref());
             trace!(provider = provider.name(), session_id, "searching");
 
             if let Some(path) = find_in_provider(provider.as_ref(), session_id) {
@@ -393,16 +392,8 @@ impl ProviderRegistry {
 
         match matches.len() {
             0 => {
-                debug!(
-                    session_id,
-                    ?providers_checked,
-                    "session not found in any provider"
-                );
-                Err(CasrError::SessionNotFound {
-                    session_id: session_id.to_string(),
-                    providers_checked,
-                    sessions_scanned: 0,
-                })
+                debug!(session_id, "session not found in any provider");
+                Err(not_found(session_id, &providers_checked))
             }
             1 => {
                 let (provider, path) = matches.into_iter().next().expect("checked len==1");
@@ -417,10 +408,7 @@ impl ProviderRegistry {
             _ => {
                 let candidates: Vec<Candidate> = matches
                     .iter()
-                    .map(|(p, path)| Candidate {
-                        provider: p.slug().to_string(),
-                        path: path.to_path_buf(),
-                    })
+                    .map(|(provider, path)| candidate(*provider, session_id, path))
                     .collect();
                 warn!(
                     session_id,
@@ -464,6 +452,127 @@ fn find_in_provider(provider: &dyn Provider, session_id: &str) -> Option<PathBuf
         return None;
     }
     provider.owns_session(session_id)
+}
+
+/// The most sessions an error for an unknown ID suggests.
+const MAX_SUGGESTIONS: usize = 5;
+
+/// The error for an ID none of `providers` has. It suggests the sessions whose
+/// ID starts with it.
+fn not_found(session_id: &str, providers: &[&dyn Provider]) -> CasrError {
+    let candidates = sessions_starting_with(providers, session_id)
+        .take(MAX_SUGGESTIONS)
+        .map(|found| candidate(found.provider, &found.session_id, &found.path))
+        .collect();
+    CasrError::SessionNotFound {
+        session_id: session_id.to_string(),
+        providers_checked: providers.iter().map(|p| p.name().to_string()).collect(),
+        candidates,
+    }
+}
+
+/// Describe a session for an error. Reads it for its project folder.
+fn candidate(provider: &dyn Provider, session_id: &str, path: &Path) -> Candidate {
+    Candidate {
+        provider: provider.slug().to_string(),
+        session_id: session_id.to_string(),
+        workspace: provider
+            .read_session(path)
+            .ok()
+            .and_then(|session| session.workspace),
+        path: path.to_path_buf(),
+    }
+}
+
+/// A session found by the start of its ID.
+struct PrefixMatch<'a> {
+    provider: &'a dyn Provider,
+    session_id: String,
+    path: PathBuf,
+}
+
+/// The sessions whose ID starts with `prefix`, in any case, the newest first.
+/// Each one is a session its provider finds by the whole ID.
+///
+/// This goes through the sessions of every provider given, so it is only for
+/// when no provider has `prefix` as an ID.
+fn sessions_starting_with<'a>(
+    providers: &[&'a dyn Provider],
+    prefix: &str,
+) -> impl Iterator<Item = PrefixMatch<'a>> + use<'a> {
+    let started = Instant::now();
+    let mut considered = 0;
+    let mut found: Vec<(Option<SystemTime>, PrefixMatch<'a>)> = Vec::new();
+    for &provider in providers.iter().filter(|_| !prefix.is_empty()) {
+        let ids = possible_session_ids(provider);
+        considered += ids.len();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (session_id, path) in ids {
+            let is_match = session_id
+                .get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix));
+            if is_match && seen.insert(session_id.clone()) {
+                let modified = modified_at(&path);
+                found.push((
+                    modified,
+                    PrefixMatch {
+                        provider,
+                        session_id,
+                        path,
+                    },
+                ));
+            }
+        }
+    }
+    debug!(
+        prefix,
+        considered,
+        matches = found.len(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "searched for session ids by their start"
+    );
+    // Sessions in one database share a time and keep the order of its list.
+    found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    found.into_iter().filter_map(|(_, found)| {
+        let path = found.provider.owns_session(&found.session_id)?;
+        Some(PrefixMatch { path, ..found })
+    })
+}
+
+/// The IDs of a provider's sessions, or names that may be IDs if it can't list
+/// them: a session file is named after its ID, or the folder it is in is.
+fn possible_session_ids(provider: &dyn Provider) -> Vec<(String, PathBuf)> {
+    if let Some(listed) = provider.list_sessions() {
+        return listed;
+    }
+    let mut names = Vec::new();
+    for root in provider.session_roots() {
+        let entries = WalkDir::new(&root).max_depth(4).into_iter().flatten();
+        for entry in entries.filter(|entry| entry.file_type().is_file()) {
+            let path = entry.path();
+            let extension = path.extension().and_then(|e| e.to_str());
+            if !matches!(extension, Some("jsonl" | "json")) {
+                continue;
+            }
+            let folder = path.parent().filter(|folder| *folder != root);
+            let of_folder = folder.and_then(Path::file_name);
+            for name in [path.file_stem(), of_folder].into_iter().flatten() {
+                if let Some(name) = name.to_str() {
+                    names.push((name.to_string(), path.to_path_buf()));
+                }
+            }
+        }
+    }
+    names
+}
+
+/// When a session was last written to. A session in a database has a path below
+/// the database file.
+fn modified_at(path: &Path) -> Option<SystemTime> {
+    path.metadata()
+        .or_else(|_| path.parent().unwrap_or(path).metadata())
+        .and_then(|metadata| metadata.modified())
+        .ok()
 }
 
 fn normalize_provider_token(token: &str) -> String {

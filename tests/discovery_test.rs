@@ -20,6 +20,8 @@ struct MockProvider {
     installed: bool,
     roots: Vec<PathBuf>,
     owns: HashMap<String, PathBuf>,
+    /// Sessions the provider lists but does not find by the listed id.
+    listed_only: Vec<(String, PathBuf)>,
     can_read_orphan_paths: bool,
 }
 
@@ -32,6 +34,7 @@ impl MockProvider {
             installed,
             roots,
             owns: HashMap::new(),
+            listed_only: Vec::new(),
             can_read_orphan_paths: false,
         }
     }
@@ -74,6 +77,12 @@ impl Provider for MockProvider {
 
     fn owns_session(&self, session_id: &str) -> Option<PathBuf> {
         self.owns.get(session_id).cloned()
+    }
+
+    fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
+        let mut listed: Vec<(String, PathBuf)> = self.owns.clone().into_iter().collect();
+        listed.extend(self.listed_only.clone());
+        Some(listed)
     }
 
     fn read_session(&self, _path: &Path) -> anyhow::Result<CanonicalSession> {
@@ -279,6 +288,103 @@ fn resolve_auto_session_not_found_reports_installed_providers() {
         }
         other => panic!("expected SessionNotFound, got {other:?}"),
     }
+}
+
+/// Claude Code and Codex with the given session ids. Each session is a file
+/// that is a minute newer than the one before it.
+fn registry_with_sessions(dir: &Path, claude: &[&str], codex: &[&str]) -> ProviderRegistry {
+    let mut age = 0;
+    let mut provider = |name: &str, slug: &str, alias: &str, ids: &[&str]| {
+        let mut provider = MockProvider::new(name, slug, alias, true, vec![dir.join(slug)]);
+        std::fs::create_dir_all(dir.join(slug)).expect("create the sessions folder");
+        for id in ids {
+            let path = dir.join(slug).join(format!("{id}.jsonl"));
+            let file = std::fs::File::create(&path).expect("create a session file");
+            age += 60;
+            let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(age);
+            file.set_modified(modified).expect("set the time");
+            provider = provider.with_owned_session(id, path);
+        }
+        Box::new(provider)
+    };
+    ProviderRegistry::new(vec![
+        provider("Claude Code", "claude-code", "cc", claude),
+        provider("Codex", "codex", "cod", codex),
+    ])
+}
+
+/// The error for an id casr can't resolve, with its candidates as
+/// `<provider>:<id>`.
+fn resolve_error(
+    registry: &ProviderRegistry,
+    session_id: &str,
+    source: Option<&str>,
+) -> (CasrError, Vec<String>) {
+    let hint = source.map(SourceHint::parse);
+    let error = registry
+        .resolve_session(session_id, hint.as_ref())
+        .expect_err(session_id);
+    let candidates = error
+        .candidates()
+        .iter()
+        .map(|c| format!("{}:{}", c.provider, c.session_id))
+        .collect();
+    (error, candidates)
+}
+
+#[test]
+fn an_unknown_id_suggests_the_sessions_it_starts() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let claude = ["abc-1", "abc-2", "xyz-1", "ABC-3"];
+    let codex = ["abc-4", "abc-5", "abc-6", "1abc"];
+    let registry = registry_with_sessions(tmp.path(), &claude, &codex);
+
+    for (id, source, expected) in [
+        // The five newest, in any case.
+        (
+            "abc",
+            None,
+            &[
+                "codex:abc-6",
+                "codex:abc-5",
+                "codex:abc-4",
+                "claude-code:ABC-3",
+                "claude-code:abc-2",
+            ][..],
+        ),
+        (
+            "Abc-",
+            Some("cc"),
+            &[
+                "claude-code:ABC-3",
+                "claude-code:abc-2",
+                "claude-code:abc-1",
+            ],
+        ),
+        ("xyz", None, &["claude-code:xyz-1"]),
+        ("xyz", Some("cod"), &[]),
+        ("bc-1", None, &[]),
+        ("abc-1-and-more", None, &[]),
+        ("ab\u{e7}", None, &[]),
+        ("", None, &[]),
+    ] {
+        let (error, candidates) = resolve_error(&registry, id, source);
+        assert!(
+            matches!(error, CasrError::SessionNotFound { .. }),
+            "{id:?}: {error:?}"
+        );
+        assert_eq!(candidates, expected, "{id:?} from {source:?}");
+    }
+}
+
+#[test]
+fn suggestions_are_ids_the_provider_accepts() {
+    let mut provider = MockProvider::new("Claude Code", "claude-code", "cc", true, vec![]);
+    provider
+        .listed_only
+        .push(("abc-1".to_string(), PathBuf::from("/tmp/mock-cc/other")));
+    let registry = ProviderRegistry::new(vec![Box::new(provider)]);
+    assert!(resolve_error(&registry, "abc", None).1.is_empty());
 }
 
 #[test]

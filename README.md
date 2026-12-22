@@ -682,9 +682,11 @@ With `--dry-run`, `target_session_id`, `written_paths` and `resume_command` are 
 {
   "ok": false,
   "error_type": "SessionNotFound",
-  "message": "Session 'nope-123' not found. Checked: [\"Claude Code\"] (0 sessions scanned). Run 'casr list' to see all sessions."
+  "message": "Session 'nope-123' not found. Checked: Claude Code. Run 'casr list --all' to see all sessions."
 }
 ```
+
+If the error is about an ID that belongs to several sessions, or that is the start of one, the envelope also has `candidates`: `[{session_id, provider, workspace, path}]`, where `workspace` can be `null`.
 
 ### Exit codes
 
@@ -1065,7 +1067,7 @@ The readers share these helpers.
 1. **`--source` looks like a path** (contains `/`, or starts with `.` or `~`). casr reads that file directly and expands `~/`. A "virtual" path whose parent is a file is accepted too, for providers that keep many sessions in one file (`state.vscdb/<id>`, `opencode.db/<id>`, `.aider.chat.history.md/<id>`). The owning provider is the one whose session folder contains the path. Outside every provider's folders, casr checks the file's shape (Codex `session_meta`, Grok ACP updates, Factory `session_start`, OpenClaw or Pi-Agent `session` headers, Claude Code `sessionId`+`uuid`+`cwd`, ClawdBot bare `role`/`content`, Gemini `sessionId`+`messages`, ChatGPT `mapping`, `.vscdb` for Cursor). If that fails, every provider tries to parse it and the best parse wins. A parse with both a user and an assistant message ranks first, then the one with the most messages.
 2. **`--source` is an alias or slug.** Only that provider is asked.
 3. **No `--source`.** Every installed provider is asked whether it owns the ID, and all of them are asked (there is no early exit), so a collision is caught.
-4. **The result.** With no match, casr fails with `SessionNotFound` and lists the providers it checked. With one match, it uses that one. With several, it fails with `AmbiguousSessionId` and lists each provider and path.
+4. **The result.** With no match, casr fails with `SessionNotFound`. It suggests the sessions whose ID starts with what you typed, the five newest at most, or lists the providers it checked if there are none. With one match, it uses that one. With several, it fails with `AmbiguousSessionId` and lists each provider and path.
 
 Each provider recognizes its IDs in its own way. Claude Code looks for `<id>.jsonl` in each project folder. Codex accepts a whole thread ID, a rollout file name, or a path relative to `sessions/`. If several rollouts have the same thread ID, the one started last wins, with a warning if they are copies and not a rewound thread. Database-backed providers look the ID up in their database.
 
@@ -1315,7 +1317,7 @@ The repository's CI workflow (`.github/workflows/ci.yml`) runs format, clippy, u
 
 ### `Session '<id>' not found`
 
-The ID isn't owned by any installed provider casr checked.
+The ID isn't owned by any installed provider casr checked. If the message asks `Did you mean …?`, you typed the start of an ID. Use the whole one it names.
 
 ```bash
 casr list --all                          # list every session casr can see

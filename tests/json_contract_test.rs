@@ -908,6 +908,32 @@ fn contract_error_json_unknown_session() {
 }
 
 #[test]
+fn contract_error_json_unknown_session_with_candidates() {
+    let tmp = TempDir::new().unwrap();
+    let session_id = setup_cc_fixture(&tmp, "cc_simple");
+    let output = casr_cmd(&tmp)
+        .args(["--json", "info", &session_id[..7]])
+        .output()
+        .expect("info should run");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let parsed = parse_json_from_maybe_logged_stream(&stderr, "stderr");
+
+    let ctx = "error_envelope";
+    assert_exact_keys(&parsed, &["ok", "error_type", "message", "candidates"], ctx);
+    assert_eq!(parsed["error_type"], "SessionNotFound");
+    let candidates = parsed["candidates"].as_array().expect("array");
+    assert_eq!(candidates.len(), 1, "{parsed:#}");
+    let keys = ["session_id", "provider", "workspace", "path"];
+    assert_exact_keys(&candidates[0], &keys, "candidates[0]");
+    for key in keys {
+        assert_string(&candidates[0][key], key, "candidates[0]");
+    }
+    assert_eq!(candidates[0]["session_id"], session_id);
+}
+
+#[test]
 fn contract_error_json_unknown_provider() {
     let tmp = TempDir::new().unwrap();
     let session_id = setup_cc_fixture(&tmp, "cc_simple");

@@ -2787,6 +2787,61 @@ fn cli_claude_home_wins_over_claude_config_dir() {
 }
 
 // ---------------------------------------------------------------------------
+// Part of a session id
+// ---------------------------------------------------------------------------
+
+/// Run a casr command that has to fail, and return its error envelope.
+fn casr_json_error(tmp: &TempDir, args: &[&str]) -> serde_json::Value {
+    let output = casr_cmd(tmp)
+        .arg("--json")
+        .args(args)
+        .output()
+        .expect("casr should run");
+    let context = format!("casr --json {args:?}: {output:#?}");
+    assert_eq!(output.status.code(), Some(1), "{context}");
+    serde_json::from_slice(&output.stderr).unwrap_or_else(|e| panic!("{e}: {context}"))
+}
+
+/// Most providers have no list of their sessions, so this covers the search
+/// for ids in each layout.
+#[test]
+fn cli_the_start_of_an_id_suggests_the_session_of_every_provider() {
+    let tmp = TempDir::new().unwrap();
+    let source_id = setup_cc_fixture_in_workspace(&tmp, "cc_simple");
+    let workspace = tmp.path().join("work");
+
+    for target in WRITABLE_TARGETS {
+        let id = match *target {
+            "cc" => source_id.clone(),
+            _ => {
+                let resumed = casr_json(&tmp, &["resume", target, &source_id]);
+                resumed["target_session_id"].as_str().unwrap().to_string()
+            }
+        };
+        let error = casr_json_error(&tmp, &["info", &id[..7], "--source", target]);
+        assert_eq!(error["error_type"], "SessionNotFound", "{target}");
+        let candidates = error["candidates"].as_array().expect(target);
+        assert_eq!(candidates.len(), 1, "{target}: {error:#}");
+        assert_eq!(candidates[0]["session_id"], id, "{target}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(&id), "{target}: {message}");
+
+        // Not every tool records the folder.
+        if *target == "cc" {
+            let folder = workspace.to_str().unwrap();
+            assert_eq!(candidates[0]["workspace"], folder);
+            assert!(message.contains(folder), "{message}");
+        }
+    }
+
+    let error = casr_json_error(&tmp, &["resume", "cod", "nope-123"]);
+    let message = error["message"].as_str().unwrap();
+    assert!(error.get("candidates").is_none(), "{error:#}");
+    assert!(message.contains("Checked: Claude Code, "), "{message}");
+    assert!(message.contains("casr list --all"), "{message}");
+}
+
+// ---------------------------------------------------------------------------
 // Codex lookup: whole ids only, and rewound threads
 // ---------------------------------------------------------------------------
 

@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+use crate::error::Candidate;
+
 /// Current schema version for all JSON envelopes and per-record outputs.
 ///
 /// Bump this when adding/removing/renaming fields in any response struct.
@@ -140,14 +142,41 @@ pub struct ErrorEnvelope {
     pub ok: bool,
     pub error_type: String,
     pub message: String,
+    /// The sessions the user may have meant. Left out if there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<ErrorCandidate>,
 }
 
 impl ErrorEnvelope {
-    pub fn new(error_type: &str, message: String) -> Self {
+    pub fn new(error_type: &str, message: String, candidates: &[Candidate]) -> Self {
         Self {
             ok: false,
             error_type: error_type.to_string(),
             message,
+            candidates: candidates.iter().map(ErrorCandidate::from).collect(),
+        }
+    }
+}
+
+/// A session in the `candidates` of an [`ErrorEnvelope`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ErrorCandidate {
+    pub session_id: String,
+    pub provider: String,
+    pub workspace: Option<String>,
+    pub path: String,
+}
+
+impl From<&Candidate> for ErrorCandidate {
+    fn from(candidate: &Candidate) -> Self {
+        Self {
+            session_id: candidate.session_id.clone(),
+            provider: candidate.provider.clone(),
+            workspace: candidate
+                .workspace
+                .as_ref()
+                .map(|w| w.display().to_string()),
+            path: candidate.path.display().to_string(),
         }
     }
 }
@@ -448,11 +477,33 @@ mod tests {
 
     #[test]
     fn error_envelope_serializes() {
-        let ee = ErrorEnvelope::new("SessionNotFound", "not found".to_string());
-        let json = serde_json::to_value(&ee).unwrap();
-        assert_eq!(json["ok"], false);
-        assert_eq!(json["error_type"], "SessionNotFound");
-        assert_eq!(json["message"], "not found");
+        let envelope = |candidates: &[Candidate]| {
+            let ee = ErrorEnvelope::new("SessionNotFound", "not found".to_string(), candidates);
+            serde_json::to_value(&ee).unwrap()
+        };
+        assert_eq!(
+            envelope(&[]),
+            serde_json::json!({
+                "ok": false,
+                "error_type": "SessionNotFound",
+                "message": "not found",
+            })
+        );
+        let candidate = Candidate {
+            provider: "codex".to_string(),
+            session_id: "abc-123".to_string(),
+            workspace: None,
+            path: PathBuf::from("/sessions/abc-123.jsonl"),
+        };
+        assert_eq!(
+            envelope(&[candidate])["candidates"],
+            serde_json::json!([{
+                "session_id": "abc-123",
+                "provider": "codex",
+                "workspace": null,
+                "path": "/sessions/abc-123.jsonl",
+            }])
+        );
     }
 
     // -----------------------------------------------------------------------

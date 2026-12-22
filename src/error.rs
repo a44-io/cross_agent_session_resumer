@@ -8,13 +8,47 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// A candidate match returned when a session ID is ambiguous.
+/// A session the user may have meant: one of several with the same ID, or one
+/// whose ID starts with what they typed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candidate {
     /// Provider slug (e.g. `"claude-code"`).
     pub provider: String,
+    /// The whole session ID.
+    pub session_id: String,
+    /// The session's project folder, if known.
+    pub workspace: Option<PathBuf>,
     /// Resolved path to the session file.
     pub path: PathBuf,
+}
+
+impl std::fmt::Display for Candidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({}", self.session_id, self.provider)?;
+        if let Some(workspace) = &self.workspace {
+            write!(f, ", {}", workspace.display())?;
+        }
+        f.write_str(")")
+    }
+}
+
+fn not_found_message(session_id: &str, checked: &[String], candidates: &[Candidate]) -> String {
+    let hint = if !candidates.is_empty() {
+        let ids: Vec<String> = candidates.iter().map(Candidate::to_string).collect();
+        format!(
+            "Did you mean {}? casr needs the whole session ID.",
+            ids.join(" or ")
+        )
+    } else if checked.is_empty() {
+        "No installed provider to look in. Run 'casr providers' to see what casr looks for."
+            .to_string()
+    } else {
+        format!(
+            "Checked: {}. Run 'casr list --all' to see all sessions.",
+            checked.join(", ")
+        )
+    };
+    format!("Session '{session_id}' not found. {hint}")
 }
 
 /// Errors that casr surfaces to the user.
@@ -24,13 +58,12 @@ pub struct Candidate {
 #[derive(Debug, thiserror::Error)]
 pub enum CasrError {
     /// Session ID not found in any installed provider.
-    #[error(
-        "Session '{session_id}' not found. Checked: {providers_checked:?} ({sessions_scanned} sessions scanned). Run 'casr list' to see all sessions."
-    )]
+    #[error("{}", not_found_message(session_id, providers_checked, candidates))]
     SessionNotFound {
         session_id: String,
         providers_checked: Vec<String>,
-        sessions_scanned: usize,
+        /// Sessions whose ID starts with `session_id`, the newest first.
+        candidates: Vec<Candidate>,
     },
 
     /// Session ID matched in multiple providers — user must disambiguate.
@@ -111,21 +144,59 @@ pub enum CasrError {
     },
 }
 
+impl CasrError {
+    /// The sessions the user may have meant, if the error is about an ID.
+    #[must_use]
+    pub fn candidates(&self) -> &[Candidate] {
+        match self {
+            Self::SessionNotFound { candidates, .. }
+            | Self::AmbiguousSessionId { candidates, .. } => candidates,
+            _ => &[],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn candidate(provider: &str, session_id: &str, workspace: Option<&str>) -> Candidate {
+        Candidate {
+            provider: provider.to_string(),
+            session_id: session_id.to_string(),
+            workspace: workspace.map(PathBuf::from),
+            path: PathBuf::from("/sessions").join(session_id),
+        }
+    }
+
     #[test]
     fn session_not_found_display() {
-        let err = CasrError::SessionNotFound {
-            session_id: "abc-123".to_string(),
-            providers_checked: vec!["claude-code".to_string(), "codex".to_string()],
-            sessions_scanned: 42,
+        let message = |checked: &[&str], candidates: Vec<Candidate>| {
+            CasrError::SessionNotFound {
+                session_id: "abc".to_string(),
+                providers_checked: checked.iter().map(ToString::to_string).collect(),
+                candidates,
+            }
+            .to_string()
         };
-        let msg = err.to_string();
-        assert!(msg.contains("abc-123"), "should contain session id");
-        assert!(msg.contains("42 sessions scanned"), "should contain count");
-        assert!(msg.contains("casr list"), "should suggest casr list");
+
+        assert_eq!(
+            message(&["Claude Code", "Codex"], vec![]),
+            "Session 'abc' not found. Checked: Claude Code, Codex. \
+             Run 'casr list --all' to see all sessions."
+        );
+        assert_eq!(
+            message(
+                &["Claude Code", "Codex"],
+                vec![
+                    candidate("claude-code", "abc-123", Some("/data/app")),
+                    candidate("codex", "abc-456", None),
+                ]
+            ),
+            "Session 'abc' not found. Did you mean abc-123 (claude-code, /data/app) \
+             or abc-456 (codex)? casr needs the whole session ID."
+        );
+        assert!(message(&[], vec![]).contains("casr providers"));
     }
 
     #[test]
@@ -133,14 +204,8 @@ mod tests {
         let err = CasrError::AmbiguousSessionId {
             session_id: "shared-id".to_string(),
             candidates: vec![
-                Candidate {
-                    provider: "claude-code".to_string(),
-                    path: PathBuf::from("/home/.claude/session.jsonl"),
-                },
-                Candidate {
-                    provider: "codex".to_string(),
-                    path: PathBuf::from("/home/.codex/session.jsonl"),
-                },
+                candidate("claude-code", "shared-id", None),
+                candidate("codex", "shared-id", None),
             ],
         };
         let msg = err.to_string();
