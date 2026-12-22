@@ -114,52 +114,85 @@ impl DbSchema {
 const DB_FILENAME: &str = "opencode.db";
 const DATA_DIRNAME: &str = ".opencode";
 
-impl OpenCode {
-    /// Parse OPENCODE environment overrides into a target DB path.
+/// Where to look for OpenCode databases. casr fills this from the environment;
+/// unit tests name their own folders, so they never see a real database.
+#[derive(Debug, Default)]
+struct DbSearchRoots {
+    /// The database named by `OPENCODE_DB_PATH` or `OPENCODE_HOME`. When it is
+    /// set, no other place is searched.
+    override_db: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    home: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    xdg_config_home: Option<PathBuf>,
+}
+
+impl DbSearchRoots {
+    fn from_env() -> Self {
+        Self {
+            override_db: OpenCode::env_db_path(),
+            cwd: std::env::current_dir().ok(),
+            home: dirs::home_dir(),
+            xdg_data_home: env_path("XDG_DATA_HOME"),
+            xdg_config_home: env_path("XDG_CONFIG_HOME"),
+        }
+    }
+
+    /// Existing database files under these roots, without duplicates.
+    fn db_files(&self) -> Vec<PathBuf> {
+        if let Some(db) = &self.override_db {
+            return dedup_existing_files(vec![db.clone()]);
+        }
+
+        let mut candidates: Vec<PathBuf> = self
+            .cwd
+            .iter()
+            .flat_map(|cwd| cwd.ancestors())
+            .chain(self.home.as_deref())
+            .map(|dir| dir.join(DATA_DIRNAME).join(DB_FILENAME))
+            .collect();
+        candidates.extend(self.xdg_data_db_candidates());
+        for data_dir in self.configured_data_dirs() {
+            candidates.push(data_dir.join(DB_FILENAME));
+        }
+
+        dedup_existing_files(candidates)
+    }
+
+    /// Candidate DB paths derived from the XDG data directory.
     ///
-    /// Supported overrides:
-    /// - `OPENCODE_DB_PATH` (direct file path)
-    /// - `OPENCODE_HOME` (directory containing `opencode.db`, or a direct `.db` path)
-    fn env_db_path() -> Option<PathBuf> {
-        if let Ok(path) = std::env::var("OPENCODE_DB_PATH")
-            && !path.trim().is_empty()
-        {
-            return Some(PathBuf::from(path));
-        }
-
-        if let Ok(home) = std::env::var("OPENCODE_HOME")
-            && !home.trim().is_empty()
-        {
-            let home_path = PathBuf::from(home);
-            if home_path.extension().is_some_and(|ext| ext == "db") {
-                return Some(home_path);
-            }
-            return Some(home_path.join(DB_FILENAME));
-        }
-
-        None
+    /// OpenCode 1.x and later store their database under the XDG data home
+    /// (`$XDG_DATA_HOME/opencode/opencode.db`, defaulting to
+    /// `~/.local/share/opencode/opencode.db`). Users who redirect
+    /// `XDG_DATA_HOME` per project otherwise get no discovery hit at all
+    /// (issue #26).
+    fn xdg_data_db_candidates(&self) -> Vec<PathBuf> {
+        let default = self.home.as_ref().map(|home| home.join(".local/share"));
+        self.xdg_data_home
+            .iter()
+            .chain(default.as_ref())
+            .map(|data| data.join("opencode").join(DB_FILENAME))
+            .collect()
     }
 
     /// Candidate global config files that may contain `data.directory`.
-    fn config_paths() -> Vec<PathBuf> {
+    fn config_paths(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = &self.home {
             paths.push(home.join(".opencode.json"));
             paths.push(home.join(".config/opencode/.opencode.json"));
         }
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-            && !xdg.trim().is_empty()
-        {
-            paths.push(PathBuf::from(xdg).join("opencode/.opencode.json"));
+        if let Some(xdg) = &self.xdg_config_home {
+            paths.push(xdg.join("opencode/.opencode.json"));
         }
         paths
     }
 
     /// Parse absolute `data.directory` values from OpenCode config files.
-    fn configured_data_dirs() -> Vec<PathBuf> {
+    fn configured_data_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
-        for cfg in Self::config_paths() {
+        for cfg in self.config_paths() {
             let Ok(text) = std::fs::read_to_string(&cfg) else {
                 continue;
             };
@@ -181,65 +214,32 @@ impl OpenCode {
 
         dirs
     }
+}
 
-    /// Candidate DB paths derived from the XDG data directory.
-    ///
-    /// OpenCode 1.x stores its database under the XDG data home
-    /// (`$XDG_DATA_HOME/opencode/opencode.db`, defaulting to
-    /// `~/.local/share/opencode/opencode.db`). Users who redirect
-    /// `XDG_DATA_HOME` per project otherwise get no discovery hit at all
-    /// (issue #26).
-    fn xdg_data_db_candidates(xdg_data_home: Option<&str>, home: Option<&Path>) -> Vec<PathBuf> {
-        let mut candidates = Vec::new();
-        if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
-            candidates.push(PathBuf::from(xdg).join("opencode").join(DB_FILENAME));
-        }
-        if let Some(home) = home {
-            candidates.push(home.join(".local/share/opencode").join(DB_FILENAME));
-        }
-        candidates
-    }
+/// A path from an environment variable, unless it is unset or blank.
+fn env_path(name: &str) -> Option<PathBuf> {
+    let value = std::env::var(name).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| PathBuf::from(value))
+}
 
-    /// Candidate DB paths from current directory and parents (`.opencode/opencode.db`).
-    fn cwd_ancestor_db_paths() -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        let Ok(cwd) = std::env::current_dir() else {
-            return paths;
-        };
-
-        for ancestor in cwd.ancestors() {
-            paths.push(ancestor.join(DATA_DIRNAME).join(DB_FILENAME));
-        }
-
-        paths
+impl OpenCode {
+    /// The database named by casr's own environment overrides:
+    /// - `OPENCODE_DB_PATH` (direct file path)
+    /// - `OPENCODE_HOME` (directory containing `opencode.db`, or a direct `.db` path)
+    fn env_db_path() -> Option<PathBuf> {
+        env_path("OPENCODE_DB_PATH").or_else(|| {
+            let home = env_path("OPENCODE_HOME")?;
+            if home.extension().is_some_and(|ext| ext == "db") {
+                return Some(home);
+            }
+            Some(home.join(DB_FILENAME))
+        })
     }
 
     /// Discover existing OpenCode DB files.
-    ///
-    /// If env override is set, discovery is constrained to that location.
     fn find_db_files() -> Vec<PathBuf> {
-        if let Some(env_db) = Self::env_db_path() {
-            return if env_db.is_file() {
-                vec![env_db]
-            } else {
-                Vec::new()
-            };
-        }
-
-        let mut candidates = Vec::new();
-        candidates.extend(Self::cwd_ancestor_db_paths());
-        if let Some(home) = dirs::home_dir() {
-            candidates.push(home.join(DATA_DIRNAME).join(DB_FILENAME));
-        }
-        candidates.extend(Self::xdg_data_db_candidates(
-            std::env::var("XDG_DATA_HOME").ok().as_deref(),
-            dirs::home_dir().as_deref(),
-        ));
-        for data_dir in Self::configured_data_dirs() {
-            candidates.push(data_dir.join(DB_FILENAME));
-        }
-
-        dedup_existing_files(candidates)
+        DbSearchRoots::from_env().db_files()
     }
 
     /// Resolve target DB path for writes.
@@ -1147,6 +1147,76 @@ CREATE INDEX IF NOT EXISTS idx_files_session_id ON files (session_id);
             model_name,
         })
     }
+
+    /// Open every database casr can read, with the schema it carries.
+    fn readable_dbs(db_files: &[PathBuf]) -> impl Iterator<Item = (&Path, Connection, DbSchema)> {
+        db_files.iter().filter_map(|db_path| {
+            let conn = Self::open_db(db_path).ok()?;
+            match Self::detect_schema(&conn, db_path) {
+                Ok(schema) => Some((db_path.as_path(), conn, schema)),
+                Err(mismatch) => {
+                    // Say so instead of silently reporting 0 sessions. The
+                    // default log filter shows warnings, so this is visible in
+                    // plain `casr list` output.
+                    tracing::warn!("skipping unreadable OpenCode DB: {mismatch}");
+                    None
+                }
+            }
+        })
+    }
+
+    fn owns_session_in(db_files: &[PathBuf], session_id: &str) -> Option<PathBuf> {
+        let (db_path, _, _) = Self::readable_dbs(db_files)
+            .find(|(_, conn, schema)| Self::session_exists(conn, *schema, session_id))?;
+        let virtual_path = Self::virtual_session_path(db_path, session_id);
+        debug!(
+            db = %db_path.display(),
+            session = %virtual_path.display(),
+            session_id,
+            "found OpenCode session"
+        );
+        Some(virtual_path)
+    }
+
+    fn list_sessions_in(db_files: &[PathBuf]) -> Vec<(String, PathBuf)> {
+        Self::readable_dbs(db_files)
+            .flat_map(|(db_path, conn, schema)| {
+                Self::all_session_ids(&conn, schema)
+                    .into_iter()
+                    .map(|id| {
+                        let path = Self::virtual_session_path(db_path, &id);
+                        (id, path)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn detect_in(db_files: &[PathBuf]) -> DetectionResult {
+        let mut installed = false;
+        let mut evidence = Vec::new();
+
+        if which::which("opencode").is_ok() {
+            installed = true;
+            evidence.push("opencode binary found in PATH".to_string());
+        }
+
+        if let Some(env_path) = Self::env_db_path() {
+            evidence.push(format!("env override target: {}", env_path.display()));
+        }
+
+        if !db_files.is_empty() {
+            installed = true;
+            evidence.push(format!("found {} opencode.db database(s)", db_files.len()));
+        }
+
+        trace!(provider = "opencode", installed, ?evidence, "detection");
+        DetectionResult {
+            installed,
+            version: None,
+            evidence,
+        }
+    }
 }
 
 impl Provider for OpenCode {
@@ -1163,30 +1233,7 @@ impl Provider for OpenCode {
     }
 
     fn detect(&self) -> DetectionResult {
-        let mut installed = false;
-        let mut evidence = Vec::new();
-
-        if which::which("opencode").is_ok() {
-            installed = true;
-            evidence.push("opencode binary found in PATH".to_string());
-        }
-
-        if let Some(env_path) = Self::env_db_path() {
-            evidence.push(format!("env override target: {}", env_path.display()));
-        }
-
-        let dbs = Self::find_db_files();
-        if !dbs.is_empty() {
-            installed = true;
-            evidence.push(format!("found {} opencode.db database(s)", dbs.len()));
-        }
-
-        trace!(provider = "opencode", installed, ?evidence, "detection");
-        DetectionResult {
-            installed,
-            version: None,
-            evidence,
-        }
+        Self::detect_in(&Self::find_db_files())
     }
 
     fn session_roots(&self) -> Vec<PathBuf> {
@@ -1194,31 +1241,7 @@ impl Provider for OpenCode {
     }
 
     fn owns_session(&self, session_id: &str) -> Option<PathBuf> {
-        for db_path in Self::find_db_files() {
-            let Ok(conn) = Self::open_db(&db_path) else {
-                continue;
-            };
-
-            let schema = match Self::detect_schema(&conn, &db_path) {
-                Ok(schema) => schema,
-                Err(mismatch) => {
-                    tracing::warn!("skipping unreadable OpenCode DB: {mismatch}");
-                    continue;
-                }
-            };
-
-            if Self::session_exists(&conn, schema, session_id) {
-                let virtual_path = Self::virtual_session_path(&db_path, session_id);
-                debug!(
-                    db = %db_path.display(),
-                    session = %virtual_path.display(),
-                    session_id,
-                    "found OpenCode session"
-                );
-                return Some(virtual_path);
-            }
-        }
-        None
+        Self::owns_session_in(&Self::find_db_files(), session_id)
     }
 
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
@@ -1245,17 +1268,39 @@ impl Provider for OpenCode {
         session: &CanonicalSession,
         _opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        let db_path = Self::choose_target_db_path(session)?;
+        Self::write_legacy_session(&Self::choose_target_db_path(session)?, session)
+    }
 
+    fn resume_command(&self, _session_id: &str) -> String {
+        // OpenCode has no session-id-specific resume flag.
+        "opencode".to_string()
+    }
+
+    fn stores_tool_blocks(&self) -> bool {
+        true
+    }
+
+    fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
+        Some(Self::list_sessions_in(&Self::find_db_files()))
+    }
+}
+
+impl OpenCode {
+    /// Add a session to a database with the legacy layout, creating the
+    /// database if there is none.
+    fn write_legacy_session(
+        db_path: &Path,
+        session: &CanonicalSession,
+    ) -> anyhow::Result<WrittenSession> {
         // Never graft the legacy plural tables into a live OpenCode 1.x or
         // 2.x DB (see `DbSchema::write_refusal_reason`). Probe with a
         // read-only connection so the refusal itself never touches the file.
         if db_path.is_file() {
-            let probe = Self::open_db(&db_path)?;
-            Self::refuse_read_only_schema(&probe, &db_path)?;
+            let probe = Self::open_db(db_path)?;
+            Self::refuse_read_only_schema(&probe, db_path)?;
         }
 
-        let mut conn = Self::open_db_rw(&db_path)?;
+        let mut conn = Self::open_db_rw(db_path)?;
         Self::ensure_schema(&conn)?;
 
         let has_count_trigger =
@@ -1348,7 +1393,7 @@ impl Provider for OpenCode {
 
         tx.commit().context("failed to commit transaction")?;
 
-        let virtual_path = Self::virtual_session_path(&db_path, &target_session_id);
+        let virtual_path = Self::virtual_session_path(db_path, &target_session_id);
         info!(
             session_id = target_session_id,
             path = %db_path.display(),
@@ -1358,51 +1403,11 @@ impl Provider for OpenCode {
 
         Ok(WrittenSession {
             paths: vec![virtual_path],
-            session_id: target_session_id.clone(),
-            resume_command: self.resume_command(&target_session_id),
+            resume_command: OpenCode.resume_command(&target_session_id),
+            session_id: target_session_id,
             backup_path: None,
             warnings: Vec::new(),
         })
-    }
-
-    fn resume_command(&self, _session_id: &str) -> String {
-        // OpenCode has no session-id-specific resume flag.
-        "opencode".to_string()
-    }
-
-    fn stores_tool_blocks(&self) -> bool {
-        true
-    }
-
-    fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
-        let db_files = Self::find_db_files();
-        if db_files.is_empty() {
-            return Some(Vec::new());
-        }
-
-        let mut results = Vec::new();
-        for db_path in &db_files {
-            let Ok(conn) = Self::open_db(db_path) else {
-                continue;
-            };
-            let schema = match Self::detect_schema(&conn, db_path) {
-                Ok(schema) => schema,
-                Err(mismatch) => {
-                    // Surface the mismatch instead of silently listing 0
-                    // sessions (the default log filter shows warnings, so
-                    // this is visible in plain `casr list` output).
-                    tracing::warn!("skipping unreadable OpenCode DB: {mismatch}");
-                    continue;
-                }
-            };
-
-            for session_id in Self::all_session_ids(&conn, schema) {
-                let virtual_path = Self::virtual_session_path(db_path, &session_id);
-                results.push((session_id, virtual_path));
-            }
-        }
-
-        Some(results)
     }
 }
 
@@ -2120,25 +2125,38 @@ fn role_to_opencode(role: &MessageRole) -> &str {
 mod tests {
     use super::*;
     use crate::providers::Provider;
-    use std::sync::{LazyLock, Mutex};
 
-    static OPENCODE_ENV: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-    struct CwdGuard {
-        original: PathBuf,
+    /// A workspace in its own temp folder. Tests name its database themselves:
+    /// `OpenCode`'s discovery would find the developer's own sessions.
+    struct TempWorkspace {
+        _tmp: tempfile::TempDir,
+        dir: PathBuf,
+        db: PathBuf,
     }
 
-    impl CwdGuard {
-        fn change_to(path: &Path) -> Self {
-            let original = std::env::current_dir().expect("read current dir");
-            std::env::set_current_dir(path).expect("set current dir");
-            Self { original }
+    impl TempWorkspace {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().expect("tmpdir");
+            let dir = tmp.path().join("workspace");
+            let data_dir = dir.join(DATA_DIRNAME);
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+            Self {
+                _tmp: tmp,
+                db: data_dir.join(DB_FILENAME),
+                dir,
+            }
         }
-    }
 
-    impl Drop for CwdGuard {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.original);
+        fn write(&self, session: &CanonicalSession) -> WrittenSession {
+            OpenCode::write_legacy_session(&self.db, session).expect("write should succeed")
+        }
+
+        fn list(&self) -> Vec<(String, PathBuf)> {
+            OpenCode::list_sessions_in(std::slice::from_ref(&self.db))
+        }
+
+        fn owns(&self, session_id: &str) -> Option<PathBuf> {
+            OpenCode::owns_session_in(std::slice::from_ref(&self.db), session_id)
         }
     }
 
@@ -2215,25 +2233,16 @@ mod tests {
 
     #[test]
     fn writer_reader_roundtrip_preserves_core_content() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let _cwd = CwdGuard::change_to(&workspace);
-
-        let source = sample_session(&workspace);
-        let written = OpenCode
-            .write_session(&source, &WriteOptions { force: false })
-            .expect("write should succeed");
+        let ws = TempWorkspace::new();
+        let source = sample_session(&ws.dir);
+        let written = ws.write(&source);
 
         assert_eq!(written.resume_command, "opencode");
-        assert_eq!(written.paths.len(), 1);
-        let db_path = written
-            .paths
-            .first()
-            .and_then(|p| p.parent())
-            .expect("virtual path parent");
-        assert!(db_path.is_file(), "db file should exist");
+        assert_eq!(
+            written.paths,
+            [OpenCode::virtual_session_path(&ws.db, &written.session_id)]
+        );
+        assert!(ws.db.is_file(), "db file should exist");
 
         let readback = OpenCode
             .read_session(&written.paths[0])
@@ -2245,50 +2254,31 @@ mod tests {
         assert_eq!(readback.messages[0].content, source.messages[0].content);
         assert_eq!(readback.messages[1].role, MessageRole::Assistant);
         assert_eq!(readback.messages[1].content, source.messages[1].content);
-        // The writer canonicalizes the workspace so the DB it creates is the
-        // same file discovery reports; the round trip therefore preserves the
-        // *directory*, not the byte spelling (macOS: `/var` vs `/private/var`).
-        assert_eq!(
-            readback
-                .workspace
-                .as_deref()
-                .and_then(|w| w.canonicalize().ok()),
-            workspace.canonicalize().ok(),
-            "round trip should preserve the workspace directory"
-        );
+        assert_eq!(readback.workspace.as_deref(), Some(ws.dir.as_path()));
         assert_eq!(readback.session_id, written.session_id);
         assert_ne!(readback.session_id, source.session_id);
     }
 
-    /// Writing the same session again adds a new one. `--force` must not
-    /// delete or replace rows that are already there: when OpenCode is also
-    /// the source, those rows are the source session.
+    /// Writing the same session again adds a new one. It must not delete or
+    /// replace rows that are already there: when OpenCode is also the source,
+    /// those rows are the source session.
     #[test]
-    fn write_twice_adds_a_session_and_force_replaces_nothing() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let _cwd = CwdGuard::change_to(&workspace);
-
-        let first = OpenCode
-            .write_session(&sample_session(&workspace), &WriteOptions { force: false })
-            .expect("first write should succeed");
+    fn writing_again_adds_a_session_and_replaces_nothing() {
+        let ws = TempWorkspace::new();
+        let first = ws.write(&sample_session(&ws.dir));
         let original = OpenCode
             .read_session(&first.paths[0])
             .expect("read the first session");
 
-        // Convert the OpenCode session itself, as `--enrich --force` does.
+        // Convert the OpenCode session itself, as `--enrich` does.
         let mut enriched = original.clone();
         enriched.messages.truncate(1);
         let mut ids = vec![first.session_id.clone()];
-        for force in [false, true] {
-            let written = OpenCode
-                .write_session(&enriched, &WriteOptions { force })
-                .expect("writing again should succeed");
+        for _ in 0..2 {
+            let written = ws.write(&enriched);
             assert!(
                 !ids.contains(&written.session_id),
-                "force={force}: id {} is not fresh",
+                "id {} is not fresh",
                 written.session_id
             );
             ids.push(written.session_id);
@@ -2301,77 +2291,45 @@ mod tests {
             s.messages.iter().map(|m| m.content.clone()).collect()
         };
         assert_eq!(texts(&after), texts(&original));
-        assert_eq!(OpenCode.list_sessions().expect("list").len(), 3);
+        assert_eq!(ws.list().len(), 3);
     }
 
     #[test]
     fn owns_session_returns_virtual_path() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let _cwd = CwdGuard::change_to(&workspace);
+        let ws = TempWorkspace::new();
+        let written = ws.write(&sample_session(&ws.dir));
 
-        let source = sample_session(&workspace);
-        let written = OpenCode
-            .write_session(&source, &WriteOptions { force: false })
-            .expect("write should succeed");
-        let found = OpenCode.owns_session(&written.session_id);
-
-        assert_eq!(found.as_deref(), Some(written.paths[0].as_path()));
+        assert_eq!(ws.owns(&written.session_id).as_ref(), written.paths.first());
+        assert_eq!(ws.owns("missing"), None);
     }
 
     #[test]
     fn read_session_from_db_path_returns_latest_root_session() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let _cwd = CwdGuard::change_to(&workspace);
-
-        let mut first = sample_session(&workspace);
+        let ws = TempWorkspace::new();
+        let mut first = sample_session(&ws.dir);
         first.session_id = "older-source".to_string();
         first.title = Some("Older Session".to_string());
         first.started_at = Some(1_700_000_000_000);
-        let _first_written = OpenCode
-            .write_session(&first, &WriteOptions { force: false })
-            .expect("first write");
+        ws.write(&first);
 
-        let mut second = sample_session(&workspace);
+        let mut second = sample_session(&ws.dir);
         second.session_id = "newer-source".to_string();
         second.title = Some("Newer Session".to_string());
         second.started_at = Some(1_800_000_000_000);
-        let second_written = OpenCode
-            .write_session(&second, &WriteOptions { force: false })
-            .expect("second write");
-
-        let db_path = second_written
-            .paths
-            .first()
-            .and_then(|p| p.parent())
-            .expect("db path parent")
-            .to_path_buf();
+        ws.write(&second);
 
         let read_latest = OpenCode
-            .read_session(&db_path)
+            .read_session(&ws.db)
             .expect("read from db should pick latest");
         assert_eq!(read_latest.title.as_deref(), Some("Newer Session"));
     }
 
     #[test]
     fn detect_reports_db_presence() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let _cwd = CwdGuard::change_to(&workspace);
+        let ws = TempWorkspace::new();
+        ws.write(&sample_session(&ws.dir));
 
-        let source = sample_session(&workspace);
-        OpenCode
-            .write_session(&source, &WriteOptions { force: false })
-            .expect("write should succeed");
-
-        let detection = OpenCode.detect();
+        let detection = OpenCode::detect_in(std::slice::from_ref(&ws.db));
         assert!(
             detection.installed,
             "db presence should mark provider installed"
@@ -2672,18 +2630,11 @@ mod tests {
 
     #[test]
     fn writer_no_title_generates_from_first_user_message() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let _cwd = CwdGuard::change_to(&workspace);
-
-        let mut session = sample_session(&workspace);
+        let ws = TempWorkspace::new();
+        let mut session = sample_session(&ws.dir);
         session.title = None;
 
-        let written = OpenCode
-            .write_session(&session, &WriteOptions { force: false })
-            .expect("write");
+        let written = ws.write(&session);
         let readback = OpenCode.read_session(&written.paths[0]).expect("readback");
 
         // Title should be derived from first user message
@@ -2694,22 +2645,15 @@ mod tests {
 
     #[test]
     fn writer_no_timestamps_uses_current_time() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let _cwd = CwdGuard::change_to(&workspace);
-
-        let mut session = sample_session(&workspace);
+        let ws = TempWorkspace::new();
+        let mut session = sample_session(&ws.dir);
         session.started_at = None;
         session.ended_at = None;
         for msg in &mut session.messages {
             msg.timestamp = None;
         }
 
-        let written = OpenCode
-            .write_session(&session, &WriteOptions { force: false })
-            .expect("write");
+        let written = ws.write(&session);
         let readback = OpenCode.read_session(&written.paths[0]).expect("readback");
 
         assert!(readback.started_at.is_some());
@@ -2718,16 +2662,8 @@ mod tests {
 
     #[test]
     fn writer_model_name_propagated_to_messages() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let _cwd = CwdGuard::change_to(&workspace);
-
-        let session = sample_session(&workspace);
-        let written = OpenCode
-            .write_session(&session, &WriteOptions { force: false })
-            .expect("write");
+        let ws = TempWorkspace::new();
+        let written = ws.write(&sample_session(&ws.dir));
         let readback = OpenCode.read_session(&written.paths[0]).expect("readback");
 
         // The model_name should be detected from message authors
@@ -2738,16 +2674,8 @@ mod tests {
 
     #[test]
     fn reader_metadata_includes_token_counts() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let _cwd = CwdGuard::change_to(&workspace);
-
-        let session = sample_session(&workspace);
-        let written = OpenCode
-            .write_session(&session, &WriteOptions { force: false })
-            .expect("write");
+        let ws = TempWorkspace::new();
+        let written = ws.write(&sample_session(&ws.dir));
         let readback = OpenCode.read_session(&written.paths[0]).expect("readback");
 
         // Metadata should include OpenCode-specific fields
@@ -2759,16 +2687,8 @@ mod tests {
 
     #[test]
     fn reader_message_extra_has_opencode_fields() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let _cwd = CwdGuard::change_to(&workspace);
-
-        let session = sample_session(&workspace);
-        let written = OpenCode
-            .write_session(&session, &WriteOptions { force: false })
-            .expect("write");
+        let ws = TempWorkspace::new();
+        let written = ws.write(&sample_session(&ws.dir));
         let readback = OpenCode.read_session(&written.paths[0]).expect("readback");
 
         for msg in &readback.messages {
@@ -2815,44 +2735,17 @@ mod tests {
 
     #[test]
     fn list_sessions_returns_all_sessions_from_db() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let _cwd = CwdGuard::change_to(&workspace);
-
-        let mut first = sample_session(&workspace);
-        first.session_id = "first-source".to_string();
-        first.title = Some("First Session".to_string());
+        let ws = TempWorkspace::new();
+        let mut first = sample_session(&ws.dir);
         first.started_at = Some(1_700_000_000_000);
-        let first_written = OpenCode
-            .write_session(&first, &WriteOptions { force: false })
-            .expect("first write");
+        let first = ws.write(&first);
 
-        let mut second = sample_session(&workspace);
-        second.session_id = "second-source".to_string();
-        second.title = Some("Second Session".to_string());
+        let mut second = sample_session(&ws.dir);
         second.started_at = Some(1_800_000_000_000);
-        let second_written = OpenCode
-            .write_session(&second, &WriteOptions { force: false })
-            .expect("second write");
+        let second = ws.write(&second);
 
-        let listed = OpenCode.list_sessions().expect("should return Some");
-        assert!(
-            listed.len() >= 2,
-            "expected at least 2 sessions, got {}",
-            listed.len()
-        );
-
-        let ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
-        assert!(
-            ids.contains(&first_written.session_id.as_str()),
-            "first session should be listed"
-        );
-        assert!(
-            ids.contains(&second_written.session_id.as_str()),
-            "second session should be listed"
-        );
+        let ids: Vec<String> = ws.list().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, [second.session_id, first.session_id], "newest first");
     }
 
     // ── OpenCode 1.x schema (issue #26) ─────────────────────────────────
@@ -3105,15 +2998,10 @@ CREATE TABLE event (id INTEGER PRIMARY KEY, type TEXT, payload TEXT);
 
     #[test]
     fn list_sessions_on_1x_schema_lists_every_session_newest_first() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(workspace.join(DATA_DIRNAME)).expect("data dir");
-        let db_path = workspace.join(DATA_DIRNAME).join(DB_FILENAME);
-        create_v1_schema_db(&db_path, &workspace);
-        let _cwd = CwdGuard::change_to(&workspace);
+        let ws = TempWorkspace::new();
+        create_v1_schema_db(&ws.db, &ws.dir);
 
-        let listed = OpenCode.list_sessions().expect("should return Some");
+        let listed = ws.list();
         let ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec![V1_SESSION_ID, V1_OLDER_SESSION_ID]);
         for (id, path) in &listed {
@@ -3126,25 +3014,15 @@ CREATE TABLE event (id INTEGER PRIMARY KEY, type TEXT, payload TEXT);
     }
 
     #[test]
-    fn write_session_into_1x_db_is_refused() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(workspace.join(DATA_DIRNAME)).expect("data dir");
-        let db_path = workspace.join(DATA_DIRNAME).join(DB_FILENAME);
-        create_v1_schema_db(&db_path, &workspace);
-        let _cwd = CwdGuard::change_to(&workspace);
+    fn write_session_into_1x_db_is_refused_without_touching_the_file() {
+        let ws = TempWorkspace::new();
+        create_v1_schema_db(&ws.db, &ws.dir);
+        let before = std::fs::read(&ws.db).expect("read db bytes");
 
-        let err = OpenCode
-            .write_session(&sample_session(&workspace), &WriteOptions { force: false })
+        let err = OpenCode::write_legacy_session(&ws.db, &sample_session(&ws.dir))
             .expect_err("writing into a live 1.x DB must be refused");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("1.x"), "got: {msg}");
-
-        // The refusal must happen before any schema is grafted on.
-        let conn = OpenCode::open_db(&db_path).expect("open db");
-        assert!(!OpenCode::table_exists(&conn, "sessions"));
-        assert!(!OpenCode::table_exists(&conn, "messages"));
+        assert!(format!("{err:#}").contains("1.x schema"), "got: {err:#}");
+        assert_eq!(std::fs::read(&ws.db).expect("read db bytes"), before);
     }
 
     /// A DB that matches neither schema must produce a loud diagnostic naming
@@ -3332,51 +3210,87 @@ INSERT INTO session (id, title, time_created) VALUES ('ses_partial', 'partial', 
         );
     }
 
-    // ── XDG_DATA_HOME discovery (issue #26) ─────────────────────────────
+    // ── Database discovery (issue #26) ──────────────────────────────────
 
-    #[test]
-    fn xdg_data_db_candidates_prefers_env_then_default() {
-        let home = PathBuf::from("/home/user");
-        let candidates =
-            OpenCode::xdg_data_db_candidates(Some("/custom/data"), Some(home.as_path()));
-        assert_eq!(
-            candidates,
-            vec![
-                PathBuf::from("/custom/data/opencode/opencode.db"),
-                PathBuf::from("/home/user/.local/share/opencode/opencode.db"),
-            ]
-        );
+    fn touch(path: PathBuf) -> PathBuf {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create folder");
+        std::fs::write(&path, "").expect("touch");
+        path
     }
 
     #[test]
-    fn xdg_data_db_candidates_ignores_blank_env() {
-        let home = PathBuf::from("/home/user");
-        let candidates = OpenCode::xdg_data_db_candidates(Some("  "), Some(home.as_path()));
+    fn xdg_data_db_candidates_prefers_env_then_default() {
+        let mut roots = DbSearchRoots {
+            home: Some(PathBuf::from("/home/user")),
+            xdg_data_home: Some(PathBuf::from("/custom/data")),
+            ..DbSearchRoots::default()
+        };
+        let default = PathBuf::from("/home/user/.local/share/opencode/opencode.db");
         assert_eq!(
-            candidates,
-            vec![PathBuf::from(
-                "/home/user/.local/share/opencode/opencode.db"
-            )]
+            roots.xdg_data_db_candidates(),
+            [
+                PathBuf::from("/custom/data/opencode/opencode.db"),
+                default.clone()
+            ]
         );
-        assert!(OpenCode::xdg_data_db_candidates(None, None).is_empty());
+
+        roots.xdg_data_home = None;
+        assert_eq!(roots.xdg_data_db_candidates(), [default]);
+        roots.home = None;
+        assert!(roots.xdg_data_db_candidates().is_empty());
+    }
+
+    #[test]
+    fn db_files_come_from_the_given_roots_only_and_only_once() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let home = tmp.path().join("home");
+        let cwd = home.join("project/src");
+        let configured = tmp.path().join("configured");
+        let mut expected = vec![
+            touch(cwd.join(".opencode/opencode.db")),
+            touch(home.join("project/.opencode/opencode.db")),
+            // Reached twice: as a parent of the current folder and as home.
+            touch(home.join(".opencode/opencode.db")),
+            // Reached twice: `XDG_DATA_HOME` names the default folder.
+            touch(home.join(".local/share/opencode/opencode.db")),
+            touch(configured.join("opencode.db")),
+        ];
+        expected.sort();
+        touch(tmp.path().join("elsewhere/.opencode/opencode.db"));
+        std::fs::create_dir_all(home.join(".config/opencode")).expect("config folder");
+        std::fs::write(
+            home.join(".config/opencode/.opencode.json"),
+            serde_json::json!({"data": {"directory": configured}}).to_string(),
+        )
+        .expect("write config");
+
+        let mut roots = DbSearchRoots {
+            override_db: None,
+            cwd: Some(cwd),
+            home: Some(home.clone()),
+            xdg_data_home: Some(home.join(".local/share")),
+            xdg_config_home: Some(home.join(".config")),
+        };
+        assert_eq!(roots.db_files(), expected);
+
+        let chosen = tmp.path().join("chosen.db");
+        roots.override_db = Some(chosen.clone());
+        assert!(
+            roots.db_files().is_empty(),
+            "a missing override finds nothing"
+        );
+        touch(chosen.clone());
+        assert_eq!(roots.db_files(), [chosen], "an override rules out the rest");
     }
 
     #[test]
     fn list_sessions_empty_db_returns_empty_vec() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(workspace.join(".opencode")).expect("data dir");
-        let _cwd = CwdGuard::change_to(&workspace);
-
-        // Create empty DB with schema
-        let db_path = workspace.join(".opencode/opencode.db");
-        let conn = OpenCode::open_db_rw(&db_path).expect("create db");
+        let ws = TempWorkspace::new();
+        let conn = OpenCode::open_db_rw(&ws.db).expect("create db");
         OpenCode::ensure_schema(&conn).expect("schema");
         drop(conn);
 
-        let listed = OpenCode.list_sessions().expect("should return Some");
-        assert!(listed.is_empty(), "empty DB should have no sessions");
+        assert!(ws.list().is_empty(), "empty DB should have no sessions");
     }
 
     // ── OpenCode 2.x (session_v2 / session_message, issue #30) ───────────
@@ -4029,15 +3943,10 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
 
     #[test]
     fn list_sessions_on_2x_schema_lists_every_session_newest_first() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(workspace.join(DATA_DIRNAME)).expect("data dir");
-        let db_path = workspace.join(DATA_DIRNAME).join(DB_FILENAME);
-        create_v2_schema_db(&db_path, &workspace);
-        let _cwd = CwdGuard::change_to(&workspace);
+        let ws = TempWorkspace::new();
+        create_v2_schema_db(&ws.db, &ws.dir);
 
-        let listed = OpenCode.list_sessions().expect("should return Some");
+        let listed = ws.list();
         let ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(
             ids,
@@ -4050,52 +3959,37 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
             let session = OpenCode.read_session(path).expect("listed session reads");
             assert_eq!(&session.session_id, id);
             assert!(session.title.is_some(), "{id} must carry a title");
-            assert_eq!(session.workspace.as_deref(), Some(workspace.as_path()));
+            assert_eq!(session.workspace.as_deref(), Some(ws.dir.as_path()));
             assert!(session.started_at.is_some(), "{id} must carry a start time");
         }
 
-        // Discovery spells the DB path the way `current_dir()` resolves it
-        // (macOS reports `/var/...` tempdirs as `/private/var/...`), so the
-        // expectation has to be built from the canonical path too.
-        let canonical_db = db_path.canonicalize().expect("db path canonicalizes");
         assert_eq!(
-            OpenCode.owns_session(V2_SESSION_ID),
-            Some(OpenCode::virtual_session_path(&canonical_db, V2_SESSION_ID))
+            ws.owns(V2_SESSION_ID),
+            Some(OpenCode::virtual_session_path(&ws.db, V2_SESSION_ID))
         );
     }
 
     #[test]
     fn list_sessions_on_migrated_db_shows_only_2x_sessions() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(workspace.join(DATA_DIRNAME)).expect("data dir");
-        let db_path = workspace.join(DATA_DIRNAME).join(DB_FILENAME);
-        create_migrated_v1_v2_db(&db_path, &workspace);
-        let _cwd = CwdGuard::change_to(&workspace);
+        let ws = TempWorkspace::new();
+        create_migrated_v1_v2_db(&ws.db, &ws.dir);
 
-        let listed = OpenCode.list_sessions().expect("should return Some");
+        let listed = ws.list();
         let ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(
             ids,
             vec![V2_CHILD_SESSION_ID, V2_SESSION_ID, V2_OLDER_SESSION_ID]
         );
-        assert!(OpenCode.owns_session(V1_SESSION_ID).is_none());
+        assert!(ws.owns(V1_SESSION_ID).is_none());
     }
 
     #[test]
     fn write_session_into_2x_db_is_refused_without_touching_the_file() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(workspace.join(DATA_DIRNAME)).expect("data dir");
-        let db_path = workspace.join(DATA_DIRNAME).join(DB_FILENAME);
-        create_v2_schema_db(&db_path, &workspace);
-        let before = std::fs::read(&db_path).expect("read db bytes");
-        let _cwd = CwdGuard::change_to(&workspace);
+        let ws = TempWorkspace::new();
+        create_v2_schema_db(&ws.db, &ws.dir);
+        let before = std::fs::read(&ws.db).expect("read db bytes");
 
-        let err = OpenCode
-            .write_session(&sample_session(&workspace), &WriteOptions { force: true })
+        let err = OpenCode::write_legacy_session(&ws.db, &sample_session(&ws.dir))
             .expect_err("writing into a live 2.x DB must be refused");
         let msg = format!("{err:#}");
         assert!(msg.contains("2.x"), "got: {msg}");
@@ -4107,48 +4001,21 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
         );
 
         assert_eq!(
-            std::fs::read(&db_path).expect("read db bytes"),
+            std::fs::read(&ws.db).expect("read db bytes"),
             before,
             "the refusal must leave the DB byte-identical"
         );
-        let conn = OpenCode::open_db(&db_path).expect("open db");
-        assert!(!OpenCode::table_exists(&conn, "sessions"));
-        assert!(!OpenCode::table_exists(&conn, "messages"));
     }
 
     #[test]
     fn write_session_into_migrated_db_is_refused_as_2x() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(workspace.join(DATA_DIRNAME)).expect("data dir");
-        let db_path = workspace.join(DATA_DIRNAME).join(DB_FILENAME);
-        create_migrated_v1_v2_db(&db_path, &workspace);
-        let _cwd = CwdGuard::change_to(&workspace);
+        let ws = TempWorkspace::new();
+        create_migrated_v1_v2_db(&ws.db, &ws.dir);
 
-        let err = OpenCode
-            .write_session(&sample_session(&workspace), &WriteOptions { force: false })
+        let err = OpenCode::write_legacy_session(&ws.db, &sample_session(&ws.dir))
             .expect_err("writing into a migrated DB must be refused");
         let msg = format!("{err:#}");
         assert!(msg.contains("2.x schema"), "got: {msg}");
-    }
-
-    #[test]
-    fn write_session_into_1x_db_leaves_file_byte_identical() {
-        let _lock = OPENCODE_ENV.lock().expect("mutex lock");
-        let tmp = tempfile::tempdir().expect("tmpdir");
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(workspace.join(DATA_DIRNAME)).expect("data dir");
-        let db_path = workspace.join(DATA_DIRNAME).join(DB_FILENAME);
-        create_v1_schema_db(&db_path, &workspace);
-        let before = std::fs::read(&db_path).expect("read db bytes");
-        let _cwd = CwdGuard::change_to(&workspace);
-
-        let err = OpenCode
-            .write_session(&sample_session(&workspace), &WriteOptions { force: false })
-            .expect_err("writing into a live 1.x DB must be refused");
-        assert!(format!("{err:#}").contains("1.x schema"));
-        assert_eq!(std::fs::read(&db_path).expect("read db bytes"), before);
     }
 
     // Round-trip conversion of a 2.x session into Claude Code lives in
