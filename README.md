@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, changes 17 and 18 about tool calls and results in all others, change 19 about OpenCode as a target, and change 20 about finding a session by its ID.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, changes 17 and 18 about tool calls and results in all others, change 19 about OpenCode as a target, change 20 about finding a session by its ID, and change 21 about which targets work.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -158,6 +158,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 18 | **Tool calls in every other target** | Targets that store only text lost each call of a message that also had text, which is most of them, and never learned which file or command a call was about. Gemini, OpenCode, Kiro and Grok got calls twice, as text and natively, and Gemini and Grok got the results as things the user typed. The OpenCode reader repeated tool output as the assistant's words, uncut. | Text-only targets name every call and what it was about. The others get calls and results once, in their own form. |
 | 19 | **OpenCode as a target** | casr created `./.opencode/opencode.db` in your project, with the layout of the archived Go version. Current OpenCode never opens that file, so no converted session could be resumed, and casr still reported success. | casr hands the session to OpenCode 2's own `opencode session import` and prints `opencode --session <id>`. If OpenCode can't take the session, the conversion fails and says why. Details in [OpenCode](#opencode). |
 | 20 | **Session lookup** | casr needed the whole ID. For anything else it said `0 sessions scanned`, whatever it had looked at. The IDs that `casr list` shows for Pi did not work at all. | The first 8 characters are enough if they fit one session. Otherwise the error names the sessions you may have meant. Details in [Session Resolution](#session-resolution). |
+| 21 | **Choosing a target** | A dry run into Antigravity passed, and the real run failed with an `InternalError`. The same went for OpenCode if it wasn't installed or the folder didn't exist. Nothing said which targets work, and the help listed `agy` but left out seven that do. | Dry runs refuse what a real run would. `casr providers --json` says what casr can do with each provider, and the help lists the targets casr can write. Details in [Supported Providers](#supported-providers). |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -296,25 +297,27 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 
 ## Supported Providers
 
-| Provider | Alias | Slug | Read | Write | Resume command casr prints |
-|---|---|---|---|---|---|
-| Claude Code | `cc` | `claude-code` | Yes | Yes | `claude --resume <session-id>` |
-| Codex | `cod` | `codex` | Yes | Yes | `codex resume <session-id>` |
-| Gemini CLI (legacy) | `gmi` | `gemini` | Yes | Yes | `gemini --resume <session-id>` |
-| Antigravity CLI | `agy` | `antigravity` | Yes | **No** | `agy --conversation <uuid> --model "Gemini 3.1 Pro (High)"` |
-| Cursor | `cur` | `cursor` | Yes | Yes | `cursor .` |
-| Cline | `cln` | `cline` | Yes | Yes | `code .` |
-| Aider | `aid` | `aider` | Yes | Yes | `aider --restore-chat-history` |
-| Amp | `amp` | `amp` | Yes | Yes | `amp threads continue --execute "Continue from @<session-id>"` |
-| OpenCode | `opc` | `opencode` | Yes | Yes, needs OpenCode 2 | `opencode --session <session-id>` |
-| ChatGPT (desktop) | `gpt` | `chatgpt` | Yes | Yes | `open "https://chatgpt.com/c/<session-id>"` |
-| ClawdBot | `cwb` | `clawdbot` | Yes | Yes | `clawdbot --resume <session-id>` |
-| Vibe | `vib` | `vibe` | Yes | Yes | `vibe --resume <session-id>` |
-| Factory | `fac` | `factory` | Yes | Yes | `droid --resume <session-id>` |
-| OpenClaw | `ocl` | `openclaw` | Yes | Yes | `openclaw --resume <session-id>` |
-| Pi-Agent | `pi` | `pi-agent` | Yes | Yes | `pi --session <path-to-session.jsonl>` |
-| Kiro CLI | `kr` | `kiro` | Yes | Yes | `kiro-cli --resume-id <session-id>` |
-| Grok Build | `grk` | `grok` | Yes | Yes | `grok --resume <session-id>` |
+| Provider | Alias | Slug | Read | Write | Resume by ID | Resume command casr prints |
+|---|---|---|---|---|---|---|
+| Claude Code | `cc` | `claude-code` | Yes | Yes | Yes | `claude --resume <session-id>` |
+| Codex | `cod` | `codex` | Yes | Yes | Yes | `codex resume <session-id>` |
+| Gemini CLI (legacy) | `gmi` | `gemini` | Yes | Yes | Yes, in folders new to Gemini | `gemini --resume <session-id>` |
+| Antigravity CLI | `agy` | `antigravity` | Yes | **No** | Yes, its own sessions | `agy --conversation <uuid> --model "Gemini 3.1 Pro (High)"` |
+| Cursor | `cur` | `cursor` | Yes | Yes | No | `cursor .` |
+| Cline | `cln` | `cline` | Yes | Yes | No | `code .` |
+| Aider | `aid` | `aider` | Yes | Yes | No | `aider --restore-chat-history` |
+| Amp | `amp` | `amp` | Yes | Yes | No | `amp threads continue --execute "Continue from @<session-id>"` |
+| OpenCode | `opc` | `opencode` | Yes | Yes, needs OpenCode 2 | Yes | `opencode --session <session-id>` |
+| ChatGPT (desktop) | `gpt` | `chatgpt` | Yes | Yes | No | `open "https://chatgpt.com/c/<session-id>"` |
+| ClawdBot | `cwb` | `clawdbot` | Yes | Yes | No | `clawdbot --resume <session-id>` |
+| Vibe | `vib` | `vibe` | Yes | Yes | No | `vibe --resume <session-id>` |
+| Factory | `fac` | `factory` | Yes | Yes | Yes | `droid --resume <session-id>` |
+| OpenClaw | `ocl` | `openclaw` | Yes | Yes | No | `openclaw --resume <session-id>` |
+| Pi-Agent | `pi` | `pi-agent` | Yes | Yes | Yes | `pi --session <path-to-session.jsonl>` |
+| Kiro CLI | `kr` | `kiro` | Yes | Yes | Yes | `kiro-cli --resume-id <session-id>` |
+| Grok Build | `grk` | `grok` | Yes | Yes | Yes | `grok --resume <session-id>` |
+
+"Resume by ID" says whether the command opens the converted session itself in current versions of the tool. Where it doesn't, casr still writes the session, and [Provider notes](#provider-notes) say what you get. `casr providers --json` has the same facts under `capabilities`.
 
 Anywhere casr takes a provider (`resume <target>`, `--source`, `list --provider`), it accepts the alias, the slug, or a common spelling. Matching ignores case and treats `_` and spaces as `-`. These extra names are mapped: `claude` → `claude-code`, `codex-cli` → `codex`, `gemini-cli` → `gemini`, `antigravity-cli` → `antigravity`, `grok-build` and `grok-cli` → `grok`.
 
@@ -349,7 +352,9 @@ Overrides also let you test conversions safely. Point the provider homes at a te
 - **Antigravity CLI (`agy`)** stores conversations as protobuf trajectories that the `agy` runtime owns. casr reads them (from the clean `transcript.jsonl`) but refuses to write one, because there is no supported way to create a resumable `agy` conversation. To use `agy` as a source, run `casr resume cc <agy-uuid> --source agy`.
 - **OpenCode** sessions of every version can be read. Converting into it needs OpenCode 2 on `PATH`, since OpenCode itself imports the session. See [OpenCode](#opencode).
 - **Grok Build** sessions are written as the native session folder (`updates.jsonl` plus `summary.json`) under `~/.grok/sessions/<percent-encoded-cwd>/<uuid>/`.
-- **Cursor, Cline** have no "resume this session ID" command, so casr prints a command that opens the tool. **Amp** is resumed by referencing the thread in a new prompt.
+- **Cursor, Cline** have no "resume this session ID" command, so casr prints a command that opens the tool. **Aider** loads its whole chat history file. **Amp** is resumed by referencing the thread in a new prompt, and casr writes the thread to a local file only.
+- **ChatGPT**: the command opens chatgpt.com, which doesn't have conversations that casr wrote for the macOS app.
+- **Vibe, OpenClaw, ClawdBot, Gemini CLI**: casr writes the format of older versions. Current Vibe looks for other folder names. Current OpenClaw, which ClawdBot was renamed to, keeps sessions in a database and has no `--resume`. Current Gemini CLI finds the session only if it has not been used in that folder before. This comes from their docs and source code, not from running them.
 
 ---
 
@@ -532,7 +537,7 @@ casr resume cc <session-id> --json
 |---|---|---|
 | `<target>` | required | Target provider alias, slug or name (`cc`, `cod`, `gmi`, `cur`, `cln`, `aid`, `amp`, `opc`, `gpt`, `cwb`, `vib`, `fac`, `ocl`, `pi`, `kr`, `grk`). `agy` is accepted, but the write always fails because Antigravity sessions can't be created |
 | `<session-id>` | required | The source session's ID, or at least its first 8 characters if no other ID starts with them. For Codex this can also be the rollout path relative to `~/.codex/sessions`, such as `2026/02/06/rollout-1` |
-| `--dry-run` | off | Resolve, read, translate and validate, then print the message count and warnings. Writes nothing. The context budget is not applied in a dry run, so the count can be higher than a real run's |
+| `--dry-run` | off | Resolve, read, translate and validate, then print the message count and warnings. Writes nothing. Fails like a real run if the target can't take the session. The context budget is not applied in a dry run, so the count can be higher than a real run's |
 | `--force` | off | If the target file already exists, rename it to `.bak` (or `.bak.1`, `.bak.2`, …) and write the new one. Every conversion gets a new session ID, so this is rarely needed |
 | `--source <alias-or-path>` | auto | Limit the search to one provider, or read a specific session file. See [Session Resolution](#session-resolution) |
 | `--enrich` | off | Prepend two synthetic system messages, a conversion notice and a snapshot of the last 4 messages. Also forces a write for same-provider conversions |
@@ -675,7 +680,7 @@ With `--dry-run`, `target_session_id`, `written_paths` and `resume_command` are 
 
 **`info --json`.** The object has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `workspace`, `messages`, `started_at`, `ended_at`, `model_name`, `source_path`, `metadata` (provider-specific), `workspace_name`, `workspace_name_source`, plus `repo_name` with `--enrich-fs`, `transcript_tail` (`[{idx, role, snippet}]`) with `--peek`, and `warnings` if you gave only the start of the ID.
 
-**`providers --json`.** The output is an array of `{name, slug, alias, installed, version, evidence}`.
+**`providers --json`.** The output is an array of `{name, slug, alias, installed, version, evidence, capabilities}`. `capabilities` is `{read, write, resume_by_id, notes}`: whether the provider can be a source, whether it can be a target, whether its resume command opens the session itself, and what to know before choosing it as a target (or `null`).
 
 **Errors (`--json`, on stderr).**
 
@@ -709,8 +714,9 @@ If sessions match an ambiguous or too short ID, the envelope also has `candidate
 | `SessionConflict` | The target file exists and `--force` was not given |
 | `ValidationError` | The session has no messages, or lacks a user or an assistant message |
 | `VerifyFailed` | The written session read back differently, so casr rolled the write back. This is a casr bug |
-| `InternalError` | Anything else, such as asking to write an Antigravity session |
+| `TargetNotWritable` | casr can't write sessions for the target. That is only Antigravity |
 | `ProviderUnavailable` | The target tool has to be installed for this conversion and isn't. Only OpenCode needs that |
+| `InternalError` | Anything else |
 
 ---
 
@@ -833,11 +839,11 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 `ConversionPipeline::convert` in `src/pipeline.rs` runs these stages in this order:
 
 1. **Resolve the target.** Look up the target alias. Unknown aliases fail with `UnknownProviderAlias`. If the target tool isn't detected, add a warning and carry on, because the files can still be written.
-2. **Resolve the source.** Find the provider and file that own the session ID (see [Session Resolution](#session-resolution)).
+2. **Resolve the source.** Find the provider and file that own the session ID (see [Session Resolution](#session-resolution)). Then ask the target whether it can take a session at all (`Provider::check_target`), unless the session is already its own.
 3. **Read** the source file into a `CanonicalSession`.
 4. **Settle the workspace.** `--workspace` wins and is made absolute (warning if the folder doesn't exist). Otherwise the recorded workspace is kept. If the source recorded none, casr uses the current folder and warns that cwd-keyed tools such as Claude Code must then be resumed from that folder.
 5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Claude Code and Antigravity implement this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation). Then put tool results where the target has them: with their calls for Gemini and Grok (`Provider::keeps_results_with_calls`), in a message of their own right after for all others.
-6. **Validate.** Errors stop the conversion with `ValidationError`, warnings are collected, and info notes are logged at debug level. See [Validation Rules](#validation-rules).
+6. **Validate.** Errors stop the conversion with `ValidationError`, warnings are collected, and info notes are logged at debug level. See [Validation Rules](#validation-rules). Then ask the target about this session (`Provider::check_session`). Only OpenCode has a condition, that the workspace folder exists.
 7. **Enrich.** With `--enrich`, prepend a conversion notice and a recent-conversation snapshot as synthetic system messages.
 8. **Dry run stops here** and reports the message count and warnings.
 9. **Same provider without `--enrich` stops here.** Nothing is written, and the original session's resume command is returned.
@@ -1207,6 +1213,9 @@ Implement `Provider` (`src/providers/mod.rs`) in `src/providers/<name>.rs` and a
 | `read_session(path)` | Yes | Native format → `CanonicalSession` |
 | `write_session(session, opts)` | Yes | `CanonicalSession` → native format via `pipeline::atomic_write`, returning paths, new ID and resume command |
 | `resume_command(id)` | Yes | The exact command a user should run |
+| `capabilities()` | No | Whether casr can read and write sessions, whether the resume command opens the session itself, and a note for users. Everything works by default |
+| `check_target()` | No | Refuse to be a target at the moment, for example because a program is missing. Asked before the source is read, in dry runs too. Refuses by default if `capabilities().write` is `false` |
+| `check_session(session)` | No | Refuse one session, for example because its folder doesn't exist. Asked in dry runs too. Takes every session by default |
 | `list_sessions()` | No | Enumerate sessions when several live in one file or database, or when a file isn't named after its session's ID. Return the IDs that `owns_session` accepts, since casr completes the start of an ID from this list |
 | `translate_harness_records(session, target)` | No | Rewrite this tool's own harness records for another tool (no change by default) |
 | `render_harness_context(context)` | No | Render another tool's `HarnessContext` natively (plain text by default) |
@@ -1381,7 +1390,7 @@ The writer and reader disagree. casr has already removed the written files and r
 casr resume cod <id> --trace 2> casr-trace.log
 ```
 
-### `Antigravity (agy) is read/resume-only`
+### `Antigravity CLI cannot be a target`
 
 casr can't create Antigravity conversations. Convert from `agy` to another tool instead, for example with `casr resume cc <agy-uuid> --source agy`.
 
@@ -1414,7 +1423,7 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 | Antigravity CLI | Read only, so it can't be a target |
 | OpenCode | As a target it needs OpenCode 2 on `PATH` and a workspace folder that exists. The import command is marked experimental in OpenCode, and casr was tested with 2.6.6 |
 | ChatGPT | Only unencrypted v1 desktop conversations, and the default location is macOS only |
-| Resume commands | Cursor and Cline can only be opened, not resumed by ID. Amp is resumed by referencing the thread in a new prompt |
+| Resume commands | For 8 of the 16 targets, the command doesn't open the converted session itself. See "Resume by ID" in [Supported Providers](#supported-providers) |
 | Codex thread index | Needs an existing `~/.codex/state_*.sqlite` with a schema casr can fill. Otherwise `codex resume <id>` may not find the session |
 | Claude Code output | Every written entry has `gitBranch: "main"` and `version: "casr"`, whatever the source recorded |
 | Tool side effects | Tool calls are history. The target does not re-run them and doesn't know their results beyond the recorded (possibly trimmed) output |

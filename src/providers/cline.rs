@@ -24,7 +24,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
     flatten_text, normalize_role, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// VS Code Marketplace extension identifier.
 const CLINE_EXTENSION_ID: &str = "saoudrizwan.claude-dev";
@@ -715,6 +715,12 @@ impl Provider for Cline {
     fn resume_command(&self, _session_id: &str) -> String {
         // Cline has no CLI resume flag. Best effort: open the workspace in VS Code.
         "code .".to_string()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::without_resume_by_id(
+            "The resume command opens VS Code, where the task is in Cline's history",
+        )
     }
 
     fn stores_tool_blocks(&self) -> bool {

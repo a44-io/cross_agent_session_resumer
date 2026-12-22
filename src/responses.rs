@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use crate::error::Candidate;
+use crate::providers::ProviderCapabilities;
 
 /// Current schema version for all JSON envelopes and per-record outputs.
 ///
@@ -116,6 +117,7 @@ pub struct ProviderInfo {
     pub installed: bool,
     pub version: Option<String>,
     pub evidence: Vec<String>,
+    pub capabilities: ProviderCapabilities,
 }
 
 // ---------------------------------------------------------------------------
@@ -331,6 +333,7 @@ mod tests {
             installed: true,
             version: Some("1.0".to_string()),
             evidence: vec!["found binary".to_string()],
+            capabilities: ProviderCapabilities::without_resume_by_id("Only opens the tool"),
         };
         let json = serde_json::to_value(&pi).unwrap();
         assert_eq!(json["name"], "Claude Code");
@@ -339,6 +342,12 @@ mod tests {
         assert_eq!(json["installed"], true);
         assert_eq!(json["version"], "1.0");
         assert_eq!(json["evidence"][0], "found binary");
+        assert_eq!(
+            json["capabilities"],
+            serde_json::json!({
+                "read": true, "write": true, "resume_by_id": false, "notes": "Only opens the tool"
+            })
+        );
     }
 
     // -----------------------------------------------------------------------

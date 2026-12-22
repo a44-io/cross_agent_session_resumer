@@ -39,7 +39,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, flatten_content, normalize_role,
     parse_timestamp, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// Cursor AI provider implementation.
 pub struct Cursor;
@@ -647,6 +647,12 @@ impl Provider for Cursor {
         // Cursor has no session-specific resume mechanism.
         // Best we can do is open Cursor.
         "cursor .".to_string()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::without_resume_by_id(
+            "The resume command opens Cursor, which has no way to open a chat by its ID",
+        )
     }
 
     fn rollback_write(&self, written: &WrittenSession) -> Result<(), CasrError> {

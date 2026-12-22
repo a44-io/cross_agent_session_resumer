@@ -41,7 +41,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, effective_workspace,
     flatten_content, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession, env_path};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession, env_path};
 use import::{ImportDocument, OpenCodeCli};
 
 /// OpenCode provider implementation.
@@ -1336,6 +1336,37 @@ impl Provider for OpenCode {
         }
     }
 
+    fn capabilities(&self) -> ProviderCapabilities {
+        if Self::legacy_target().is_some() {
+            return ProviderCapabilities::without_resume_by_id(
+                "casr's override names a database of the archived Go version of OpenCode, which \
+                 cannot open a session by its ID",
+            );
+        }
+        ProviderCapabilities {
+            notes: Some("Needs OpenCode 2 on PATH and a workspace folder that exists"),
+            ..ProviderCapabilities::FULL
+        }
+    }
+
+    fn check_target(&self) -> Result<(), CasrError> {
+        if Self::legacy_target().is_some() {
+            return Ok(());
+        }
+        let roots = DbSearchRoots::from_env();
+        Self::import_cli(&roots)?;
+        Self::check_import_target(&roots).map_err(|detail| Self::import_error(&roots, detail))
+    }
+
+    fn check_session(&self, session: &CanonicalSession) -> Result<(), CasrError> {
+        if Self::legacy_target().is_some() {
+            return Ok(());
+        }
+        Self::import_directory(session)
+            .map(drop)
+            .map_err(|detail| Self::import_error(&DbSearchRoots::from_env(), detail))
+    }
+
     fn stores_tool_blocks(&self) -> bool {
         true
     }
@@ -1377,37 +1408,52 @@ impl OpenCode {
         (!is_same).then_some(db)
     }
 
+    /// The program that imports sessions.
+    fn import_cli(roots: &DbSearchRoots) -> Result<OpenCodeCli, CasrError> {
+        OpenCodeCli::find(roots.override_db.clone()).ok_or_else(|| CasrError::ProviderUnavailable {
+            provider: "opencode".to_string(),
+            reason: "`opencode` is not on PATH. casr adds sessions through OpenCode's own \
+                     `opencode session import`, so OpenCode 2 has to be installed"
+                .to_string(),
+            evidence: Vec::new(),
+        })
+    }
+
+    /// The folder to import a session for.
+    fn import_directory(session: &CanonicalSession) -> Result<PathBuf, String> {
+        let workspace = effective_workspace(session);
+        workspace.canonicalize().map_err(|_| {
+            format!(
+                "OpenCode only takes sessions for folders that exist, and {} does not. Create \
+                 it, or name another folder with --workspace",
+                workspace.display()
+            )
+        })
+    }
+
+    /// The error for an import that is refused or fails.
+    fn import_error(roots: &DbSearchRoots, detail: String) -> CasrError {
+        let target_db = roots.override_db.clone();
+        CasrError::SessionWriteError {
+            path: target_db
+                .or_else(|| roots.opencodes_own_db())
+                .unwrap_or_default(),
+            provider: "opencode".to_string(),
+            detail,
+        }
+    }
+
     /// Hand a session to OpenCode's own import and find out where it went.
     fn import_session(session: &CanonicalSession) -> anyhow::Result<WrittenSession> {
         let roots = DbSearchRoots::from_env();
         let override_db = roots.override_db.clone();
-        let Some(cli) = OpenCodeCli::find(override_db.clone()) else {
-            return Err(CasrError::ProviderUnavailable {
-                provider: "opencode".to_string(),
-                reason: "`opencode` is not on PATH. casr adds sessions through OpenCode's own \
-                         `opencode session import`, so OpenCode 2 has to be installed"
-                    .to_string(),
-                evidence: Vec::new(),
-            }
-            .into());
-        };
-        let target_db = override_db.clone().or_else(|| roots.opencodes_own_db());
-        let error = |detail: String| CasrError::SessionWriteError {
-            path: target_db.clone().unwrap_or_default(),
-            provider: "opencode".to_string(),
-            detail,
-        };
+        let error = |detail: String| Self::import_error(&roots, detail);
 
+        // `write_session` is public, so it can't count on the pipeline to have
+        // asked `check_target` and `check_session`.
+        let cli = Self::import_cli(&roots)?;
         Self::check_import_target(&roots).map_err(error)?;
-        let workspace = effective_workspace(session);
-        let Ok(directory) = workspace.canonicalize() else {
-            return Err(error(format!(
-                "OpenCode only takes sessions for folders that exist, and {} does not. Create \
-                 it, or name another folder with --workspace",
-                workspace.display()
-            ))
-            .into());
-        };
+        let directory = Self::import_directory(session).map_err(error)?;
         // OpenCode creates the database, but not its folder.
         if let Some(folder) = override_db.as_deref().and_then(Path::parent) {
             std::fs::create_dir_all(folder)

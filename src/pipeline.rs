@@ -378,6 +378,20 @@ but resume may fail until the CLI is installed.",
         );
         all_warnings.extend(resolved.completion_warning(session_id));
 
+        // 2b. Ask the target whether it can take a session, before any work
+        // and in dry runs too. A session it already has needs no writing.
+        let same_provider = resolved.provider.slug() == target_provider.slug();
+        let needs_write = !same_provider || opts.enrich;
+        if needs_write {
+            let check = target_provider.check_target();
+            debug!(
+                target = target_provider.name(),
+                refused = check.as_ref().err().map(ToString::to_string),
+                "asked the target whether it can take a session"
+            );
+            check?;
+        }
+
         // 3. Read source session into canonical IR.
         let mut canonical = resolved.provider.read_session(&resolved.path)?;
         debug!(
@@ -440,7 +454,6 @@ session unless your cwd matches the written workspace."
         // (Claude Code: `!` command caveats, `<system-reminder>`s, skill
         // bodies, slash-command echoes). Replayed verbatim, the target shows
         // them as things the user typed. Same-provider conversions keep them.
-        let same_provider = resolved.provider.slug() == target_provider.slug();
         if !same_provider {
             resolved
                 .provider
@@ -450,7 +463,7 @@ session unless your cwd matches the written workspace."
         // 3d. Give tool results the place the target expects them in. A
         // provider can have several formats (OpenCode), so this also goes for
         // an enriched copy within one.
-        if !same_provider || opts.enrich {
+        if needs_write {
             if target_provider.keeps_results_with_calls() {
                 let joined = join_tool_results(&mut canonical);
                 debug!(joined, "moved tool results to their calls");
@@ -475,6 +488,10 @@ session unless your cwd matches the written workspace."
 
         for note in &validation.info {
             debug!(note, "validation info");
+        }
+
+        if needs_write {
+            target_provider.check_session(&canonical)?;
         }
 
         // 5. Optional synthetic context enrichment.
@@ -505,7 +522,7 @@ session unless your cwd matches the written workspace."
         }
 
         // 7. Same-provider short-circuit.
-        if !opts.enrich && same_provider {
+        if !needs_write {
             info!("source and target provider are the same — skipping write and verify");
             all_warnings.push(
                 "Source and target provider are the same. Skipping conversion write.".to_string(),

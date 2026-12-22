@@ -36,7 +36,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, normalize_role,
     parse_timestamp, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// Marks an entry casr wrote as part of the message before it. OpenClaw has one
 /// entry for each tool result, and other tools can have several in a message.
@@ -533,6 +533,13 @@ impl Provider for OpenClaw {
 
     fn resume_command(&self, session_id: &str) -> String {
         format!("openclaw --resume {session_id}")
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::without_resume_by_id(
+            "casr writes the session files of older versions. Current ones use a database and \
+             have no --resume",
+        )
     }
 
     fn stores_tool_blocks(&self) -> bool {

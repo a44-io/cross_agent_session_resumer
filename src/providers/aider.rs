@@ -35,7 +35,7 @@ use crate::error::CasrError;
 use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// Aider provider implementation.
 pub struct Aider;
@@ -545,6 +545,12 @@ impl Provider for Aider {
 
     fn resume_command(&self, _session_id: &str) -> String {
         "aider --restore-chat-history".to_string()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::without_resume_by_id(
+            "The resume command loads the whole chat history file, not one session",
+        )
     }
 
     fn storable_text(&self, text: &str) -> Option<String> {

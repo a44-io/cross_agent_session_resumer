@@ -2063,6 +2063,61 @@ fn cli_converting_twice_mints_two_ids_and_keeps_the_source_id_unique() {
     assert_eq!(info["provider"], "claude-code");
 }
 
+#[test]
+fn cli_help_lists_the_targets_casr_can_write_to() {
+    let tmp = TempDir::new().unwrap();
+    let output = casr_cmd(&tmp)
+        .args(["resume", "--help"])
+        .output()
+        .expect("help should run");
+    let context = format!("casr resume --help: {output:#?}");
+    let help = String::from_utf8_lossy(&output.stdout);
+    let (_, list) = help.split_once("Target provider alias (").expect(&context);
+    let (list, _) = list.split_once(')').expect(&context);
+    // The list can go over several lines.
+    let mut listed: Vec<&str> = list.split(',').map(str::trim).collect();
+    let mut expected = WRITABLE_TARGETS.to_vec();
+    listed.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(listed, expected, "{context}");
+}
+
+/// A dry run has to say what the real run would.
+#[test]
+fn cli_antigravity_is_refused_as_a_target_before_the_source_is_read() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("claude/projects/-work");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("broken-session.jsonl"), "not a session\n").unwrap();
+    // It can't be converted for anyone.
+    casr_cmd(&tmp)
+        .args(["resume", "cod", "broken-session", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be a target").not());
+
+    let refused = [
+        &["resume", "agy", "broken-session", "--dry-run"][..],
+        &["resume", "agy", "broken-session"],
+        &["-agy", "broken-session", "--source", "cc"],
+    ]
+    .map(|args| casr_json_error(&tmp, args));
+    for error in &refused {
+        assert_eq!(error["error_type"], "TargetNotWritable", "{error:#}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.starts_with("Antigravity CLI cannot be a target: "));
+        assert_eq!(error, &refused[0]);
+    }
+
+    // Resuming one of its own sessions takes no writing.
+    const ID: &str = "7a910000-0000-4000-8000-000000000001";
+    setup_agy_fixtures(&tmp);
+    let own = casr_json(&tmp, &["resume", "agy", ID]);
+    assert_eq!(own["written_paths"], json!([]));
+    let command = own["resume_command"].as_str().unwrap();
+    assert!(command.starts_with(&format!("agy --conversation {ID}")));
+}
+
 /// Copy the Antigravity fixtures into the sandbox. Returns the folder with the
 /// conversation databases.
 fn setup_agy_fixtures(tmp: &TempDir) -> PathBuf {

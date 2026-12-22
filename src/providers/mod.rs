@@ -60,6 +60,41 @@ pub struct WrittenSession {
     pub warnings: Vec<String>,
 }
 
+/// What casr can do with a provider's sessions, for users and tools that have
+/// to choose a target. `casr providers --json` shows it as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ProviderCapabilities {
+    /// casr can read the sessions, so the provider can be a source.
+    pub read: bool,
+    /// casr can write sessions, so the provider can be a target.
+    pub write: bool,
+    /// The resume command opens the session itself, and not only the tool.
+    pub resume_by_id: bool,
+    /// What to know before choosing this provider as a target. Always there if
+    /// `write` or `resume_by_id` is `false`.
+    pub notes: Option<&'static str>,
+}
+
+impl ProviderCapabilities {
+    /// Everything works.
+    pub const FULL: Self = Self {
+        read: true,
+        write: true,
+        resume_by_id: true,
+        notes: None,
+    };
+
+    /// casr writes sessions, but the resume command doesn't open them.
+    #[must_use]
+    pub const fn without_resume_by_id(notes: &'static str) -> Self {
+        Self {
+            resume_by_id: false,
+            notes: Some(notes),
+            ..Self::FULL
+        }
+    }
+}
+
 /// The core abstraction each provider implements.
 ///
 /// Object-safe so we can store `Box<dyn Provider>` in the registry.
@@ -94,6 +129,38 @@ pub trait Provider: Send + Sync {
 
     /// Build the shell command to resume a session with this provider.
     fn resume_command(&self, session_id: &str) -> String;
+
+    /// What casr can do with this provider's sessions. The default is
+    /// everything. `casr providers` and the help text ask every provider, so
+    /// this has to be cheap.
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::FULL
+    }
+
+    /// Say why no session can be converted for this provider at the moment, if
+    /// there is a reason. The pipeline asks before it reads the source, in dry
+    /// runs too, so whatever [`Provider::write_session`] would refuse belongs
+    /// here. The default refuses if casr can't write for this provider.
+    fn check_target(&self) -> Result<(), CasrError> {
+        let capabilities = self.capabilities();
+        if capabilities.write {
+            return Ok(());
+        }
+        Err(CasrError::TargetNotWritable {
+            provider: self.name().to_string(),
+            reason: capabilities
+                .notes
+                .unwrap_or("casr cannot write its sessions")
+                .to_string(),
+        })
+    }
+
+    /// Say why `session` in particular can't be converted for this provider,
+    /// if there is a reason. The pipeline asks before it writes, and in dry
+    /// runs too. The default takes every session.
+    fn check_session(&self, _session: &CanonicalSession) -> Result<(), CasrError> {
+        Ok(())
+    }
 
     /// Whether this provider writes tool calls and results in a form of their
     /// own, and reads them back apart from the text. The pipeline describes

@@ -31,7 +31,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
     normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession, env_path};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession, env_path};
 
 /// Gemini CLI provider implementation.
 pub struct Gemini;
@@ -484,6 +484,16 @@ impl Provider for Gemini {
 
     fn resume_command(&self, session_id: &str) -> String {
         format!("gemini --resume {session_id}")
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            notes: Some(
+                "Current versions of Gemini CLI only find the session if they have not been used \
+                 in its folder before",
+            ),
+            ..ProviderCapabilities::FULL
+        }
     }
 
     fn stores_tool_blocks(&self) -> bool {

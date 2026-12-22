@@ -29,7 +29,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, flatten_content, normalize_role,
     parse_timestamp, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// ClawdBot provider implementation.
 pub struct ClawdBot;
@@ -294,6 +294,12 @@ impl Provider for ClawdBot {
 
     fn resume_command(&self, session_id: &str) -> String {
         format!("clawdbot --resume {session_id}")
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::without_resume_by_id(
+            "ClawdBot is now called OpenClaw, whose program has another name and no --resume",
+        )
     }
 }
 

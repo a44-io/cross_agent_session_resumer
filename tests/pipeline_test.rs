@@ -26,7 +26,7 @@ use casr::{
     providers::cursor::Cursor,
     providers::gemini::Gemini,
     providers::opencode::OpenCode,
-    providers::{Provider, WriteOptions, WrittenSession},
+    providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession},
 };
 
 #[derive(Clone)]
@@ -50,6 +50,9 @@ struct MockState {
     write_outcome: Option<WriteOutcome>,
     write_calls: usize,
     last_written: Option<CanonicalSession>,
+    read_only: bool,
+    /// The only workspace it takes sessions for.
+    only_workspace: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -209,6 +212,27 @@ impl Provider for MockProvider {
 
     fn resume_command(&self, session_id: &str) -> String {
         format!("{} --resume {session_id}", self.alias)
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            write: !self.state.lock().expect("mock state lock").read_only,
+            ..ProviderCapabilities::FULL
+        }
+    }
+
+    fn check_session(&self, session: &CanonicalSession) -> Result<(), CasrError> {
+        let only = self.state.lock().expect("mock state lock");
+        match &only.only_workspace {
+            Some(only) if session.workspace.as_ref() != Some(only) => {
+                Err(CasrError::ProviderUnavailable {
+                    provider: self.slug.clone(),
+                    reason: "wrong workspace".to_string(),
+                    evidence: Vec::new(),
+                })
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -522,6 +546,56 @@ fn pipeline_same_provider_short_circuit_skips_write() {
         .expect("same-provider should still return resume metadata");
     assert_eq!(written.paths.len(), 0);
     assert_eq!(written.session_id, "sid-same");
+}
+
+#[test]
+fn pipeline_asks_the_target_first_in_dry_and_real_runs() {
+    let src = MockProvider::new("Source", "src", "src", vec![PathBuf::from("/tmp/src-root")]);
+    let tgt = MockProvider::new("Target", "tgt", "tgt", vec![PathBuf::from("/tmp/tgt-root")]);
+    src.set_owned_session("unreadable", "/tmp/src-root/unreadable.json");
+    src.set_read_error("/tmp/src-root/unreadable.json", "the source was read");
+    for provider in [&src, &tgt] {
+        provider.set_owned_session("sid", format!("/tmp/{}-root/sid.json", provider.slug));
+        provider.set_read_session(
+            format!("/tmp/{}-root/sid.json", provider.slug),
+            valid_session_with_id("sid"),
+        );
+    }
+    let pipeline = ConversionPipeline {
+        registry: ProviderRegistry::new(vec![Box::new(src.clone()), Box::new(tgt.clone())]),
+    };
+    let convert = |id: &str, dry_run, source: &str, enrich| {
+        let opts = ConvertOptions {
+            enrich,
+            ..options(dry_run, Some(source.to_string()))
+        };
+        pipeline.convert("tgt", id, opts)
+    };
+
+    tgt.state.lock().unwrap().read_only = true;
+    for dry_run in [true, false] {
+        for (id, source, enrich) in [("unreadable", "src", false), ("sid", "tgt", true)] {
+            let error = convert(id, dry_run, source, enrich).expect_err("read only");
+            assert!(
+                matches!(
+                    error.downcast_ref(),
+                    Some(CasrError::TargetNotWritable { provider, .. }) if provider == "Target"
+                ),
+                "{id}, dry run {dry_run}: {error:?}"
+            );
+        }
+        convert("sid", dry_run, "tgt", false).expect("its own session needs no writing");
+    }
+
+    // A refusal that depends on the session.
+    tgt.state.lock().unwrap().read_only = false;
+    tgt.state.lock().unwrap().only_workspace = Some(PathBuf::from("/other"));
+    for dry_run in [true, false] {
+        let error = convert("sid", dry_run, "src", false).expect_err("wrong workspace");
+        assert!(error.to_string().contains("wrong workspace"), "{error:?}");
+        convert("sid", dry_run, "tgt", false).expect("its own session needs no writing");
+    }
+    assert_eq!(tgt.write_calls(), 0);
 }
 
 #[test]

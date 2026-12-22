@@ -64,7 +64,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, parse_timestamp,
     reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// The one model `agy` is allowed to run on. Mirrors the shell-side single
 /// source of truth in
@@ -444,16 +444,22 @@ impl Provider for Antigravity {
         // owned by the `agy` runtime (the `steps`/`trajectory_meta` SQLite blobs
         // plus the sibling `brain/<uuid>/` working tree). There is no supported
         // way to synthesize a *resumable* conversation from foreign session
-        // history, so we refuse rather than write an un-resumable stub.
-        Err(anyhow::anyhow!(
-            "Antigravity (agy) is read/resume-only: casr cannot create a resumable \
-             agy conversation from another provider's history. Use agy as a conversion \
-             SOURCE (e.g. `casr resume cc <agy-uuid> --source agy`), not a target."
-        ))
+        // history, so we refuse rather than write an un-resumable stub. The
+        // pipeline doesn't get here, since it asks `check_target` first.
+        self.check_target()?;
+        anyhow::bail!("casr has no writer for Antigravity")
     }
 
     fn resume_command(&self, session_id: &str) -> String {
         format!("agy --conversation {session_id} --model \"{AGY_REQUIRED_MODEL}\"")
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            write: false,
+            notes: Some("casr can read its sessions, but not create one that agy can resume"),
+            ..ProviderCapabilities::FULL
+        }
     }
 
     /// `SYSTEM` steps tell the model something the user didn't type: messages
@@ -1631,7 +1637,10 @@ mod tests {
         let err = p
             .write_session(&session, &opts)
             .expect_err("agy must refuse writes");
-        assert!(err.to_string().contains("read/resume-only"));
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(crate::error::CasrError::TargetNotWritable { .. })
+        ));
     }
 
     // -----------------------------------------------------------------------

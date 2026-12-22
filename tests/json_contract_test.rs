@@ -228,7 +228,15 @@ fn assert_provider_object(obj: &serde_json::Value, idx: usize) {
     let ctx = format!("providers[{idx}]");
     assert_exact_keys(
         obj,
-        &["name", "slug", "alias", "installed", "version", "evidence"],
+        &[
+            "name",
+            "slug",
+            "alias",
+            "installed",
+            "version",
+            "evidence",
+            "capabilities",
+        ],
         &ctx,
     );
     assert_string(&obj["name"], "name", &ctx);
@@ -242,6 +250,44 @@ fn assert_provider_object(obj: &serde_json::Value, idx: usize) {
     for (i, ev) in obj["evidence"].as_array().unwrap().iter().enumerate() {
         assert!(ev.is_string(), "{ctx}: evidence[{i}] should be a string");
     }
+
+    let capabilities = &obj["capabilities"];
+    let flags = ["read", "write", "resume_by_id"];
+    assert_exact_keys(capabilities, &[&flags[..], &["notes"]].concat(), &ctx);
+    for flag in flags {
+        assert_bool(&capabilities[flag], flag, &ctx);
+    }
+    assert_string_or_null(&capabilities["notes"], "notes", &ctx);
+}
+
+#[test]
+fn contract_providers_antigravity_entry() {
+    let tmp = TempDir::new().unwrap();
+    let output = casr_cmd(&tmp)
+        .args(["--json", "providers"])
+        .env("PATH", tmp.path())
+        .output()
+        .expect("providers should run");
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut entries = parsed.as_array().unwrap().iter();
+    let entry = entries.find(|p| p["alias"] == "agy").expect("agy");
+    assert_eq!(
+        *entry,
+        serde_json::json!({
+            "name": "Antigravity CLI",
+            "slug": "antigravity",
+            "alias": "agy",
+            "installed": false,
+            "version": null,
+            "evidence": [],
+            "capabilities": {
+                "read": true,
+                "write": false,
+                "resume_by_id": true,
+                "notes": "casr can read its sessions, but not create one that agy can resume",
+            },
+        })
+    );
 }
 
 #[test]
@@ -997,6 +1043,7 @@ fn contract_error_json_known_error_types() {
         "AmbiguousSessionId",
         "UnknownProviderAlias",
         "ProviderUnavailable",
+        "TargetNotWritable",
         "SessionReadError",
         "SessionWriteError",
         "SessionConflict",

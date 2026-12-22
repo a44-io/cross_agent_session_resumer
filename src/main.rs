@@ -57,7 +57,7 @@ struct Cli {
 enum Command {
     /// Convert and resume a session from another provider.
     Resume {
-        /// Target provider alias (cc, cod, gmi, agy, cur, cln, aid, amp, opc, gpt).
+        #[arg(help = target_help())]
         target: String,
         /// Session ID to convert, or at least its first 8 characters.
         session_id: String,
@@ -268,6 +268,19 @@ fn rewrite_shorthand_resume_args(args: Vec<OsString>) -> Vec<OsString> {
     rewritten
 }
 
+/// The help text for `<TARGET>`, with the alias of every provider casr can
+/// write to.
+fn target_help() -> String {
+    let registry = ProviderRegistry::default_registry();
+    let mut targets = registry.all_providers();
+    targets.retain(|provider| provider.capabilities().write);
+    let aliases: Vec<&str> = targets
+        .iter()
+        .map(|provider| provider.cli_alias())
+        .collect();
+    format!("Target provider alias ({})", aliases.join(", "))
+}
+
 fn main() -> ExitCode {
     let argv = rewrite_shorthand_resume_args(std::env::args_os().collect());
     let cli = Cli::parse_from(argv);
@@ -353,6 +366,7 @@ fn error_type_name(e: &anyhow::Error) -> &'static str {
             casr::error::CasrError::AmbiguousSessionId { .. } => "AmbiguousSessionId",
             casr::error::CasrError::UnknownProviderAlias { .. } => "UnknownProviderAlias",
             casr::error::CasrError::ProviderUnavailable { .. } => "ProviderUnavailable",
+            casr::error::CasrError::TargetNotWritable { .. } => "TargetNotWritable",
             casr::error::CasrError::SessionReadError { .. } => "SessionReadError",
             casr::error::CasrError::SessionWriteError { .. } => "SessionWriteError",
             casr::error::CasrError::SessionConflict { .. } => "SessionConflict",
@@ -1688,6 +1702,7 @@ fn cmd_providers(json_mode: bool) -> anyhow::Result<()> {
                 installed: det.installed,
                 version: det.version.clone(),
                 evidence: det.evidence.clone(),
+                capabilities: p.capabilities(),
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&providers)?);
@@ -1699,8 +1714,13 @@ fn cmd_providers(json_mode: bool) -> anyhow::Result<()> {
             } else {
                 "✗".red().bold().to_string()
             };
+            let limit = if provider.capabilities().write {
+                ""
+            } else {
+                " (read only)"
+            };
             println!(
-                "  {status} {} ({}) — alias: {}",
+                "  {status} {} ({}) — alias: {}{limit}",
                 provider.name(),
                 provider.slug(),
                 provider.cli_alias().cyan()

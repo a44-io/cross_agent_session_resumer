@@ -356,10 +356,12 @@ fn a_missing_opencode_is_reported() {
     let sandbox = Sandbox::new();
     let empty = sandbox.path("home");
     let sandbox = sandbox.with("PATH", empty);
-    let run = sandbox.convert("cc_simple", &[]);
-    assert_eq!(run.code, Some(1));
-    assert!(run.stderr.contains("ProviderUnavailable"));
-    assert!(run.stderr.contains("`opencode` is not on PATH"));
+    for flags in [&[][..], &["--dry-run"]] {
+        let run = sandbox.convert("cc_simple", flags);
+        assert_eq!(run.code, Some(1));
+        assert!(run.stderr.contains("ProviderUnavailable"));
+        assert!(run.stderr.contains("`opencode` is not on PATH"));
+    }
     assert!(!sandbox.own_db().exists());
     sandbox.assert_no_leftovers();
 }
@@ -368,10 +370,13 @@ fn a_missing_opencode_is_reported() {
 fn a_folder_that_does_not_exist_is_reported() {
     let sandbox = Sandbox::new();
     let id = sandbox.claude_session("cc_simple");
-    let run = sandbox.casr(&["--json", "resume", "opc", &id]);
-    assert_eq!(run.code, Some(1));
-    assert!(run.stderr.contains("/data/projects/myapp does not"));
-    assert!(run.stderr.contains("--workspace"));
+    for flags in [&[][..], &["--dry-run"]] {
+        let run = sandbox.casr(&[&["--json", "resume", "opc", &id], flags].concat());
+        assert_eq!(run.code, Some(1));
+        assert!(run.stderr.contains("SessionWriteError"));
+        assert!(run.stderr.contains("/data/projects/myapp does not"));
+        assert!(run.stderr.contains("--workspace"));
+    }
     assert_eq!(sandbox.opencode_log(), "");
     sandbox.assert_no_leftovers();
 }
@@ -400,9 +405,12 @@ fn databases_an_import_would_change_are_left_alone() {
         let before = fs::read(&db).unwrap();
 
         let sandbox = sandbox.with("OPENCODE_DB_PATH", &db);
-        let run = sandbox.convert("cc_simple", &[]);
-        assert_eq!(run.code, Some(1), "{reason}");
-        assert!(run.stderr.contains(reason), "{reason}");
+        for flags in [&[][..], &["--dry-run"]] {
+            let run = sandbox.convert("cc_simple", flags);
+            assert_eq!(run.code, Some(1), "{reason}");
+            assert!(run.stderr.contains("SessionWriteError"), "{reason}");
+            assert!(run.stderr.contains(reason), "{reason}");
+        }
         assert_eq!(sandbox.opencode_log(), "", "{reason}");
         assert!(fs::read(&db).unwrap() == before, "{reason}: file changed");
         sandbox.assert_no_leftovers();
@@ -419,6 +427,12 @@ fn a_legacy_database_is_written_when_the_override_names_it() {
     let db = sandbox.path("home/legacy.db");
     fake_opencode::create_legacy_db(&db);
     let sandbox = sandbox.with("OPENCODE_DB_PATH", &db);
+
+    let providers = sandbox.json(&["providers"]);
+    let mut providers = providers.as_array().unwrap().iter();
+    let entry = providers.find(|p| p["slug"] == "opencode").unwrap();
+    assert_eq!(entry["capabilities"]["write"], true);
+    assert_eq!(entry["capabilities"]["resume_by_id"], false);
 
     let run = sandbox.convert("cc_simple", &[]);
     assert_eq!(run.code, Some(0));

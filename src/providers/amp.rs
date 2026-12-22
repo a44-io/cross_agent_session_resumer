@@ -30,7 +30,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
     flatten_text, normalize_role, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// VS Code Marketplace extension identifier.
 const AMP_EXTENSION_ID: &str = "sourcegraph.amp";
@@ -696,6 +696,13 @@ impl Provider for Amp {
         // Amp doesn't have a stable "resume exact local thread file" CLI contract.
         // The most portable action is to reference the thread by ID in a new prompt.
         format!("amp threads continue --execute \"Continue from @{session_id}\"")
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::without_resume_by_id(
+            "The resume command refers to the thread in a new prompt. casr writes the thread to a \
+             local file only, and Amp also keeps threads on its server",
+        )
     }
 
     fn stores_tool_blocks(&self) -> bool {

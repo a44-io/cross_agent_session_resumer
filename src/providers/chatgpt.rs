@@ -34,7 +34,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, flatten_content, normalize_role,
     parse_timestamp, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// Marks a system message that casr wrote, in the `metadata` of the message.
 const CASR_FIELD: &str = "casr";
@@ -521,6 +521,13 @@ impl Provider for ChatGpt {
 
     fn resume_command(&self, session_id: &str) -> String {
         format!("open \"https://chatgpt.com/c/{session_id}\"")
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::without_resume_by_id(
+            "casr writes the unencrypted files of the macOS app. The resume command opens \
+             chatgpt.com, which doesn't have them",
+        )
     }
 }
 

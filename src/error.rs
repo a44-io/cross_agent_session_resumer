@@ -121,6 +121,10 @@ pub enum CasrError {
         evidence: Vec<String>,
     },
 
+    /// casr cannot write sessions for this provider, on any machine.
+    #[error("{provider} cannot be a target: {reason}. Choose another one, see 'casr providers'.")]
+    TargetNotWritable { provider: String, reason: String },
+
     /// Failed to parse a session from its native format.
     #[error("Failed to read {provider} session at {}: {detail}", path.display())]
     SessionReadError {
@@ -279,6 +283,19 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("gemini"));
         assert!(msg.contains("binary not found"));
+    }
+
+    #[test]
+    fn target_not_writable_display() {
+        let err = CasrError::TargetNotWritable {
+            provider: "Antigravity CLI".to_string(),
+            reason: "casr can only read its sessions".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "Antigravity CLI cannot be a target: casr can only read its sessions. \
+             Choose another one, see 'casr providers'."
+        );
     }
 
     #[test]

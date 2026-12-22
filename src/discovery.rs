@@ -908,6 +908,25 @@ mod tests {
     use std::io::Write as _;
     use std::path::PathBuf;
 
+    #[test]
+    fn capabilities_fit_the_resume_commands() {
+        let registry = ProviderRegistry::default_registry();
+        for provider in registry.all_providers() {
+            let slug = provider.slug();
+            let capabilities = provider.capabilities();
+            assert!(capabilities.read, "{slug}");
+            assert_eq!(capabilities.write, slug != "antigravity", "{slug}");
+            if capabilities.resume_by_id {
+                // OpenCode only knows ids that start like this.
+                let command = provider.resume_command("ses_1234");
+                assert!(command.contains("ses_1234"), "{slug}: {command}");
+            }
+            if !capabilities.write || !capabilities.resume_by_id {
+                assert!(capabilities.notes.is_some(), "{slug} has to say why");
+            }
+        }
+    }
+
     fn msg(idx: usize, role: MessageRole) -> CanonicalMessage {
         CanonicalMessage {
             idx,

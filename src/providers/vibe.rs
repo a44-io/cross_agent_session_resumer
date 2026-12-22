@@ -27,7 +27,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, flatten_content, normalize_role,
     parse_timestamp, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// Vibe provider implementation.
 pub struct Vibe;
@@ -337,6 +337,12 @@ impl Provider for Vibe {
 
     fn resume_command(&self, session_id: &str) -> String {
         format!("vibe --resume {session_id}")
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::without_resume_by_id(
+            "Current versions of Vibe name session folders differently and don't find the session",
+        )
     }
 }
 
