@@ -225,11 +225,7 @@ impl Provider for ClawdBot {
         session: &CanonicalSession,
         opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        let session_id = if session.session_id.is_empty() {
-            format!("casr-{}", jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S"))
-        } else {
-            session.session_id.clone()
-        };
+        let session_id = uuid::Uuid::new_v4().to_string();
 
         let target_dir = Self::home_dir();
         let target_path = target_dir.join(format!("{session_id}.jsonl"));

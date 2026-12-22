@@ -137,6 +137,128 @@ fn tool_call_session() -> CanonicalSession {
 }
 
 // ===========================================================================
+// Session ids (all providers)
+// ===========================================================================
+
+/// Point every provider at a folder under `root`. `HOME` and the XDG folders
+/// cover locations that have no override of their own.
+fn sandbox_all_providers(root: &std::path::Path) -> Vec<EnvGuard> {
+    [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "CLAUDE_HOME",
+        "CODEX_HOME",
+        "GEMINI_HOME",
+        "CURSOR_HOME",
+        "CLINE_HOME",
+        "AIDER_HOME",
+        "AMP_HOME",
+        "OPENCODE_HOME",
+        "CHATGPT_HOME",
+        "CLAWDBOT_HOME",
+        "VIBE_HOME",
+        "FACTORY_HOME",
+        "OPENCLAW_HOME",
+        "PI_AGENT_HOME",
+        "KIRO_HOME",
+        "GROK_HOME",
+    ]
+    .into_iter()
+    .map(|key| EnvGuard::set(key, &root.join(key.to_ascii_lowercase())))
+    .collect()
+}
+
+#[test]
+fn every_writer_mints_a_fresh_id() {
+    let _lock = CC_ENV.lock().unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _env = sandbox_all_providers(tmp.path());
+
+    let registry = casr::discovery::ProviderRegistry::default_registry();
+    for provider in registry.all_providers() {
+        let slug = provider.slug();
+        if slug == "antigravity" {
+            continue; // read only
+        }
+
+        // The second id has the shape Pi uses for its own sessions.
+        for source_id in ["src-simple", "2026-01-01T00-00-00_src-simple"] {
+            let mut session = simple_session();
+            session.session_id = source_id.to_string();
+
+            let mut ids = Vec::new();
+            for force in [false, true] {
+                let written = provider
+                    .write_session(&session, &WriteOptions { force })
+                    .unwrap_or_else(|e| panic!("{slug}: write (force={force}) failed: {e:#}"));
+                assert!(
+                    !written.session_id.contains(source_id),
+                    "{slug}: '{}' reuses the source id",
+                    written.session_id
+                );
+                let readback = provider
+                    .read_session(&written.paths[0])
+                    .unwrap_or_else(|e| panic!("{slug}: read back failed: {e:#}"));
+                assert_eq!(
+                    readback.session_id, written.session_id,
+                    "{slug}: the session must carry the id the writer reports"
+                );
+                ids.push(written.session_id);
+            }
+            assert_ne!(ids[0], ids[1], "{slug}: two writes must give two sessions");
+        }
+    }
+}
+
+#[test]
+fn file_writers_name_sessions_by_uuid_and_record_the_source() {
+    let _lock = CC_ENV.lock().unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _env = sandbox_all_providers(tmp.path());
+
+    let session = simple_session();
+    let write = |provider: &dyn Provider| {
+        provider
+            .write_session(&session, &WriteOptions { force: false })
+            .unwrap_or_else(|e| panic!("{}: write failed: {e:#}", provider.slug()))
+    };
+
+    for provider in [&ClawdBot as &dyn Provider, &Vibe, &Factory, &OpenClaw] {
+        let written = write(provider);
+        assert!(
+            uuid::Uuid::parse_str(&written.session_id).is_ok(),
+            "{}: '{}' is not a UUID",
+            provider.slug(),
+            written.session_id
+        );
+        assert!(
+            written.paths[0]
+                .to_string_lossy()
+                .contains(&written.session_id),
+            "{}: the path must carry the id",
+            provider.slug()
+        );
+    }
+
+    let pi = write(&PiAgent);
+    let (_, uuid) = pi.session_id.rsplit_once('_').expect("<timestamp>_<uuid>");
+    assert!(uuid::Uuid::parse_str(uuid).is_ok(), "pi: '{uuid}'");
+
+    // ClawdBot and Vibe files hold only messages, so they have no place for it.
+    for provider in [&Factory as &dyn Provider, &OpenClaw] {
+        let written = write(provider);
+        let content = std::fs::read_to_string(&written.paths[0]).unwrap();
+        let header: serde_json::Value =
+            serde_json::from_str(content.lines().next().unwrap()).unwrap();
+        let slug = provider.slug();
+        assert_eq!(header["id"], written.session_id.as_str(), "{slug}");
+        assert_eq!(header["casr_source_provider"], "test-source", "{slug}");
+        assert_eq!(header["casr_source_session_id"], "src-simple", "{slug}");
+    }
+}
+
+// ===========================================================================
 // Claude Code writer tests
 // ===========================================================================
 

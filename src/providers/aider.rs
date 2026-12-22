@@ -23,6 +23,7 @@
 //! casr uses a virtual path scheme `<history-file>/<session-id>` (like Cursor)
 //! to address individual sessions within a multi-session file.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -483,10 +484,6 @@ impl Provider for Aider {
         session: &CanonicalSession,
         _opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        let now = jiff::Timestamp::now();
-        let target_session_id = now.strftime("%Y-%m-%dT%H-%M-%S").to_string();
-        let now_str = now.strftime("%Y-%m-%d %H:%M:%S").to_string();
-
         // Determine target path.
         let target_dir = if let Some(home) = Self::home_dir() {
             home
@@ -497,12 +494,6 @@ impl Provider for Aider {
         };
 
         let target_path = target_dir.join(".aider.chat.history.md");
-
-        debug!(
-            target_session_id,
-            target_path = %target_path.display(),
-            "writing Aider session"
-        );
 
         // Build the Aider Markdown content.
         let mut output = String::new();
@@ -516,6 +507,29 @@ impl Provider for Aider {
                 output.push('\n');
             }
         }
+
+        // A session's id is its start time in whole seconds, so take the next
+        // second that is free: two conversions in the same second would
+        // otherwise share an id, and only the first could be looked up.
+        let taken: HashSet<String> = Self::split_sessions(&output)
+            .into_iter()
+            .map(|existing| existing.session_id)
+            .collect();
+        let mut started = jiff::Timestamp::now();
+        let target_session_id = loop {
+            let id = started.strftime("%Y-%m-%dT%H-%M-%S").to_string();
+            if id != session.session_id && !taken.contains(&id) {
+                break id;
+            }
+            started += jiff::SignedDuration::from_secs(1);
+        };
+        let now_str = started.strftime("%Y-%m-%d %H:%M:%S").to_string();
+
+        debug!(
+            target_session_id,
+            target_path = %target_path.display(),
+            "writing Aider session"
+        );
 
         output.push_str(&format!("\n# aider chat started at {now_str}\n\n"));
 

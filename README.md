@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Every change serves one goal, which is to convert a Claude Code session into a session Codex can actually use.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -145,6 +145,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 5 | **Context budget** | The budget pinned `messages[0]` as "the task". Any synthetic context placed first (an `--enrich` notice, the folder a moved session started in) would be pinned instead of the real first prompt, which could then be dropped. | The budget pins everything up to and including the first message that is not synthetic, so synthetic context can't push out the real first prompt. |
 | 6 | **Claude Code reader, rewinds and forks** | Every entry was read in file order. Rewinding to an earlier message, or resuming one with `claude --fork-session`, leaves the abandoned branch in the file, so a question asked again appeared twice, each copy followed by its own answer. | The reader follows the `parentUuid` tree and keeps the live branch. Details in [Claude Code](#claude-code) under Provider Format Notes. |
 | 7 | **Codex, paginated history** | The thread was left in Codex's legacy history format. Codex resumed it, but rewinding or editing a prompt failed with `thread/revert only supports paginated threads`. | Once the conversion verifies, casr runs Codex's own `codex migrate-rollouts --thread <id> --apply`, which moves the thread to paginated history and keeps the model-visible history byte for byte. Details in [Paginated history](#paginated-history). |
+| 8 | **Session IDs, other writers** | ClawdBot, Vibe, Factory, OpenClaw, OpenCode and Pi-Agent sessions kept the source session's ID. Converting a session again failed with `SessionConflict`, the source ID then matched several providers, and `--enrich --force` within one provider replaced the source session. | Every writer mints a new ID, and the pipeline rejects a writer that returns the source's. |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -520,7 +521,7 @@ casr resume cc <session-id> --json
 | `<target>` | required | Target provider alias, slug or name (`cc`, `cod`, `gmi`, `cur`, `cln`, `aid`, `amp`, `opc`, `gpt`, `cwb`, `vib`, `fac`, `ocl`, `pi`, `kr`, `grk`). `agy` is accepted, but the write always fails because Antigravity sessions can't be created |
 | `<session-id>` | required | The source session's ID. For Codex this can also be the rollout path relative to `~/.codex/sessions`, such as `2026/02/06/rollout-1` |
 | `--dry-run` | off | Resolve, read, translate and validate, then print the message count and warnings. Writes nothing. The context budget is not applied in a dry run, so the count can be higher than a real run's |
-| `--force` | off | If the target file already exists, rename it to `.bak` (or `.bak.1`, `.bak.2`, …) and write the new one |
+| `--force` | off | If the target file already exists, rename it to `.bak` (or `.bak.1`, `.bak.2`, …) and write the new one. Every conversion gets a new session ID, so this is rarely needed |
 | `--source <alias-or-path>` | auto | Limit the search to one provider, or read a specific session file. See [Session Resolution](#session-resolution) |
 | `--enrich` | off | Prepend two synthetic system messages, a conversion notice and a snapshot of the last 4 messages. Also forces a write for same-provider conversions |
 | `--max-context-tokens <N>` | `200000` | Cap the transferred history at about N tokens (estimated at 4 characters per token). `0` means no cap |
@@ -1077,7 +1078,7 @@ Every writer that produces session files goes through `pipeline::atomic_write` (
 
 If any step fails, the temp file is deleted and the backup is renamed back. Errors name the provider and the path.
 
-Most writers mint a new session ID for every conversion, so conflicts are rare.
+Every writer mints a new session ID for every conversion, so conflicts are rare and the source session is never the file being written. If a writer ever returns the source's ID, the pipeline rolls the write back and fails with `InternalError`.
 
 ---
 
@@ -1126,12 +1127,12 @@ See [How Sessions Are Written for Codex](#how-sessions-are-written-for-codex).
 ### Aider
 
 - **File.** Sessions live in `.aider.chat.history.md`, an append-only Markdown log holding many sessions. `# aider chat started at …` starts a session, `####` lines are user messages, `>` lines are tool output, other text is the assistant.
-- **IDs.** Aider has none, so casr derives one from the session's start time (`YYYY-MM-DDThh-mm-ss`) and addresses it as `<history-file>/<id>`.
+- **IDs.** Aider has none, so casr derives one from the session's start time (`YYYY-MM-DDThh-mm-ss`) and addresses it as `<history-file>/<id>`. If the history already has a session from that second, casr stamps the new one with the next free second.
 - **Writing.** casr appends a new `# aider chat started at …` session to `.aider.chat.history.md` in `AIDER_HOME` if it is set, else in the workspace. The whole file is rewritten atomically and the previous version is kept as `.aider.chat.history.md.bak` (then `.bak.1`, …), whether or not you pass `--force`.
 
 ### Others
 
-The remaining formats are Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`, and numeric IDs), OpenCode (see [Provider notes](#provider-notes)), ChatGPT (`mapping` tree JSON, unencrypted v1 only), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (flexible field names), Factory (`session_start` header plus `message` entries), OpenClaw and Pi-Agent (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Each provider file in `src/providers/` opens with a description of its format.
+The remaining formats are Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`, and numeric IDs), OpenCode (see [Provider notes](#provider-notes)), ChatGPT (`mapping` tree JSON, unencrypted v1 only), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (flexible field names), Factory (`session_start` header plus `message` entries), OpenClaw and Pi-Agent (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Factory and OpenClaw files written by casr name the session they came from in the header (`casr_source_provider`, `casr_source_session_id`). Each provider file in `src/providers/` opens with a description of its format.
 
 ---
 
@@ -1157,6 +1158,7 @@ Follow these conventions.
 - Support an environment variable that relocates the provider's data, so tests and users can sandbox it.
 - Skip malformed lines with a `warn!` instead of failing, unless the session is unusable.
 - Keep the raw record in `message.extra` and provider fields in `session.metadata`.
+- Mint a new session ID on every write, in the tool's own ID format. The pipeline rejects a writer that returns the source session's ID.
 - Read your own output back exactly, or the pipeline's verification will catch you.
 - Never invent a workspace path.
 
@@ -1365,7 +1367,7 @@ Yes. Type `casr resume cod "$CLAUDE_CODE_SESSION_ID"` after `!`, or have Claude 
 
 ### Why does every conversion produce a new session ID?
 
-Writers mint a fresh UUID so a conversion never overwrites an earlier one or the source. Converting the same session twice gives two independent target sessions.
+Writers mint a fresh ID (a UUID for most tools) so a conversion never overwrites an earlier one or the source. Converting the same session twice gives two independent target sessions, and the source's ID keeps pointing at the source alone.
 
 ### How do I know which casr I'm running?
 
@@ -1373,7 +1375,7 @@ Run `casr --version`. Upstream and this fork are both `0.5.0`, but the git SHA i
 
 ### What if the target file already exists?
 
-casr stops with `SessionConflict`. With `--force` it renames the old file to `.bak` (then `.bak.1`, …) and writes the new one. Because most writers use a new ID each time, this rarely happens. Shared index files are the exception. Aider always appends to `.aider.chat.history.md`, and Cline always adds the new task to `state/taskHistory.json`. Both keep the previous file as a `.bak`.
+casr stops with `SessionConflict`. With `--force` it renames the old file to `.bak` (then `.bak.1`, …) and writes the new one. Because writers use a new ID each time, this rarely happens. Shared index files are the exception. Aider always appends to `.aider.chat.history.md`, and Cline always adds the new task to `state/taskHistory.json`. Both keep the previous file as a `.bak`.
 
 ### Can I convert within the same provider?
 

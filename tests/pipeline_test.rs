@@ -904,6 +904,55 @@ fn pipeline_readback_error_restores_backup_and_returns_verify_failed() {
 }
 
 #[test]
+fn pipeline_rejects_a_writer_that_reuses_the_source_id_and_restores_the_source() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let root = tmp.path().join("sessions");
+    fs::create_dir_all(&root).expect("create root");
+
+    // `--enrich --force` within one provider: a writer that keeps the id has
+    // renamed the source to `.bak` and written the copy in its place.
+    let provider = MockProvider::new("Mock", "mock", "mck", vec![root.clone()]);
+    let source_path = root.join("sid-reused.json");
+    let backup_path = root.join("sid-reused.json.bak");
+    fs::write(&source_path, "enriched copy").expect("seed replaced source");
+    fs::write(&backup_path, "original source").expect("seed backup");
+    provider.set_owned_session("sid-reused", source_path.clone());
+    provider.set_read_session(source_path.clone(), valid_session_with_id("sid-reused"));
+    provider.set_write_success(WrittenSession {
+        paths: vec![source_path.clone()],
+        session_id: "sid-reused".to_string(),
+        resume_command: "mck --resume sid-reused".to_string(),
+        backup_path: Some(backup_path.clone()),
+        warnings: Vec::new(),
+    });
+
+    let pipeline = ConversionPipeline {
+        registry: ProviderRegistry::new(vec![Box::new(provider)]),
+    };
+    let mut opts = options(false, None);
+    opts.enrich = true;
+    let err = pipeline
+        .convert("mck", "sid-reused", opts)
+        .expect_err("a reused source id should fail the conversion");
+
+    let message = err.to_string();
+    assert!(
+        message.contains("reused the source session id 'sid-reused'")
+            && message.contains("rollback succeeded"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        err.downcast_ref::<CasrError>().is_none(),
+        "a writer bug is an internal error, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&source_path).expect("source should exist"),
+        "original source"
+    );
+    assert!(!backup_path.exists(), "the backup should be consumed");
+}
+
+#[test]
 fn validate_session_errors_for_empty_and_single_sided() {
     let mut empty = valid_session_with_id("empty");
     empty.messages.clear();

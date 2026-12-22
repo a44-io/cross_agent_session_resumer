@@ -378,24 +378,11 @@ impl Provider for PiAgent {
     ) -> anyhow::Result<WrittenSession> {
         // Pi-Agent filenames must contain an underscore to be discoverable
         // by `owns_session`. Convention: `<timestamp>_<uuid>.jsonl`.
-        let session_id = if session.session_id.is_empty() {
-            let now = jiff::Timestamp::now();
-            format!(
-                "{}_casr-{}",
-                now.strftime("%Y-%m-%dT%H-%M-%S"),
-                uuid::Uuid::new_v4()
-            )
-        } else if session.session_id.contains('_') {
-            session.session_id.clone()
-        } else {
-            // Incoming ID lacks underscore — prefix with timestamp.
-            let now = jiff::Timestamp::now();
-            format!(
-                "{}_{}",
-                now.strftime("%Y-%m-%dT%H-%M-%S"),
-                session.session_id
-            )
-        };
+        let session_id = format!(
+            "{}_{}",
+            jiff::Timestamp::now().strftime("%Y-%m-%dT%H-%M-%S"),
+            uuid::Uuid::new_v4()
+        );
 
         let home = Self::home_dir();
         let sessions_dir = home.join("sessions");

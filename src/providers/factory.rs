@@ -451,11 +451,7 @@ impl Provider for Factory {
         session: &CanonicalSession,
         opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        let session_id = if session.session_id.is_empty() {
-            format!("casr-{}", jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S"))
-        } else {
-            session.session_id.clone()
-        };
+        let session_id = uuid::Uuid::new_v4().to_string();
 
         let workspace_slug = session
             .workspace
@@ -481,6 +477,8 @@ impl Provider for Factory {
             "id": session_id,
             "title": session.title,
             "cwd": session.workspace.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "casr_source_provider": session.provider_slug,
+            "casr_source_session_id": session.session_id,
         });
         lines.push(serde_json::to_string(&header)?);
 

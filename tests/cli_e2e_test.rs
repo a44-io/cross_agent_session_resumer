@@ -39,6 +39,7 @@ fn casr_cmd(tmp: &TempDir) -> Command {
         .env("FACTORY_HOME", tmp.path().join("factory"))
         .env("OPENCLAW_HOME", tmp.path().join("openclaw"))
         .env("PI_AGENT_HOME", tmp.path().join("pi-agent"))
+        .env("KIRO_HOME", tmp.path().join("kiro"))
         .env("GROK_HOME", tmp.path().join("grok"))
         .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
         .env("XDG_DATA_HOME", tmp.path().join("xdg-data"))
@@ -1552,27 +1553,15 @@ fn cli_resume_cc_to_opencode_works_and_is_discoverable() {
         "OpenCode DB should exist after CC→OpenCode conversion"
     );
 
-    // The converted OpenCode session now carries a STABLE id derived from the
-    // source session (the #14 fix), so it shares the source CC session's id and
-    // exists under both providers. A bare lookup is therefore ambiguous...
-    casr_cmd(&tmp)
-        .args(["--json", "info", opencode_session_id])
-        .assert()
-        .failure();
-
-    // ...and `--source` resolves it to the OpenCode copy specifically.
+    // The new id belongs to the OpenCode copy alone, so no --source is needed.
     let info = casr_cmd(&tmp)
-        .args(["--json", "info", opencode_session_id, "--source", "opc"])
+        .args(["--json", "info", opencode_session_id])
         .output()
-        .expect("info --source should run");
-    assert!(info.status.success(), "info --source opc should succeed");
+        .expect("info should run");
+    assert!(info.status.success(), "info should succeed");
     let info_json: serde_json::Value =
         serde_json::from_slice(&info.stdout).expect("info --json should parse");
-    assert_eq!(
-        info_json["provider"].as_str().unwrap(),
-        "opencode",
-        "--source opc must resolve to the OpenCode session, not the CC source"
-    );
+    assert_eq!(info_json["provider"].as_str().unwrap(), "opencode");
 }
 
 #[test]
@@ -1704,9 +1693,8 @@ fn cli_resume_clawdbot_to_cc_works_with_source_hint() {
         .as_str()
         .expect("clawdbot target_session_id should be present");
 
-    // Use --force since the session ID may match the source CC session.
     casr_cmd(&tmp)
-        .args(["resume", "cc", cwb_session_id, "--source", "cwb", "--force"])
+        .args(["resume", "cc", cwb_session_id, "--source", "cwb"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Converted"))
@@ -1758,16 +1746,8 @@ fn cli_resume_vibe_to_cc_works_with_source_hint() {
         .as_str()
         .expect("vibe target_session_id should be present");
 
-    // Use --force since the session ID may match the source CC session.
     casr_cmd(&tmp)
-        .args([
-            "resume",
-            "cc",
-            vibe_session_id,
-            "--source",
-            "vib",
-            "--force",
-        ])
+        .args(["resume", "cc", vibe_session_id, "--source", "vib"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Converted"))
@@ -1822,16 +1802,8 @@ fn cli_resume_factory_to_cc_works_with_source_hint() {
         .as_str()
         .expect("factory target_session_id should be present");
 
-    // Use --force since the session ID may match the source CC session.
     casr_cmd(&tmp)
-        .args([
-            "resume",
-            "cc",
-            factory_session_id,
-            "--source",
-            "fac",
-            "--force",
-        ])
+        .args(["resume", "cc", factory_session_id, "--source", "fac"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Converted"))
@@ -1886,16 +1858,8 @@ fn cli_resume_openclaw_to_cc_works_with_source_hint() {
         .as_str()
         .expect("openclaw target_session_id should be present");
 
-    // Use --force since the session ID may match the source CC session.
     casr_cmd(&tmp)
-        .args([
-            "resume",
-            "cc",
-            openclaw_session_id,
-            "--source",
-            "ocl",
-            "--force",
-        ])
+        .args(["resume", "cc", openclaw_session_id, "--source", "ocl"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Converted"))
@@ -1950,21 +1914,121 @@ fn cli_resume_piagent_to_cc_works_with_source_hint() {
         .as_str()
         .expect("piagent target_session_id should be present");
 
-    // Use --force since the session ID may match the source CC session.
     casr_cmd(&tmp)
-        .args([
-            "resume",
-            "cc",
-            piagent_session_id,
-            "--source",
-            "pi",
-            "--force",
-        ])
+        .args(["resume", "cc", piagent_session_id, "--source", "pi"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Converted"))
         .stdout(predicate::str::contains("pi-agent"))
         .stdout(predicate::str::contains("claude-code"));
+}
+
+// ---------------------------------------------------------------------------
+// Fresh target ids: a conversion never lands on an existing session
+// ---------------------------------------------------------------------------
+
+/// Every provider casr can write to, by alias. Antigravity is read only.
+const WRITABLE_TARGETS: &[&str] = &[
+    "cc", "cod", "gmi", "cur", "cln", "aid", "amp", "opc", "gpt", "cwb", "vib", "fac", "ocl", "pi",
+    "kr", "grk",
+];
+
+/// Run `casr --json <args>`, require success, and return the parsed output.
+fn casr_json(tmp: &TempDir, args: &[&str]) -> serde_json::Value {
+    let output = casr_cmd(tmp)
+        .arg("--json")
+        .args(args)
+        .output()
+        .expect("casr should run");
+    assert!(
+        output.status.success(),
+        "casr {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("--json output should parse")
+}
+
+#[test]
+fn cli_converting_twice_mints_two_ids_and_keeps_the_source_id_unique() {
+    let tmp = TempDir::new().unwrap();
+    let source_id = setup_cc_fixture(&tmp, "cc_simple");
+
+    for target in WRITABLE_TARGETS.iter().filter(|t| **t != "cc") {
+        // No --source: earlier conversions must not have made the id ambiguous.
+        let first = casr_json(&tmp, &["resume", target, &source_id]);
+        let second = casr_json(&tmp, &["resume", target, &source_id]);
+
+        let first_id = first["target_session_id"].as_str().expect("first id");
+        let second_id = second["target_session_id"].as_str().expect("second id");
+        assert_ne!(first_id, second_id, "{target}: ids must be fresh");
+        for id in [first_id, second_id] {
+            assert!(
+                !id.contains(&source_id),
+                "{target}: target id '{id}' reuses the source id '{source_id}'"
+            );
+            let info = casr_json(&tmp, &["info", id, "--source", target]);
+            assert_eq!(
+                info["session_id"].as_str(),
+                Some(id),
+                "{target}: the printed id must resolve to the written session"
+            );
+        }
+    }
+
+    let info = casr_json(&tmp, &["info", &source_id]);
+    assert_eq!(info["provider"], "claude-code");
+}
+
+#[test]
+fn cli_same_provider_enrich_force_leaves_the_source_session_alone() {
+    let tmp = TempDir::new().unwrap();
+    let cc_id = setup_cc_fixture(&tmp, "cc_simple");
+
+    for target in WRITABLE_TARGETS {
+        let source_id = if *target == "cc" {
+            cc_id.clone()
+        } else {
+            casr_json(&tmp, &["resume", target, &cc_id])["target_session_id"]
+                .as_str()
+                .expect("seed id")
+                .to_string()
+        };
+        let source = casr_json(&tmp, &["info", &source_id, "--source", target]);
+        // Database and shared-history targets report a virtual path.
+        let source_path = PathBuf::from(source["source_path"].as_str().expect("source path"));
+        let source_bytes = source_path
+            .is_file()
+            .then(|| fs::read(&source_path).expect("read source"));
+
+        let enrich = [
+            "resume", target, &source_id, "--source", target, "--enrich", "--force",
+        ];
+        if ["cur", "aid", "gpt"].contains(target) {
+            // These don't read the synthetic system messages back (bd-izq5).
+            // The source has to survive the failed conversion too.
+            casr_cmd(&tmp).args(enrich).assert().failure();
+        } else {
+            assert_ne!(
+                casr_json(&tmp, &enrich)["target_session_id"].as_str(),
+                Some(source_id.as_str()),
+                "{target}: the enriched copy must be a new session"
+            );
+        }
+
+        let after = casr_json(&tmp, &["info", &source_id, "--source", target]);
+        assert_eq!(
+            after["messages"], source["messages"],
+            "{target}: the source session's messages changed"
+        );
+        if let Some(bytes) = source_bytes {
+            assert!(
+                fs::read(&source_path).expect("source still exists") == bytes,
+                "{target}: the source file was rewritten"
+            );
+            let backup = PathBuf::from(format!("{}.bak", source_path.display()));
+            assert!(!backup.exists(), "{target}: the source file was renamed");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

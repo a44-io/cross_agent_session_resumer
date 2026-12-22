@@ -584,10 +584,24 @@ session unless your cwd matches the written workspace."
         let write_opts = WriteOptions { force: opts.force };
         let written = target_provider.write_session(&canonical, &write_opts)?;
         info!(
+            source_session_id = canonical.session_id,
             target_session_id = written.session_id,
             resume_command = written.resume_command,
             "session written"
         );
+
+        // Every writer mints a fresh id. A reused one would make the source id
+        // ambiguous and, within one provider, replace the source session.
+        if written.session_id == canonical.session_id {
+            let rollback_detail = rollback_outcome(target_provider.slug(), &written);
+            anyhow::bail!(
+                "The {} writer reused the source session id '{}' instead of minting a new one. \
+This is a bug in casr; {rollback_detail}.",
+                target_provider.name(),
+                canonical.session_id
+            );
+        }
+
         // Surface any non-fatal writer warnings (e.g. the target session was
         // written but could not be registered in the provider's resume index).
         all_warnings.extend(written.warnings.iter().cloned());
@@ -603,13 +617,7 @@ session unless your cwd matches the written workspace."
                     );
                     if let Some(detail) = readback_mismatch_detail(&canonical, &readback) {
                         warn!(detail, "read-back verification failed");
-                        let rollback_detail =
-                            match rollback_written_session(target_provider.slug(), &written) {
-                                Ok(()) => "rollback succeeded".to_string(),
-                                Err(rollback_error) => {
-                                    format!("rollback failed: {rollback_error}")
-                                }
-                            };
+                        let rollback_detail = rollback_outcome(target_provider.slug(), &written);
                         return Err(CasrError::VerifyFailed {
                             provider: target_provider.slug().to_string(),
                             written_paths: written.paths.clone(),
@@ -620,13 +628,7 @@ session unless your cwd matches the written workspace."
                 }
                 Err(e) => {
                     warn!(error = %e, "read-back verification failed");
-                    let rollback_detail =
-                        match rollback_written_session(target_provider.slug(), &written) {
-                            Ok(()) => "rollback succeeded".to_string(),
-                            Err(rollback_error) => {
-                                format!("rollback failed: {rollback_error}")
-                            }
-                        };
+                    let rollback_detail = rollback_outcome(target_provider.slug(), &written);
                     return Err(CasrError::VerifyFailed {
                         provider: target_provider.slug().to_string(),
                         written_paths: written.paths.clone(),
@@ -877,6 +879,14 @@ fn readback_mismatch_detail(
     }
 
     None
+}
+
+/// Roll back a written session and say how that went, for an error message.
+fn rollback_outcome(provider_slug: &str, written: &WrittenSession) -> String {
+    match rollback_written_session(provider_slug, written) {
+        Ok(()) => "rollback succeeded".to_string(),
+        Err(error) => format!("rollback failed: {error}"),
+    }
 }
 
 fn rollback_written_session(
