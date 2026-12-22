@@ -531,54 +531,23 @@ session unless your cwd matches the written workspace."
         // Some source formats (notably Codex with `originator: codex_exec`)
         // produce canonical messages that have empty `content` but non-empty
         // `tool_calls` and/or `tool_results`.  Target writers (e.g. Pi-Agent)
-        // either synthesize readable content from tool metadata or emit
-        // toolCall blocks that the reader flattens into text on read-back.
-        // Unless we mirror that synthesis here the read-back verification
-        // will see a content mismatch ("wrote 0 bytes, read back N bytes").
+        // synthesize readable content from tool metadata.  Unless we mirror
+        // that synthesis here the read-back verification will see a content
+        // mismatch ("wrote 0 bytes, read back N bytes").
         //
         // Fix: materialise the tool-call/result text into `content` on the
         // canonical message itself so that write ↔ readback is consistent.
         //
-        // This step is skipped for structured-tool targets. Claude Code
-        // round-trips `tool_use` / `tool_result` as native content blocks;
-        // adding a synthesized text block there would corrupt the round-trip
-        // and cause the Anthropic API to reject the replayed history alongside
-        // the matching `tool_result`. Codex writes each call/result as its own
-        // rendered text block carrying the structured payload, so synthesized
-        // text would show the model every tool output twice.
-        let target_preserves_tool_blocks =
-            matches!(target_provider.slug(), "claude-code" | "codex");
-        if !target_preserves_tool_blocks {
+        // Targets with a form of their own for calls and results are left out.
+        // They would hold each one twice, and the Anthropic API rejects a
+        // replayed history with text next to the matching `tool_result`.
+        if !target_provider.stores_tool_blocks() {
             for msg in &mut canonical.messages {
-                if !msg.content.trim().is_empty() {
-                    continue;
-                }
-
-                let has_tool_calls = !msg.tool_calls.is_empty();
-                let has_tool_results = !msg.tool_results.is_empty();
-
-                if !has_tool_calls && !has_tool_results {
-                    continue;
-                }
-
-                let mut parts: Vec<String> = Vec::new();
-
-                // Synthesize text for tool calls (matches Pi reader's format).
-                for tc in &msg.tool_calls {
-                    parts.push(format!("[Tool: {}]", tc.name));
-                }
-
-                // Synthesize text for tool results.
-                for tr in &msg.tool_results {
-                    if tr.is_error {
-                        parts.push(format!("[Tool Error] {}", tr.content));
-                    } else {
-                        parts.push(format!("[Tool Output] {}", tr.content));
+                if msg.content.trim().is_empty() {
+                    let tool_text = msg.tool_text();
+                    if !tool_text.is_empty() {
+                        msg.content = tool_text;
                     }
-                }
-
-                if !parts.is_empty() {
-                    msg.content = parts.join("\n");
                 }
             }
         }

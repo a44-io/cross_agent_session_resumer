@@ -18,10 +18,14 @@
 //! - `{"type":"toolCall","name":"...","arguments":{...}}` — tool invocations
 //! - `{"type":"thinking","text":"..."}` — chain-of-thought
 //!
+//! A tool result is a message of its own, with `"role":"toolResult"`,
+//! `toolCallId`, `toolName` and `isError`.
+//!
 //! ## Session ID scheme
 //!
 //! Sessions are identified by the filename stem (e.g. `abc123` from `abc123.jsonl`).
 
+use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
@@ -29,10 +33,14 @@ use tracing::{debug, info, trace};
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, normalize_role, parse_timestamp,
-    reindex_messages, truncate_title,
+    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, normalize_role,
+    parse_timestamp, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
+
+/// Marks an entry casr wrote as part of the message before it. OpenClaw has one
+/// entry for each tool result, and other tools can have several in a message.
+const CASR_CONTINUES_FIELD: &str = "casr_continues";
 
 /// OpenClaw provider implementation.
 pub struct OpenClaw;
@@ -66,13 +74,7 @@ impl OpenClaw {
                         let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
                         match block_type {
                             "text" => block.get("text").and_then(|t| t.as_str()).map(String::from),
-                            "toolCall" => {
-                                let name = block
-                                    .get("name")
-                                    .and_then(|n| n.as_str())
-                                    .unwrap_or("tool_call");
-                                Some(format!("[tool: {name}]"))
-                            }
+                            "toolCall" => None, // See `extract_tool_calls`.
                             "thinking" => {
                                 block.get("text").and_then(|t| t.as_str()).map(String::from)
                             }
@@ -254,18 +256,34 @@ impl Provider for OpenClaw {
                         .get("role")
                         .and_then(|v| v.as_str())
                         .unwrap_or("assistant");
-                    let role = normalize_role(role_str);
-
                     let content_val = msg.get("content");
-                    let content = content_val.map(Self::flatten_content).unwrap_or_default();
-
-                    if content.trim().is_empty() {
-                        continue;
-                    }
-
+                    let text = content_val.map(Self::flatten_content).unwrap_or_default();
+                    let (role, content, tool_results) = if role_str == "toolResult" {
+                        let result = ToolResult {
+                            call_id: msg["toolCallId"].as_str().map(String::from),
+                            content: text,
+                            is_error: msg["isError"] == true,
+                        };
+                        (MessageRole::Tool, String::new(), vec![result])
+                    } else {
+                        (normalize_role(role_str), text, vec![])
+                    };
                     let tool_calls = content_val
                         .map(Self::extract_tool_calls)
                         .unwrap_or_default();
+
+                    if content.trim().is_empty() && tool_calls.is_empty() && tool_results.is_empty()
+                    {
+                        continue;
+                    }
+
+                    if val[CASR_CONTINUES_FIELD] == true
+                        && let Some(message) = messages.last_mut()
+                    {
+                        message.content.push_str(&content);
+                        message.tool_results.extend(tool_results);
+                        continue;
+                    }
 
                     // Timestamps on wrapper or inner message.
                     let ts = val
@@ -293,7 +311,7 @@ impl Provider for OpenClaw {
                         timestamp: ts,
                         author,
                         tool_calls,
-                        tool_results: vec![],
+                        tool_results,
                         extra: val,
                     });
                 }
@@ -386,8 +404,16 @@ impl Provider for OpenClaw {
         });
         lines.push(serde_json::to_string(&header)?);
 
+        let tool_names: HashMap<&str, &str> = session
+            .messages
+            .iter()
+            .flat_map(|msg| &msg.tool_calls)
+            .filter_map(|call| Some((call.id.as_deref()?, call.name.as_str())))
+            .collect();
+
         // Messages.
-        for (i, msg) in session.messages.iter().enumerate() {
+        let mut next_id = 1;
+        for msg in &session.messages {
             let role_str = match &msg.role {
                 MessageRole::User => "user",
                 MessageRole::Assistant => "assistant",
@@ -417,6 +443,7 @@ impl Provider for OpenClaw {
                 }));
             }
 
+            let only_results = blocks.is_empty() && !msg.tool_results.is_empty();
             let content: serde_json::Value = if blocks.len() == 1
                 && blocks[0].get("type").and_then(|t| t.as_str()) == Some("text")
             {
@@ -440,13 +467,44 @@ impl Provider for OpenClaw {
                 .map(|dt| dt.to_string())
                 .unwrap_or_else(|| jiff::Timestamp::now().to_string());
 
-            let entry = serde_json::json!({
-                "type": "message",
-                "id": format!("m{}", i + 1),
-                "timestamp": ts_str,
-                "message": inner,
-            });
-            lines.push(serde_json::to_string(&entry)?);
+            let mut parts: Vec<_> = msg
+                .tool_results
+                .iter()
+                .map(|result| {
+                    let id = result.call_id.as_deref().unwrap_or("");
+                    serde_json::json!({
+                        "role": "toolResult",
+                        "toolCallId": id,
+                        "toolName": tool_names.get(id).unwrap_or(&"unknown"),
+                        "content": [{"type": "text", "text": result.content}],
+                        "isError": result.is_error,
+                    })
+                })
+                .collect();
+            if !only_results {
+                // Results come right after the turn with the calls, so ahead of
+                // what the user wrote with them.
+                let at = if msg.role == MessageRole::Assistant {
+                    0
+                } else {
+                    parts.len()
+                };
+                parts.insert(at, inner);
+            }
+
+            for (n, part) in parts.into_iter().enumerate() {
+                let mut entry = serde_json::json!({
+                    "type": "message",
+                    "id": format!("m{next_id}"),
+                    "timestamp": ts_str,
+                    "message": part,
+                });
+                if n > 0 {
+                    entry[CASR_CONTINUES_FIELD] = true.into();
+                }
+                next_id += 1;
+                lines.push(serde_json::to_string(&entry)?);
+            }
         }
 
         let file_content = lines.join("\n") + "\n";
@@ -475,6 +533,10 @@ impl Provider for OpenClaw {
 
     fn resume_command(&self, session_id: &str) -> String {
         format!("openclaw --resume {session_id}")
+    }
+
+    fn stores_tool_blocks(&self) -> bool {
+        true
     }
 }
 
@@ -517,8 +579,8 @@ mod tests {
         assert_eq!(session.messages[0].role, MessageRole::User);
         assert_eq!(session.messages[0].content, "Hello OpenClaw");
         assert_eq!(session.messages[1].role, MessageRole::Assistant);
-        assert!(session.messages[1].content.contains("Hi there!"));
-        assert!(session.messages[1].content.contains("[tool: exec]"));
+        assert_eq!(session.messages[1].content, "Hi there!");
+        assert_eq!(session.messages[1].tool_calls[0].name, "exec");
         assert_eq!(
             session.messages[1].author,
             Some("claude-opus-4-5".to_string())
@@ -802,6 +864,27 @@ mod tests {
         assert_eq!(
             readback.workspace,
             Some(PathBuf::from("/home/user/project"))
+        );
+    }
+
+    #[test]
+    fn reader_tool_results_are_structured() {
+        let session = read_openclaw(&[
+            r#"{"type":"message","id":"m1","message":{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"exec","arguments":{}}]}}"#,
+            r#"{"type":"message","id":"m2","message":{"role":"toolResult","toolCallId":"t1","toolName":"exec","content":[{"type":"text","text":"denied"}],"isError":true}}"#,
+        ]);
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0].content, "");
+        let result = &session.messages[1];
+        assert_eq!(result.role, MessageRole::Tool);
+        assert_eq!(result.content, "");
+        assert_eq!(
+            result.tool_results,
+            [ToolResult {
+                call_id: Some("t1".to_string()),
+                content: "denied".to_string(),
+                is_error: true,
+            }]
         );
     }
 

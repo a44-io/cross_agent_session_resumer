@@ -28,7 +28,7 @@ use tracing::{debug, trace};
 use crate::discovery::DetectionResult;
 use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
-    normalize_role, reindex_messages, truncate_title,
+    flatten_text, normalize_role, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
@@ -390,11 +390,14 @@ impl Amp {
             }));
         }
 
+        // `info` is for the user's eyes only. The answer to a call is not.
+        let role = match msg.role {
+            MessageRole::Tool if !msg.tool_results.is_empty() => "user",
+            ref role => Self::amp_role_for_canonical(role),
+        };
+
         let mut obj = serde_json::Map::new();
-        obj.insert(
-            "role".to_string(),
-            serde_json::Value::String(Self::amp_role_for_canonical(&msg.role).to_string()),
-        );
+        obj.insert("role".to_string(), role.into());
         obj.insert("content".to_string(), serde_json::Value::Array(blocks));
         if let Some(ts) = msg.timestamp {
             obj.insert("meta".to_string(), serde_json::json!({"sentAt": ts}));
@@ -586,7 +589,7 @@ impl Provider for Amp {
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
 
-            let mut content = flatten_content(&content_val);
+            let mut content = flatten_text(&content_val);
             if content.trim().is_empty()
                 && let Some(summary_text) = Self::extract_info_summary_text(msg)
             {
@@ -694,6 +697,10 @@ impl Provider for Amp {
         // The most portable action is to reference the thread by ID in a new prompt.
         format!("amp threads continue --execute \"Continue from @{session_id}\"")
     }
+
+    fn stores_tool_blocks(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -778,7 +785,7 @@ mod tests {
         assert_eq!(session.messages[0].timestamp, Some(created));
 
         assert_eq!(session.messages[1].role, MessageRole::Assistant);
-        assert_eq!(session.messages[1].content, "Hi\n[Tool: Read]");
+        assert_eq!(session.messages[1].content, "Hi");
         assert_eq!(session.messages[1].tool_calls.len(), 1);
         assert_eq!(
             session.messages[1].tool_calls[0].id.as_deref(),
@@ -925,6 +932,27 @@ mod tests {
             Amp::amp_role_for_canonical(&MessageRole::Other("reviewer".to_string())),
             "info"
         );
+    }
+
+    #[test]
+    fn writer_answers_a_call_in_a_user_message() {
+        let mut msg = CanonicalMessage {
+            idx: 0,
+            role: MessageRole::Tool,
+            content: "a note".to_string(),
+            timestamp: None,
+            author: None,
+            tool_calls: vec![],
+            tool_results: vec![],
+            extra: serde_json::Value::Null,
+        };
+        assert_eq!(Amp::build_amp_message(&msg)["role"], "info");
+        msg.tool_results.push(ToolResult {
+            call_id: Some("t1".to_string()),
+            content: "done".to_string(),
+            is_error: false,
+        });
+        assert_eq!(Amp::build_amp_message(&msg)["role"], "user");
     }
 
     #[test]

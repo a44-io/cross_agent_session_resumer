@@ -99,6 +99,22 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
+impl CanonicalMessage {
+    /// The tool calls and results as text, for tools that store only text.
+    #[must_use]
+    pub fn tool_text(&self) -> String {
+        let calls = self
+            .tool_calls
+            .iter()
+            .map(|call| format!("[Tool: {}]", call.name));
+        let results = self.tool_results.iter().map(|result| {
+            let label = if result.is_error { "Error" } else { "Output" };
+            format!("[Tool {label}] {}", result.content)
+        });
+        calls.chain(results).collect::<Vec<_>>().join("\n")
+    }
+}
+
 /// Something a coding agent's harness recorded for its model rather than as
 /// conversation. A source provider translates its own records into these
 /// ([`crate::providers::Provider::translate_harness_records`]), and the
@@ -165,6 +181,16 @@ pub fn effective_workspace(session: &CanonicalSession) -> std::path::PathBuf {
 /// - Object with `text` field (no `type`) → returns the text
 /// - null / number / bool → empty string
 pub fn flatten_content(value: &serde_json::Value) -> String {
+    flatten(value, true)
+}
+
+/// [`flatten_content`] without the tool calls, for readers that return those as
+/// [`ToolCall`]s.
+pub fn flatten_text(value: &serde_json::Value) -> String {
+    flatten(value, false)
+}
+
+fn flatten(value: &serde_json::Value, with_tool_calls: bool) -> String {
     match value {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(arr) => {
@@ -180,6 +206,7 @@ pub fn flatten_content(value: &serde_json::Value) -> String {
                                     parts.push(text.to_string());
                                 }
                             }
+                            Some("tool_use") if !with_tool_calls => {}
                             Some("tool_use") => {
                                 let name = obj
                                     .get("name")
@@ -868,6 +895,43 @@ mod tests {
             tool_results: vec![],
             extra: json!(null),
         }
+    }
+
+    #[test]
+    fn flatten_text_leaves_out_tool_calls() {
+        let content = json!([
+            {"type": "text", "text": "Reading."},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "a"}},
+            {"type": "output_text", "text": "Done."},
+        ]);
+        assert_eq!(flatten_text(&content), "Reading.\nDone.");
+        assert_eq!(
+            flatten_content(&content),
+            "Reading.\n[Tool: Read - a]\nDone."
+        );
+        assert_eq!(flatten_text(&json!("plain")), "plain");
+    }
+
+    #[test]
+    fn tool_text_describes_calls_and_results() {
+        let mut message = msg(0, MessageRole::Assistant, "text");
+        assert_eq!(message.tool_text(), "");
+        message.tool_calls.push(ToolCall {
+            id: None,
+            name: "Read".to_string(),
+            arguments: json!({}),
+        });
+        for (content, is_error) in [("fine", false), ("broken", true)] {
+            message.tool_results.push(ToolResult {
+                call_id: None,
+                content: content.to_string(),
+                is_error,
+            });
+        }
+        assert_eq!(
+            message.tool_text(),
+            "[Tool: Read]\n[Tool Output] fine\n[Tool Error] broken"
+        );
     }
 
     #[test]

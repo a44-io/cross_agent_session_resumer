@@ -12,7 +12,7 @@ mod test_env;
 
 use std::path::PathBuf;
 
-use casr::model::{CanonicalMessage, CanonicalSession, MessageRole, ToolCall};
+use casr::model::{CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult};
 use casr::providers::amp::Amp;
 use casr::providers::chatgpt::ChatGpt;
 use casr::providers::claude_code::ClaudeCode;
@@ -270,6 +270,87 @@ fn every_writer_keeps_the_message_order() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The pipeline trusts [`Provider::stores_tool_blocks`]: it leaves the calls and
+/// results to the writer and doesn't describe them in the text.
+#[test]
+fn providers_that_store_tool_blocks_return_them_as_written() {
+    let _lock = CC_ENV.lock().unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _env = sandbox_all_providers(tmp.path());
+
+    let call = |id: &str| ToolCall {
+        id: Some(id.to_string()),
+        name: "Read".to_string(),
+        arguments: serde_json::json!({"file_path": id}),
+    };
+    let result = |id: &str, is_error: bool| ToolResult {
+        call_id: Some(id.to_string()),
+        content: format!("output of {id}"),
+        is_error,
+    };
+    let message = |role, text: &str, calls: &[ToolCall], results: &[ToolResult]| {
+        let mut msg = simple_msg(0, role, text, 1_700_000_000_000);
+        msg.tool_calls = calls.to_vec();
+        msg.tool_results = results.to_vec();
+        msg
+    };
+    let mut session = simple_session();
+    session.messages = vec![
+        message(MessageRole::User, "Compare.", &[], &[]),
+        message(MessageRole::Assistant, "", &[call("a"), call("b")], &[]),
+        message(
+            MessageRole::Tool,
+            "",
+            &[],
+            &[result("a", false), result("b", true)],
+        ),
+        message(MessageRole::Assistant, "One more.", &[call("c")], &[]),
+        message(MessageRole::User, "Then stop.", &[], &[result("c", false)]),
+        // Gemini keeps a result with its call.
+        message(
+            MessageRole::Assistant,
+            "",
+            &[call("d")],
+            &[result("d", false)],
+        ),
+        message(MessageRole::Assistant, "Done.", &[], &[]),
+    ];
+    for (idx, msg) in session.messages.iter_mut().enumerate() {
+        msg.idx = idx;
+    }
+
+    let registry = casr::discovery::ProviderRegistry::default_registry();
+    let mut checked = Vec::new();
+    for provider in registry.all_providers() {
+        if !provider.stores_tool_blocks() {
+            continue;
+        }
+        let slug = provider.slug();
+        let written = provider
+            .write_session(&session, &WriteOptions { force: false })
+            .unwrap_or_else(|e| panic!("{slug}: write failed: {e:#}"));
+        let readback = provider
+            .read_session(&written.paths[0])
+            .unwrap_or_else(|e| panic!("{slug}: read back failed: {e:#}"));
+        assert_eq!(readback.messages.len(), session.messages.len(), "{slug}");
+        for (n, (wrote, read)) in session.messages.iter().zip(&readback.messages).enumerate() {
+            assert_eq!(read.content, wrote.content, "{slug}, message {n}");
+            assert_eq!(read.tool_results, wrote.tool_results, "{slug}, message {n}");
+            let calls = |msg: &CanonicalMessage| -> Vec<_> {
+                let part = |c: &ToolCall| (c.id.clone(), c.name.clone(), c.arguments.clone());
+                msg.tool_calls.iter().map(part).collect()
+            };
+            assert_eq!(calls(read), calls(wrote), "{slug}, message {n}");
+        }
+        checked.push(slug.to_string());
+    }
+    checked.sort();
+    assert_eq!(
+        checked,
+        ["amp", "claude-code", "cline", "codex", "openclaw"]
+    );
 }
 
 #[test]

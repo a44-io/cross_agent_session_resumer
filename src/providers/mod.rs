@@ -87,6 +87,14 @@ pub trait Provider: Send + Sync {
     /// Build the shell command to resume a session with this provider.
     fn resume_command(&self, session_id: &str) -> String;
 
+    /// Whether this provider writes tool calls and results in a form of their
+    /// own, and reads them back apart from the text. The pipeline describes
+    /// them in the text of a message without any for all others, which is the
+    /// default.
+    fn stores_tool_blocks(&self) -> bool {
+        false
+    }
+
     /// Enumerate all discoverable sessions for this provider.
     ///
     /// Returns `Some(vec)` of `(session_id, path)` pairs when the provider

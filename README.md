@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, and changes 13 and 14 about Antigravity as the source.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, and change 15 about tool calls in Cline, Amp and OpenClaw.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -152,6 +152,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 12 | **Gemini and Pi writers, foreign records** | The Gemini writer copied fields from the source's raw records into its own files. ChatGPT's content has a shape Gemini can't read, so that conversion always failed. The Pi writer copied token counts the same way. | Both reuse a raw record only if it is in their own format, and build everything else from the canonical message. |
 | 13 | **Antigravity reader, workspace and list** | casr never knew the folder of an Antigravity conversation. `casr list` showed none of them for any project, and conversions landed in the current folder. `casr list --all` was full of untitled subagents and empty conversations. | casr reads the folder from Antigravity's database, and lists only conversations the user started. |
 | 14 | **Antigravity reader, tool calls** | Tool results were read as things the assistant said, and the calls had no IDs. Claude Code got calls without an answer, and messages from background tasks looked typed by the user. | Each result is paired with its call, and system steps go through harness record translation. For this, Cursor and Codex as targets now store tool results as the user's side. Cursor rejected such sessions before, and Codex got a role that OpenAI's API doesn't accept. The Codex reader keeps parallel results that have the same time. |
+| 15 | **Cline, Amp and OpenClaw, tool calls** | A session in which the assistant called a tool without writing any text always failed verification, which is nearly every session with tools. The call was stored as text and as a block. Cline's reader skipped messages with only tool results. A text the user added to a tool result was lost on the way to Claude Code. | All three store each call and result once, as native blocks, and read them back with their IDs. |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -827,7 +828,7 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 8. **Dry run stops here** and reports the message count and warnings.
 9. **Same provider without `--enrich` stops here.** Nothing is written, and the original session's resume command is returned.
 10. **Apply the context budget.** Drop reasoning traces, trim tool output, drop the oldest turns if still over the cap, and repair tool call/result pairs. See [Context Budget](#context-budget).
-11. **Synthesize tool text** for targets other than Claude Code and Codex. A message with empty text but tool calls or results gets `[Tool: name]`, `[Tool Output] …` or `[Tool Error] …` lines, so targets that store tools as text read back the same content. Claude Code keeps native `tool_use`/`tool_result` blocks and Codex renders its own blocks, so both skip this.
+11. **Synthesize tool text.** A message with empty text but tool calls or results gets `[Tool: name]`, `[Tool Output] …` or `[Tool Error] …` lines, so targets that store tools as text read back the same content. Claude Code, Codex, Cline, Amp and OpenClaw have a form of their own for calls and results (`Provider::stores_tool_blocks`) and skip this.
 12. **Write** with the target provider's writer, which mints a new session ID and writes atomically. Writer warnings (such as a failed Codex thread registration) are added to the output.
 13. **Verify** by reading the first written file back with the target's reader. On any mismatch casr deletes the written files, restores a `--force` backup if there was one, and fails with `VerifyFailed`.
 14. **Hand over** the verified session with `target.finish_write(&written)`, for what the target tool does to sessions it did not write itself. Only Codex implements this today (see [Paginated history](#paginated-history)). Problems become warnings, not errors.
@@ -1183,6 +1184,7 @@ Implement `Provider` (`src/providers/mod.rs`) in `src/providers/<name>.rs` and a
 | `list_sessions()` | No | Enumerate sessions when several live in one file or database |
 | `translate_harness_records(session, target)` | No | Rewrite this tool's own harness records for another tool (no change by default) |
 | `render_harness_context(context)` | No | Render another tool's `HarnessContext` natively (plain text by default) |
+| `stores_tool_blocks()` | No | Return `true` if the writer stores tool calls and results in a form of their own and the reader returns them apart from the text. Otherwise the pipeline describes them in the text (default) |
 
 Follow these conventions.
 
@@ -1370,8 +1372,8 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 | Images | Not carried over. Claude Code image blocks are dropped, and the target sees `[Image #1]`-style text with no picture. A Claude Code `[Image: source: …]` note survives as a notice, so the target learns the file path but not the pixels |
 | Thinking and reasoning | Claude Code thinking blocks are not read. Reasoning traces from Codex, Grok, Kiro and OpenCode are dropped unless `--keep-reasoning` |
 | Harness translation | Implemented for Claude Code and Antigravity sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
-| Cline, Amp and OpenClaw as targets | A session in which the assistant calls a tool without writing any text fails verification, and nothing is written. That is most sessions with tool calls |
-| Aider as a target | Tool results or system messages that follow each other are merged in Aider's file, so the conversion fails verification |
+| Tool calls in text-only targets | Pi-Agent, ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider get tool calls and results as text. A call in a message that also has text is left out |
+| Aider as a target | Messages that follow each other can be merged in Aider's file. The conversion then fails verification, which affects most long sessions |
 | Antigravity CLI | Read only, so it can't be a target |
 | OpenCode | Writes only into the legacy database layout. 1.x and 2.x databases are read only |
 | ChatGPT | Only unencrypted v1 desktop conversations, and the default location is macOS only |

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use serde_json::json;
 use tempfile::TempDir;
 
 /// Root of the fixtures directory.
@@ -2097,13 +2098,30 @@ fn cli_antigravity_tool_rounds_are_native_in_claude_code() {
     let tmp = TempDir::new().unwrap();
     setup_agy_fixtures(&tmp);
     let records = converted_agy_records(&tmp, "cc", "7a910000-0000-4000-8000-000000000001");
+    let (calls, errors) = check_claude_tool_rounds(&records);
+    assert_eq!((calls.len(), errors), (7, 2));
 
-    // The API rejects a call that is not answered right after its turn, and a
-    // result that answers no call.
+    let text = serde_json::to_string(&records).unwrap();
+    assert!(!text.contains("Created At: "), "the times are not output");
+
+    // Notes of the harness are context, not something the user typed.
+    let notes: Vec<_> = records.iter().filter(|r| r["isMeta"] == true).collect();
+    assert_eq!(notes.len(), 3);
+    for note in notes {
+        let text = note["message"]["content"].as_str().unwrap();
+        assert!(text.starts_with("<system-reminder>\n"), "{text}");
+        assert!(!text.contains("[Message] timestamp="), "{text}");
+    }
+}
+
+/// Check that Claude Code records have valid tool rounds: the API rejects a
+/// call that is not answered right after its turn, and a result that answers no
+/// call. Returns the ids of the calls and the number of errors.
+fn check_claude_tool_rounds(records: &[serde_json::Value]) -> (Vec<String>, usize) {
     let mut open: Vec<String> = Vec::new();
-    let mut calls = 0;
+    let mut calls = Vec::new();
     let mut errors = 0;
-    for record in &records {
+    for record in records {
         let blocks = record["message"]["content"].as_array();
         let ids = |kind: &str, key: &str| -> Vec<String> {
             blocks
@@ -2127,22 +2145,113 @@ fn cli_antigravity_tool_rounds_are_native_in_claude_code() {
             .filter(|block| block["is_error"] == true)
             .count();
         let started = ids("tool_use", "id");
-        calls += started.len();
+        calls.extend(started.clone());
         open.extend(started);
     }
     assert!(open.is_empty(), "{open:?}");
-    assert_eq!((calls, errors), (7, 2));
+    (calls, errors)
+}
 
-    let text = serde_json::to_string(&records).unwrap();
-    assert!(!text.contains("Created At: "), "the times are not output");
+/// A Claude Code session with parallel calls without a text, an error, a call
+/// with a text, and a result the user added a text to. Returns its id.
+fn setup_cc_tool_session(tmp: &TempDir, workspace: &Path) -> String {
+    const ID: &str = "11111111-2222-4333-8444-555555555555";
+    let call = |id: &str| json!({"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": id}});
+    let result = |id: &str, text: &str, is_error: bool| json!({"type": "tool_result", "tool_use_id": id, "content": text, "is_error": is_error});
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let messages = [
+        ("user", json!("Compare the files.")),
+        ("assistant", json!([call("t1"), call("t2")])),
+        ("user", json!([result("t1", "one", false)])),
+        ("user", json!([result("t2", "no such file", true)])),
+        ("assistant", json!([text("One more."), call("t3")])),
+        (
+            "user",
+            json!([result("t3", "three", false), text("Stop after this.")]),
+        ),
+        ("assistant", json!([text("Done.")])),
+    ];
+    let mut lines = String::new();
+    for (n, (role, content)) in messages.into_iter().enumerate() {
+        let record = json!({
+            "type": role,
+            "sessionId": ID,
+            "cwd": workspace,
+            "message": {"role": role, "content": content},
+            "uuid": format!("u{n}"),
+            "parentUuid": n.checked_sub(1).map(|n| format!("u{n}")),
+            "timestamp": format!("2026-01-01T00:00:0{n}Z"),
+        });
+        lines.push_str(&format!("{record}\n"));
+    }
+    let project = tmp.path().join("claude/projects/-work");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join(format!("{ID}.jsonl")), lines).unwrap();
+    ID.to_string()
+}
 
-    // Notes of the harness are context, not something the user typed.
-    let notes: Vec<_> = records.iter().filter(|r| r["isMeta"] == true).collect();
-    assert_eq!(notes.len(), 3);
-    for note in notes {
-        let text = note["message"]["content"].as_str().unwrap();
-        assert!(text.starts_with("<system-reminder>\n"), "{text}");
-        assert!(!text.contains("[Message] timestamp="), "{text}");
+#[test]
+fn cli_sessions_with_tool_calls_convert_to_every_target() {
+    let mut failed = Vec::new();
+    for target in WRITABLE_TARGETS.iter().filter(|t| **t != "cc") {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("work");
+        fs::create_dir(&workspace).unwrap();
+        let id = setup_cc_tool_session(&tmp, &workspace);
+        let output = casr_cmd(&tmp)
+            .args(["--json", "resume", target, &id])
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            eprintln!("{target}: {}", String::from_utf8_lossy(&output.stderr));
+            failed.push(*target);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn cli_native_tool_blocks_survive_a_round_trip() {
+    for target in ["cod", "cln", "amp", "ocl"] {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("work");
+        fs::create_dir(&workspace).unwrap();
+        let id = setup_cc_tool_session(&tmp, &workspace);
+
+        let there = casr_json(&tmp, &["resume", target, &id]);
+        let written = fs::read_to_string(there["written_paths"][0].as_str().unwrap()).unwrap();
+        assert!(!written.contains("[Tool: Read]"), "{target}: {written}");
+
+        let id = there["target_session_id"].as_str().unwrap();
+        let back = casr_json(&tmp, &["resume", "cc", id, "--source", target]);
+        let records: Vec<serde_json::Value> =
+            fs::read_to_string(back["written_paths"][0].as_str().unwrap())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let (calls, errors) = check_claude_tool_rounds(&records);
+        assert_eq!(calls, ["t1", "t2", "t3"], "{target}");
+        assert_eq!(errors, 1, "{target}");
+
+        let texts: Vec<_> = records
+            .iter()
+            .flat_map(|record| match &record["message"]["content"] {
+                serde_json::Value::Array(blocks) => blocks.clone(),
+                text => vec![json!({"text": text})],
+            })
+            .filter_map(|block| block["text"].as_str().map(String::from))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Compare the files.",
+                "One more.",
+                "Stop after this.",
+                "Done."
+            ],
+            "{target}"
+        );
     }
 }
 
@@ -2167,10 +2276,8 @@ fn cli_antigravity_converts_to_every_target() {
             failed.push(*target);
         }
     }
-    // Any session with such tool calls fails there. Cline, Amp and OpenClaw
-    // read the text of a call back twice (bd-iho9), and Aider merges results
-    // that follow each other (bd-izq5).
-    assert_eq!(failed, ["cln", "aid", "amp", "ocl"]);
+    // Aider merges results that follow each other (bd-izq5).
+    assert_eq!(failed, ["aid"]);
 }
 
 #[test]

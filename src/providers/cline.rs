@@ -22,7 +22,7 @@ use tracing::{debug, trace};
 use crate::discovery::DetectionResult;
 use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
-    normalize_role, reindex_messages, truncate_title,
+    flatten_text, normalize_role, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
@@ -230,39 +230,37 @@ impl Cline {
 
             let mut blocks: Vec<serde_json::Value> = Vec::new();
 
-            match role {
-                "assistant" => {
-                    if !msg.content.trim().is_empty() {
-                        blocks.push(serde_json::json!({
-                            "type": "text",
-                            "text": msg.content,
-                        }));
-                    }
-                    for tc in &msg.tool_calls {
-                        blocks.push(serde_json::json!({
-                            "type": "tool_use",
-                            "id": tc.id.as_deref().unwrap_or(""),
-                            "name": tc.name,
-                            "input": tc.arguments,
-                        }));
-                    }
-                }
-                _ => {
-                    if !msg.content.trim().is_empty() {
-                        blocks.push(serde_json::json!({
-                            "type": "text",
-                            "text": msg.content,
-                        }));
-                    }
-                    for tr in &msg.tool_results {
-                        blocks.push(serde_json::json!({
-                            "type": "tool_result",
-                            "tool_use_id": tr.call_id.as_deref().unwrap_or(""),
-                            "content": tr.content,
-                            "is_error": tr.is_error,
-                        }));
-                    }
-                }
+            let text = (!msg.content.trim().is_empty()).then(|| {
+                serde_json::json!({
+                    "type": "text",
+                    "text": msg.content,
+                })
+            });
+            // Some sources (Gemini) keep a result with its call.
+            let results = msg.tool_results.iter().map(|tr| {
+                serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": tr.call_id.as_deref().unwrap_or(""),
+                    "content": tr.content,
+                    "is_error": tr.is_error,
+                })
+            });
+
+            if role == "assistant" {
+                blocks.extend(text);
+                blocks.extend(msg.tool_calls.iter().map(|tc| {
+                    serde_json::json!({
+                        "type": "tool_use",
+                        "id": tc.id.as_deref().unwrap_or(""),
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    })
+                }));
+                blocks.extend(results);
+            } else {
+                // The API wants the results first.
+                blocks.extend(results);
+                blocks.extend(text);
             }
 
             out.push(serde_json::json!({
@@ -286,19 +284,21 @@ impl Cline {
         let mut first_task_emitted = false;
 
         for msg in &session.messages {
-            let (say, text) = match msg.role {
-                MessageRole::User => {
-                    if !first_task_emitted {
-                        first_task_emitted = true;
-                        ("task", msg.content.clone())
-                    } else {
-                        ("user_feedback", msg.content.clone())
-                    }
+            // The UI shows a call or result without text as a line of its own.
+            let only_tools = msg.content.trim().is_empty();
+            let text = if only_tools {
+                msg.tool_text()
+            } else {
+                msg.content.clone()
+            };
+            let say = match msg.role {
+                MessageRole::Assistant => "text",
+                MessageRole::User if !only_tools && !first_task_emitted => {
+                    first_task_emitted = true;
+                    "task"
                 }
-                MessageRole::Assistant => ("text", msg.content.clone()),
-                MessageRole::Tool | MessageRole::System | MessageRole::Other(_) => {
-                    ("info", msg.content.clone())
-                }
+                MessageRole::User if !only_tools => "user_feedback",
+                _ => "info",
             };
 
             if text.trim().is_empty() {
@@ -522,9 +522,11 @@ impl Provider for Cline {
                 let role_str = obj.get("role").and_then(|v| v.as_str()).unwrap_or("user");
                 let role = normalize_role(role_str);
                 let content_value = obj.get("content").unwrap_or(&serde_json::Value::Null);
-                let content = flatten_content(content_value);
+                let content = flatten_text(content_value);
+                let tool_calls = Self::extract_tool_calls(Some(content_value));
+                let tool_results = Self::extract_tool_results(Some(content_value));
 
-                if content.trim().is_empty() {
+                if content.trim().is_empty() && tool_calls.is_empty() && tool_results.is_empty() {
                     continue;
                 }
 
@@ -537,9 +539,6 @@ impl Provider for Cline {
                 if let Some(ref m) = author {
                     *model_counts.entry(m.clone()).or_insert(0) += 1;
                 }
-
-                let tool_calls = Self::extract_tool_calls(Some(content_value));
-                let tool_results = Self::extract_tool_results(Some(content_value));
 
                 messages.push(CanonicalMessage {
                     idx: 0,
@@ -716,6 +715,10 @@ impl Provider for Cline {
         // Cline has no CLI resume flag. Best effort: open the workspace in VS Code.
         "code .".to_string()
     }
+
+    fn stores_tool_blocks(&self) -> bool {
+        true
+    }
 }
 
 // Integration tests for Cline live under `tests/` so they can safely isolate env vars.
@@ -850,8 +853,6 @@ mod tests {
     #[test]
     fn reader_api_tool_result_blocks() {
         // A user message with a text block AND tool_result blocks.
-        // (A message with only tool_result blocks is skipped because
-        // flatten_content produces no text for tool_result type objects.)
         let entries = vec![
             make_api_user("Read the file"),
             json!({
@@ -888,9 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn reader_api_skips_tool_result_only_message() {
-        // A message with ONLY tool_result blocks (no text) should be skipped,
-        // because flatten_content does not produce text for tool_result objects.
+    fn reader_api_keeps_tool_result_only_message() {
         let entries = vec![
             make_api_user("Read the file"),
             json!({
@@ -909,11 +908,11 @@ mod tests {
         let (_root, api_path) = write_api_session("1700000000013", &entries, None);
 
         let session = Cline.read_session(&api_path).expect("read_session");
-        // Only the user text message and assistant reply remain; the
-        // tool_result-only message is dropped.
-        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages.len(), 3);
         assert_eq!(session.messages[0].content, "Read the file");
-        assert_eq!(session.messages[1].content, "I see it.");
+        assert_eq!(session.messages[1].content, "");
+        assert_eq!(session.messages[1].tool_results[0].content, "fn main() { }");
+        assert_eq!(session.messages[2].content, "I see it.");
     }
 
     #[test]
@@ -1249,6 +1248,48 @@ mod tests {
     }
 
     #[test]
+    fn build_ui_messages_shows_tools_as_lines_of_their_own() {
+        let message = |role, content: &str| CanonicalMessage {
+            idx: 0,
+            role,
+            content: content.to_string(),
+            timestamp: None,
+            author: None,
+            tool_calls: vec![],
+            tool_results: vec![],
+            extra: serde_json::Value::Null,
+        };
+        let mut call = message(MessageRole::Assistant, "");
+        call.tool_calls.push(ToolCall {
+            id: Some("t1".to_string()),
+            name: "Read".to_string(),
+            arguments: json!({}),
+        });
+        let mut result = message(MessageRole::User, "");
+        result.tool_results.push(ToolResult {
+            call_id: Some("t1".to_string()),
+            content: "no such file".to_string(),
+            is_error: true,
+        });
+        let prompt = message(MessageRole::User, "Go on");
+
+        let ui = Cline::build_ui_messages(&make_canonical_session(vec![call, result, prompt]));
+        let lines: Vec<_> = ui
+            .iter()
+            .map(|m| (m["say"].as_str().unwrap(), m["text"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("text", "[Tool: Read]"),
+                // Not something the user said, and not the task.
+                ("info", "[Tool Error] no such file"),
+                ("task", "Go on"),
+            ]
+        );
+    }
+
+    #[test]
     fn writer_resume_command() {
         assert_eq!(Cline.resume_command("123456789"), "code .");
     }
@@ -1324,14 +1365,7 @@ mod tests {
         assert_eq!(readback.messages.len(), session.messages.len());
         for (orig, rb) in session.messages.iter().zip(readback.messages.iter()) {
             assert_eq!(orig.role, rb.role);
-            // Content may include tool_use annotations from flatten_content
-            // (e.g. "[Tool: Read]"), so use starts_with for the text portion.
-            assert!(
-                rb.content.starts_with(&orig.content),
-                "readback content '{}' should start with original '{}'",
-                rb.content,
-                orig.content
-            );
+            assert_eq!(orig.content, rb.content);
         }
         assert_eq!(readback.messages[1].tool_calls.len(), 1);
         assert_eq!(readback.messages[1].tool_calls[0].name, "Read");

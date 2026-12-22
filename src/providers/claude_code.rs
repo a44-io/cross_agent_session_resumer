@@ -637,6 +637,10 @@ impl Provider for ClaudeCode {
         format!("claude --resume {session_id}")
     }
 
+    fn stores_tool_blocks(&self) -> bool {
+        true
+    }
+
     /// In `<system-reminder>` tags, which Claude knows as the harness speaking.
     /// The writer marks such a record `isMeta`, as Claude Code does.
     fn render_harness_context(&self, context: &HarnessContext) -> String {
@@ -785,6 +789,10 @@ fn build_message_content(msg: &CanonicalMessage) -> serde_json::Value {
                         "content": tr.content,
                         "is_error": tr.is_error,
                     }));
+                }
+                // The API wants the results first.
+                if !msg.content.trim().is_empty() {
+                    blocks.push(serde_json::json!({ "type": "text", "text": msg.content }));
                 }
                 serde_json::Value::Array(blocks)
             } else {

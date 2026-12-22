@@ -299,6 +299,10 @@ impl Provider for Codex {
         format!("codex resume {session_id}")
     }
 
+    fn stores_tool_blocks(&self) -> bool {
+        true
+    }
+
     fn render_harness_context(&self, context: &HarnessContext) -> String {
         render_codex_context(context)
     }
