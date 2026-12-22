@@ -2,7 +2,7 @@
   "fixture_id": "agy_subagent",
   "provider_slug": "antigravity",
   "session_id": "7a910000-0000-4000-8000-000000000002",
-  "workspace": null,
+  "workspace": "/tmp/casr-fixture/agy project",
   "title": null,
   "message_count": 2,
   "roles": ["System", "Assistant"],
@@ -11,6 +11,6 @@
   "model_name": "Gemini 3.1 Pro (High)",
   "has_tool_calls": false,
   "has_tool_results": false,
-  "known_lossy_fields": ["workspace", "title"],
+  "known_lossy_fields": ["title"],
   "notes": "What the reader does today. A subagent has no user prompt, so it gets no title, and nothing says whose subagent it is (bd-1owy)."
 }

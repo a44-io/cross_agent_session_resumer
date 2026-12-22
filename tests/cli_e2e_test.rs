@@ -7,7 +7,7 @@
 //! `FACTORY_HOME`) so they never touch real provider data.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -1978,6 +1978,68 @@ fn cli_converting_twice_mints_two_ids_and_keeps_the_source_id_unique() {
 
     let info = casr_json(&tmp, &["info", &source_id]);
     assert_eq!(info["provider"], "claude-code");
+}
+
+/// Copy the Antigravity fixtures into the sandbox. Returns the folder with the
+/// conversation databases.
+fn setup_agy_fixtures(tmp: &TempDir) -> PathBuf {
+    let from = fixtures_dir().join("antigravity/antigravity-cli");
+    let to = tmp.path().join("gemini/antigravity-cli");
+    for entry in walkdir::WalkDir::new(&from) {
+        let entry = entry.expect("walk the fixtures");
+        let target = to.join(entry.path().strip_prefix(&from).unwrap());
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(target).expect("create a folder");
+        } else {
+            fs::copy(entry.path(), target).expect("copy a file");
+        }
+    }
+    to.join("conversations")
+}
+
+#[test]
+fn cli_antigravity_sessions_belong_to_their_project() {
+    const ID: &str = "7a910000-0000-4000-8000-000000000001";
+    const WORKSPACE: &str = "/tmp/casr-fixture/agy project";
+    let tmp = TempDir::new().unwrap();
+    let databases = setup_agy_fixtures(&tmp);
+    let count_files = || fs::read_dir(&databases).unwrap().count();
+    let files_before = count_files();
+
+    let info = casr_json(&tmp, &["info", ID, "--source", "agy"]);
+    assert_eq!(info["workspace"], WORKSPACE);
+    assert_eq!(info["metadata"]["git_root"], WORKSPACE);
+    assert_eq!(info["metadata"]["repository"], "example/agy-project");
+    assert!(
+        !info.to_string().contains("example.invalid"),
+        "a remote URL can hold a token and must not be shown"
+    );
+
+    let listed = |workspace: &str| -> Vec<String> {
+        let list = casr_json(
+            &tmp,
+            &["list", "--workspace", workspace, "--provider", "agy"],
+        );
+        let items = list["items"].as_array().unwrap();
+        items
+            .iter()
+            .map(|item| item["session_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(listed(WORKSPACE).contains(&ID.to_string()));
+    assert!(listed("/tmp/casr-fixture/another project").is_empty());
+
+    // Run from an unrelated folder, without --workspace.
+    let resumed = casr_json(&tmp, &["resume", "cc", ID, "--source", "agy"]);
+    let written = Path::new(resumed["written_paths"][0].as_str().unwrap());
+    assert_eq!(
+        written.parent().unwrap().file_name().unwrap(),
+        casr::providers::claude_code::project_dir_key(Path::new(WORKSPACE)).as_str()
+    );
+    let warnings = resumed["warnings"].to_string();
+    assert!(!warnings.contains("no recorded workspace"), "{warnings}");
+
+    assert_eq!(count_files(), files_before, "casr left files behind");
 }
 
 #[test]

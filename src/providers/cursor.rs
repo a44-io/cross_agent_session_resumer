@@ -819,7 +819,7 @@ fn extract_workspace_from_composer(composer: &serde_json::Value) -> Option<PathB
 /// Handles:
 /// - `file:///path/to/project` → `/path/to/project`
 /// - `vscode-remote://ssh-remote+{host}/path` → `/path`
-fn parse_workspace_uri(uri: &str) -> Option<PathBuf> {
+pub(crate) fn parse_workspace_uri(uri: &str) -> Option<PathBuf> {
     if let Some(file_path) = uri.strip_prefix("file://") {
         let decoded = urlencoding::decode(file_path).ok()?;
         let path_str = decoded.as_ref();

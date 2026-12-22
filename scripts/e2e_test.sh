@@ -455,7 +455,7 @@ setup_gemini_fixture() {
 # Copies the conversations/<uuid>.db + brain/<uuid>/.../transcript.jsonl tree
 # from the fixture corpus. Echoes the conversation uuid (== session id).
 setup_agy_fixture() {
-    local uuid="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    local uuid="${1:-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"
     local src="$FIXTURES_DIR/antigravity/antigravity-cli"
     local dst="$GEMINI_HOME/antigravity-cli"
 
@@ -857,6 +857,20 @@ run_casr "info agy" --json info "$agy_sid" --source agy
 assert_exit_ok "info agy conversation succeeds"
 assert_json_field "agy info provider is antigravity" ".provider" "antigravity"
 assert_json_field "agy info model pinned" ".model_name" "Gemini 3.1 Pro (High)"
+
+# The folder of a conversation is in its database.
+log "TEST: Antigravity sessions belong to their project"
+reset_env
+agy_sid=$(setup_agy_fixture "7a910000-0000-4000-8000-000000000001")
+agy_ws="/tmp/casr-fixture/agy project"
+run_casr "list agy project" --json list --workspace "$agy_ws" --provider agy
+assert_exit_ok "list for an agy project succeeds"
+assert_json_field "list for an agy project shows its conversation" ".items[].session_id" "$agy_sid"
+# From this folder and without --workspace, it goes to the original one.
+run_casr "resume agy->cc workspace" --json resume cc "$agy_sid" --source agy
+assert_exit_ok "Antigravity→CC with a recorded folder succeeds"
+assert_json_field "agy→cc writes to the original project" \
+    '.written_paths[0] | contains("/-tmp-casr-fixture-agy-project/")' "true"
 
 # agy is read/resume-only: it must NOT accept being a conversion TARGET.
 log "TEST: Antigravity rejected as conversion target"

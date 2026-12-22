@@ -13,9 +13,9 @@
 //! - Conversation databases: `~/.gemini/antigravity-cli/conversations/<uuid>.db`
 //!   — stock SQLite (`SQLite format 3`, `user_version 1`). The `<uuid>`
 //!   (filename stem) is the conversation id passed to `agy --conversation
-//!   <uuid>`. The DB stores the trajectory as protobuf blobs (`steps`,
-//!   `trajectory_meta`, …), which are opaque, so it is used only to enumerate
-//!   conversations and (as a fallback) derive a title.
+//!   <uuid>`. The DB stores the trajectory as protobuf blobs (numbers in
+//!   [`schema`]). casr reads the workspace from it, and falls back to agy's
+//!   own cache, `cache/conversation_metadata.json`.
 //! - Clean transcript (preferred source): `~/.gemini/antigravity-cli/brain/
 //!   <uuid>/.system_generated/logs/transcript.jsonl` — one JSON object per
 //!   step with `step_index`, `source`, `type`, `status`, `created_at`,
@@ -51,6 +51,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use rusqlite::{Connection, OpenFlags};
 use tracing::{debug, trace};
 
 use crate::discovery::DetectionResult;
@@ -82,8 +83,10 @@ pub mod schema {
         pub const WORKSPACE_FOLDER_URI: u32 = 1;
         /// In a workspace: `file://` URI of the git root, if there is one.
         pub const WORKSPACE_GIT_ROOT_URI: u32 = 2;
-        /// In a workspace: `{1: "owner/name", 2: remote URL}`.
+        /// In a workspace: message `{1: "owner/name", 2: remote URL}`.
         pub const WORKSPACE_REPOSITORY: u32 = 3;
+        /// In a repository.
+        pub const WORKSPACE_REPOSITORY_NAME: u32 = 1;
         /// `google.protobuf.Timestamp`.
         pub const CREATED_AT: u32 = 2;
         /// Only set for subagents.
@@ -374,6 +377,19 @@ impl Provider for Antigravity {
             serde_json::Value::String(transcript.to_string_lossy().into_owned()),
         );
 
+        let info = conversation_info(path, &cli_dir, &uuid);
+        let workspace = info.workspace();
+        if !info.workspace_uris.is_empty() {
+            metadata.insert("workspace_uris".into(), info.workspace_uris.into());
+        }
+        if let Some(git_root) = info.git_root_uri.as_deref().and_then(file_uri_to_path) {
+            let git_root = git_root.to_string_lossy().into_owned();
+            metadata.insert("git_root".into(), git_root.into());
+        }
+        if let Some(repository) = info.repository {
+            metadata.insert("repository".into(), repository.into());
+        }
+
         debug!(
             session_id = uuid,
             messages = messages.len(),
@@ -383,7 +399,7 @@ impl Provider for Antigravity {
         Ok(CanonicalSession {
             session_id: uuid,
             provider_slug: "antigravity".to_string(),
-            workspace: None,
+            workspace,
             title,
             started_at,
             ended_at,
@@ -414,6 +430,186 @@ impl Provider for Antigravity {
     fn resume_command(&self, session_id: &str) -> String {
         format!("agy --conversation {session_id} --model \"{AGY_REQUIRED_MODEL}\"")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Conversation database
+// ---------------------------------------------------------------------------
+
+/// What agy records about a conversation besides its steps.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ConversationInfo {
+    /// URIs of all folders. The first is the one the conversation works in;
+    /// `agy --add-dir` adds more.
+    workspace_uris: Vec<String>,
+    git_root_uri: Option<String>,
+    /// `owner/name`. The remote URL next to it is left alone, because it can
+    /// hold an access token.
+    repository: Option<String>,
+}
+
+impl ConversationInfo {
+    /// Decode a `CortexTrajectoryMetadata`. `None` if it isn't protobuf.
+    fn decode(blob: &[u8]) -> Option<Self> {
+        use schema::metadata as field;
+
+        let texts = |message: &[u8], path: &[u32]| -> Option<Vec<String>> {
+            let texts = proto_values(message, path)?
+                .into_iter()
+                .filter_map(|value| String::from_utf8(value.to_vec()).ok())
+                .filter(|text| !text.is_empty());
+            Some(texts.collect())
+        };
+
+        let mut info = Self::default();
+        if let Some(own) = proto_values(blob, &[field::WORKSPACES])?.first() {
+            let first = |path: &[u32]| Some(texts(own, path)?.into_iter().next());
+            info.workspace_uris
+                .extend(first(&[field::WORKSPACE_FOLDER_URI])?);
+            info.git_root_uri = first(&[field::WORKSPACE_GIT_ROOT_URI])?;
+            info.repository = first(&[
+                field::WORKSPACE_REPOSITORY,
+                field::WORKSPACE_REPOSITORY_NAME,
+            ])?;
+        }
+        for uri in texts(blob, &[field::WORKSPACE_URIS])? {
+            if !info.workspace_uris.contains(&uri) {
+                info.workspace_uris.push(uri);
+            }
+        }
+        Some(info)
+    }
+
+    fn workspace(&self) -> Option<PathBuf> {
+        self.workspace_uris
+            .iter()
+            .find_map(|uri| file_uri_to_path(uri))
+    }
+}
+
+/// Info on a conversation: from its database, or from agy's cache if the
+/// database can't be read or names no folder. The cache can lag behind and
+/// has no entry for some conversations. Problems never fail the read.
+fn conversation_info(db_path: &Path, cli_dir: &Path, uuid: &str) -> ConversationInfo {
+    let from_db = read_info(db_path).unwrap_or_else(|error| {
+        debug!(uuid, error = %format!("{error:#}"), "can't read the Antigravity database");
+        ConversationInfo::default()
+    });
+    let (info, source) = if from_db.workspace().is_some() {
+        (from_db, "db")
+    } else {
+        let workspace_uris = cached_workspace_uris(cli_dir, uuid);
+        let cached = ConversationInfo {
+            workspace_uris,
+            ..Default::default()
+        };
+        if cached.workspace().is_some() {
+            (cached, "cache")
+        } else {
+            (from_db, "none")
+        }
+    };
+    debug!(uuid, source, workspace = ?info.workspace(), "Antigravity workspace");
+    info
+}
+
+fn read_info(db_path: &Path) -> anyhow::Result<ConversationInfo> {
+    let blob: Vec<u8> = open_db(db_path)?.query_row(
+        "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+        [],
+        |row| row.get(0),
+    )?;
+    ConversationInfo::decode(&blob).context("the metadata is not valid protobuf")
+}
+
+/// `conversations.<uuid>.summary.WorkspaceURIs` in agy's cache.
+fn cached_workspace_uris(cli_dir: &Path, uuid: &str) -> Vec<String> {
+    let path = cli_dir.join("cache").join("conversation_metadata.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let cache: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    cache["conversations"][uuid]["summary"]["WorkspaceURIs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|uri| uri.as_str().map(ToString::to_string))
+        .collect()
+}
+
+/// Open a conversation database for reading, without leaving files behind.
+///
+/// agy uses WAL mode. A plain read-only connection to such a database creates
+/// a `-wal` and a `-shm` file and can't remove them again. If there is no
+/// `-wal` file, no change is waiting in one, and the database can be opened as
+/// immutable, which creates nothing.
+fn open_db(path: &Path) -> anyhow::Result<Connection> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+
+    let conn = if Path::new(&wal).exists() {
+        Connection::open_with_flags(path, flags)?
+    } else {
+        let name = path.to_str().context("the path is not valid UTF-8")?;
+        let uri = format!("file:{}?immutable=1", urlencoding::encode(name));
+        Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
+    };
+    // agy may be writing. Listing sessions should not wait long for it.
+    conn.busy_timeout(std::time::Duration::from_millis(250))?;
+    Ok(conn)
+}
+
+/// The path of a local `file:///…` URI.
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    uri.starts_with("file:///")
+        .then(|| crate::providers::cursor::parse_workspace_uri(uri))
+        .flatten()
+}
+
+/// All strings, bytes or messages at `path` in a protobuf message, where every
+/// step of the path but the last is a nested message. Other fields are
+/// skipped. `None` if the message is cut off or not protobuf.
+fn proto_values<'a>(message: &'a [u8], path: &[u32]) -> Option<Vec<&'a [u8]>> {
+    let (&wanted, deeper) = path.split_first()?;
+    let mut found = Vec::new();
+    let mut rest = message;
+    while !rest.is_empty() {
+        let tag = proto_varint(&mut rest)?;
+        let size = match tag & 7 {
+            0 => {
+                proto_varint(&mut rest)?;
+                continue;
+            }
+            1 => 8,
+            2 => usize::try_from(proto_varint(&mut rest)?).ok()?,
+            5 => 4,
+            _ => return None, // Groups, which protobuf gave up long ago.
+        };
+        let (value, tail) = rest.split_at_checked(size)?;
+        rest = tail;
+        if tag & 7 == 2 && tag >> 3 == u64::from(wanted) {
+            if deeper.is_empty() {
+                found.push(value);
+            } else {
+                found.extend(proto_values(value, deeper)?);
+            }
+        }
+    }
+    Some(found)
+}
+
+fn proto_varint(rest: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let (&byte, tail) = rest.split_first()?;
+        *rest = tail;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -539,13 +735,183 @@ fn step_to_message(step: &serde_json::Value) -> Option<CanonicalMessage> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AGY_REQUIRED_MODEL, Antigravity, is_housekeeping_type, list_conversations_in,
-        role_for_source, step_to_message, unwrap_user_request,
+        AGY_REQUIRED_MODEL, Antigravity, ConversationInfo, conversation_info, file_uri_to_path,
+        is_housekeeping_type, list_conversations_in, open_db, proto_values, role_for_source,
+        step_to_message, unwrap_user_request,
     };
     use crate::model::MessageRole;
     use crate::providers::Provider;
     use serde_json::json;
     use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+
+    // -----------------------------------------------------------------------
+    // Conversation database
+    // -----------------------------------------------------------------------
+
+    /// A string or message field. Short ones only: tag and size are one byte.
+    fn proto(field: u8, value: &[u8]) -> Vec<u8> {
+        assert!(field < 16 && value.len() < 128);
+        let mut out = vec![field << 3 | 2, u8::try_from(value.len()).unwrap()];
+        out.extend(value);
+        out
+    }
+
+    #[test]
+    fn proto_values_finds_nested_and_repeated_fields() {
+        let mut message = vec![9 << 3, 0xac, 0x02]; // field 9: varint 300
+        message.extend([10 << 3 | 1, 1, 2, 3, 4, 5, 6, 7, 8]); // field 10: 64 bits
+        message.extend([11 << 3 | 5, 1, 2, 3, 4]); // field 11: 32 bits
+        message.extend(proto(1, &[proto(1, b"a"), proto(2, b"b")].concat()));
+        message.extend(proto(7, b"x"));
+        message.extend([0xaa, 0x01, 1, b'?']); // field 21, a tag of two bytes
+        message.extend(proto(7, b"y"));
+
+        let text = |path: &[u32]| proto_values(&message, path).expect("valid protobuf");
+        assert_eq!(text(&[1, 1]), [b"a"]);
+        assert_eq!(text(&[1, 2]), [b"b"]);
+        assert_eq!(text(&[7]), [b"x", b"y"]);
+        assert_eq!(text(&[21]), [b"?"]);
+        assert!(text(&[1, 3]).is_empty());
+        // Numbers have no value here, not even when they are asked for.
+        assert!(text(&[9]).is_empty() && text(&[10]).is_empty());
+        assert_eq!(proto_values(b"", &[1]), Some(vec![]));
+    }
+
+    #[test]
+    fn proto_values_rejects_what_is_not_protobuf() {
+        // Cut off anywhere inside a field, not between two.
+        let message = proto(1, &proto(1, b"file:///a"));
+        for end in 1..message.len() {
+            assert_eq!(proto_values(&message[..end], &[1, 1]), None, "{end} bytes");
+        }
+        assert_eq!(proto_values(&[0xff; 12], &[1]), None, "endless varint");
+        assert_eq!(proto_values(&[1 << 3 | 3], &[1]), None, "group");
+        let mut huge = vec![1 << 3 | 2];
+        huge.extend([0xff; 9]);
+        huge.push(1);
+        assert_eq!(proto_values(&huge, &[1]), None, "size beyond the end");
+    }
+
+    #[test]
+    fn metadata_lists_the_own_folder_first_and_every_folder_once() {
+        let own = [
+            proto(1, b"file:///work/b"),
+            proto(2, b"file:///work"),
+            proto(
+                3,
+                &[proto(1, b"o/r"), proto(2, b"https://t@h/o/r")].concat(),
+            ),
+        ];
+        let blob = [
+            proto(1, &own.concat()),
+            proto(1, &proto(1, b"file:///other")),
+            proto(7, b"file:///work/a"),
+            proto(7, b"file:///work/b"),
+        ];
+        assert_eq!(
+            ConversationInfo::decode(&blob.concat()),
+            Some(ConversationInfo {
+                workspace_uris: vec!["file:///work/b".into(), "file:///work/a".into()],
+                git_root_uri: Some("file:///work".into()),
+                repository: Some("o/r".into()),
+            })
+        );
+
+        // Only the flat list, and a folder on another machine ahead of it.
+        let blob = [proto(7, b"ssh://host/a"), proto(7, b"file:///work/a")].concat();
+        let info = ConversationInfo::decode(&blob).unwrap();
+        assert_eq!(info.workspace(), Some(PathBuf::from("/work/a")));
+        assert_eq!(ConversationInfo::decode(b"").unwrap().workspace(), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn file_uris_become_paths() {
+        let path = |uri| file_uri_to_path(uri).map(|path| path.to_string_lossy().into_owned());
+        assert_eq!(path("file:///a/b").as_deref(), Some("/a/b"));
+        assert_eq!(path("file:///a%20b/c").as_deref(), Some("/a b/c"));
+        assert_eq!(path("file:///caf%C3%A9").as_deref(), Some("/café"));
+        for other in ["", "/a/b", "https://example.invalid/a", "file://host/a"] {
+            assert_eq!(path(other), None, "{other}");
+        }
+    }
+
+    /// A database with a metadata row, in WAL mode like agy's.
+    fn write_db(path: &Path, workspace_uri: &str) -> rusqlite::Connection {
+        let _ = std::fs::remove_file(path);
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        db.execute_batch("CREATE TABLE trajectory_metadata_blob (id TEXT, data BLOB)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO trajectory_metadata_blob VALUES ('main', ?1)",
+            [proto(1, &proto(1, workspace_uri.as_bytes()))],
+        )
+        .unwrap();
+        db
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn workspace_comes_from_the_database_then_the_cache_then_nowhere() {
+        let (_guard, cli_dir) = make_agy_tree(&[("one", SAMPLE_TRANSCRIPT)]);
+        let db = cli_dir.join("conversations").join("one.db");
+        let workspace = || conversation_info(&db, &cli_dir, "one").workspace();
+        let cache = cli_dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let write_cache = |text: &str| {
+            std::fs::write(cache.join("conversation_metadata.json"), text).unwrap();
+        };
+
+        assert_eq!(workspace(), None, "a stub database and no cache");
+        write_cache("{ not json");
+        assert_eq!(workspace(), None, "a broken cache");
+        write_cache(r#"{"conversations":{"one":{"is_internal":true}}}"#);
+        assert_eq!(workspace(), None, "an entry without a summary");
+        write_cache(
+            r#"{"conversations":{"one":{"summary":{"WorkspaceURIs":["file:///cached"]}}}}"#,
+        );
+        assert_eq!(workspace(), Some(PathBuf::from("/cached")));
+
+        write_db(&db, "file:///recorded").close().unwrap();
+        assert_eq!(workspace(), Some(PathBuf::from("/recorded")));
+        // A database without a folder, as if a later agy moved the field.
+        write_db(&db, "").close().unwrap();
+        assert_eq!(workspace(), Some(PathBuf::from("/cached")));
+    }
+
+    #[test]
+    fn reading_a_database_leaves_no_files_and_sees_unwritten_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Characters that mean something in an SQLite URI.
+        let dir = tmp.path().join("50% of #1?");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("one.db");
+        let info = || conversation_info(&path, &dir, "one").workspace();
+
+        // agy is running: the row is only in the `-wal` file so far.
+        let agy = write_db(&path, "file:///live");
+        assert_eq!(files_in(&dir), ["one.db", "one.db-shm", "one.db-wal"]);
+        assert_eq!(info(), Some(PathBuf::from("/live")));
+
+        agy.close().unwrap();
+        assert_eq!(files_in(&dir), ["one.db"]);
+        assert_eq!(info(), Some(PathBuf::from("/live")));
+        assert_eq!(files_in(&dir), ["one.db"]);
+
+        // Reading never creates a database either.
+        assert!(open_db(&dir.join("missing.db")).is_err());
+        assert_eq!(files_in(&dir), ["one.db"]);
+    }
 
     // -----------------------------------------------------------------------
     // Role / type mapping
