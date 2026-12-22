@@ -31,6 +31,7 @@ use tracing::{debug, info, trace};
 use walkdir::WalkDir;
 
 use crate::discovery::DetectionResult;
+use crate::error::CasrError;
 use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, reindex_messages, truncate_title,
 };
@@ -548,6 +549,18 @@ impl Provider for Aider {
 
     fn storable_text(&self, text: &str) -> Option<String> {
         Some(storable_text(text))
+    }
+
+    fn rollback_write(&self, written: &WrittenSession) -> Result<(), CasrError> {
+        // The writer replaces the whole history file, so that is what goes
+        // back to its backup, or goes away if there was none before.
+        let mut files = written.clone();
+        for path in &mut files.paths {
+            if let Some((history_path, _)) = Self::parse_virtual_path(path) {
+                *path = history_path;
+            }
+        }
+        crate::pipeline::rollback_written_files(self.slug(), &files)
     }
 
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {

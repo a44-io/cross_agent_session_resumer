@@ -5,6 +5,7 @@
 //! providers can't produce on demand. Real-provider tests (second section)
 //! exercise the full pipeline with real CC/Codex/Gemini providers.
 
+mod fake_opencode;
 mod test_env;
 
 use std::{
@@ -19,9 +20,12 @@ use casr::{
     error::CasrError,
     model::{CanonicalMessage, CanonicalSession, MessageRole, ToolResult},
     pipeline::{ConversionPipeline, ConvertOptions, validate_session},
+    providers::aider::Aider,
     providers::claude_code::ClaudeCode,
     providers::codex::Codex,
+    providers::cursor::Cursor,
     providers::gemini::Gemini,
+    providers::opencode::OpenCode,
     providers::{Provider, WriteOptions, WrittenSession},
 };
 
@@ -1063,6 +1067,146 @@ impl Drop for EnvGuard {
             None => unsafe { std::env::remove_var(self.key) },
         }
     }
+}
+
+/// A real provider whose reader loses the last message, so that verification
+/// fails after a real write.
+struct Forgetful<P>(P);
+
+impl<P: Provider> Provider for Forgetful<P> {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn slug(&self) -> &str {
+        self.0.slug()
+    }
+    fn cli_alias(&self) -> &str {
+        self.0.cli_alias()
+    }
+    fn detect(&self) -> DetectionResult {
+        self.0.detect()
+    }
+    fn session_roots(&self) -> Vec<PathBuf> {
+        self.0.session_roots()
+    }
+    fn owns_session(&self, session_id: &str) -> Option<PathBuf> {
+        self.0.owns_session(session_id)
+    }
+    fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
+        let mut session = self.0.read_session(path)?;
+        session.messages.pop();
+        Ok(session)
+    }
+    fn write_session(
+        &self,
+        session: &CanonicalSession,
+        opts: &WriteOptions,
+    ) -> anyhow::Result<WrittenSession> {
+        self.0.write_session(session, opts)
+    }
+    fn resume_command(&self, session_id: &str) -> String {
+        self.0.resume_command(session_id)
+    }
+    fn stores_tool_blocks(&self) -> bool {
+        self.0.stores_tool_blocks()
+    }
+    fn keeps_results_with_calls(&self) -> bool {
+        self.0.keeps_results_with_calls()
+    }
+    fn storable_text(&self, text: &str) -> Option<String> {
+        self.0.storable_text(text)
+    }
+    fn rollback_write(&self, written: &WrittenSession) -> Result<(), CasrError> {
+        self.0.rollback_write(written)
+    }
+}
+
+/// Convert a mock session into `target`.
+fn convert_into(target: impl Provider + 'static) -> anyhow::Result<()> {
+    let source = MockProvider::new("Source", "src", "src", Vec::new());
+    source.set_owned_session("sid", "/mock/sid.json");
+    source.set_read_session("/mock/sid.json", valid_session_with_id("sid"));
+    let alias = target.cli_alias().to_string();
+    let pipeline = ConversionPipeline {
+        registry: ProviderRegistry::new(vec![Box::new(source), Box::new(target)]),
+    };
+    pipeline.convert(&alias, "sid", options(false, None))?;
+    Ok(())
+}
+
+/// Every row of every table.
+fn rows(db: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(db).expect("open the database");
+    let names = |sql: &str| -> Vec<String> {
+        let mut stmt = conn.prepare(sql).expect("prepare");
+        let columns = stmt.column_count();
+        let rows = stmt.query_map([], |row| {
+            let values = (0..columns).map(|i| row.get::<_, rusqlite::types::Value>(i));
+            values.collect::<Result<Vec<_>, _>>()
+        });
+        rows.expect("query")
+            .map(|row| format!("{:?}", row.expect("row")))
+            .collect()
+    };
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .expect("prepare")
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .map(|name| name.expect("name"))
+        .collect();
+    tables
+        .iter()
+        .flat_map(|table| names(&format!("SELECT '{table}', * FROM {table} ORDER BY 2")))
+        .collect()
+}
+
+/// These report `<file>/<session id>`, and share the file with other sessions.
+#[test]
+fn a_failed_verification_leaves_no_trace_in_shared_stores() {
+    let _lock = CC_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let legacy_db = tmp.path().join("legacy.db");
+    fake_opencode::create_legacy_db(&legacy_db);
+    let _env = [
+        EnvGuard::set("CURSOR_HOME", &tmp.path().join("cursor")),
+        EnvGuard::set("AIDER_HOME", &tmp.path().join("aider")),
+        EnvGuard::set("OPENCODE_DB_PATH", &legacy_db),
+    ];
+    let assert_rolled_back = |outcome: anyhow::Result<()>| {
+        let message = format!("{:#}", outcome.expect_err("verification should fail"));
+        assert!(message.contains("message count mismatch"), "{message}");
+        assert!(message.contains("rollback succeeded"), "{message}");
+    };
+
+    let cursor_db = tmp.path().join("cursor/User/globalStorage/state.vscdb");
+    assert_rolled_back(convert_into(Forgetful(Cursor)));
+    assert_eq!(rows(&cursor_db), [""; 0]);
+    convert_into(Cursor).expect("a good conversion");
+    let before = rows(&cursor_db);
+    assert_eq!(before.len(), 5, "one session with four messages");
+    assert_rolled_back(convert_into(Forgetful(Cursor)));
+    assert_eq!(rows(&cursor_db), before);
+
+    convert_into(OpenCode).expect("a good conversion");
+    let before = rows(&legacy_db);
+    assert_eq!(before.len(), 5, "one session with four messages");
+    assert_rolled_back(convert_into(Forgetful(OpenCode)));
+    assert_eq!(rows(&legacy_db), before);
+
+    let history = tmp.path().join("aider/.aider.chat.history.md");
+    let files = || -> Vec<_> {
+        let entries = fs::read_dir(history.parent().unwrap()).expect("read the folder");
+        entries.map(|e| e.expect("entry").file_name()).collect()
+    };
+    assert_rolled_back(convert_into(Forgetful(Aider)));
+    assert!(files().is_empty(), "{:?}", files());
+    // Without a line end, which the writer would add.
+    let text = "# aider chat started at 2026-01-01 00:00:00\n\n#### Hi  \n\nHello";
+    fs::write(&history, text).expect("write a history");
+    assert_rolled_back(convert_into(Forgetful(Aider)));
+    assert_eq!(fs::read_to_string(&history).expect("history"), text);
+    assert_eq!(files().len(), 1, "no backup left: {:?}", files());
 }
 
 fn fixtures_dir() -> PathBuf {

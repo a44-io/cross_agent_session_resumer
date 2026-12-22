@@ -1102,7 +1102,7 @@ After writing, casr reads the first written file with the target's own reader an
 - Each message's role bucket must match (`assistant`, or `user` for every other role, because formats like Claude Code JSONL only have user and assistant entries).
 - Each message's text must match exactly.
 
-On a mismatch or a read failure, casr removes the written files, restores the `--force` backup if there was one, and fails with `VerifyFailed` (for example `message count mismatch: wrote 12 messages, read back 11; rollback succeeded`). From OpenCode it removes the session with `opencode session delete`.
+On a mismatch or a read failure, casr removes the written files, restores the `--force` backup if there was one, and fails with `VerifyFailed` (for example `message count mismatch: wrote 12 messages, read back 11; rollback succeeded`). Where sessions share a file, only the new one goes: Cursor's rows are deleted from its database, Aider's history file goes back to its backup, and OpenCode removes the session with `opencode session delete`.
 
 ### Atomic writes
 

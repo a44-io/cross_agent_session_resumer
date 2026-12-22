@@ -34,6 +34,7 @@ use rusqlite::{Connection, OpenFlags};
 use tracing::{debug, info, trace, warn};
 
 use crate::discovery::DetectionResult;
+use crate::error::CasrError;
 use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, flatten_content, normalize_role,
     parse_timestamp, reindex_messages, truncate_title,
@@ -110,6 +111,27 @@ impl Cursor {
     fn virtual_session_path(db_path: &Path, composer_id: &str) -> PathBuf {
         let encoded = urlencoding::encode(composer_id);
         db_path.join(encoded.as_ref())
+    }
+
+    /// Split a virtual path back into the database and the composer id.
+    fn parse_virtual_path(path: &Path) -> Option<(PathBuf, String)> {
+        let db_path = path.parent().filter(|parent| parent.is_file())?;
+        let name = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
+        let composer_id = urlencoding::decode(name)
+            .map_or_else(|_| name.to_string(), std::borrow::Cow::into_owned);
+        Some((db_path.to_path_buf(), composer_id))
+    }
+
+    /// Remove one session: its metadata and its messages. A single statement,
+    /// so either all of it goes or nothing.
+    fn delete_session(db_path: &Path, composer_id: &str) -> anyhow::Result<()> {
+        let rows = Self::open_db_rw(db_path)?.execute(
+            "DELETE FROM cursorDiskKV
+             WHERE key = 'composerData:' || ?1 OR key GLOB 'bubbleId:' || ?1 || ':*'",
+            [composer_id],
+        )?;
+        debug!(db = %db_path.display(), composer_id, rows, "removed Cursor session");
+        Ok(())
     }
 
     /// Open a SQLite database read-only with a busy timeout.
@@ -492,17 +514,9 @@ impl Provider for Cursor {
         }
 
         // Path might be "db_path/encoded_composer_id" — virtual path from discovery.
-        let parent = path.parent();
-        let filename = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
-
-        if let Some(parent_path) = parent
-            && parent_path.is_file()
-        {
-            let composer_id = urlencoding::decode(filename)
-                .map(|s| s.into_owned())
-                .unwrap_or_else(|_| filename.to_string());
-            let conn = Self::open_db(parent_path)?;
-            return Self::read_composer_session(&conn, &composer_id, parent_path);
+        if let Some((db_path, composer_id)) = Self::parse_virtual_path(path) {
+            let conn = Self::open_db(&db_path)?;
+            return Self::read_composer_session(&conn, &composer_id, &db_path);
         }
 
         // Last resort: try opening as a DB directly.
@@ -543,7 +557,7 @@ impl Provider for Cursor {
             if let Ok(conn) = Self::open_db(&global_db) {
                 let ids = Self::list_composer_ids(&conn);
                 if ids.contains(&target_composer_id) {
-                    return Err(crate::error::CasrError::SessionConflict {
+                    return Err(CasrError::SessionConflict {
                         session_id: target_composer_id,
                         existing_path: global_db,
                     }
@@ -633,6 +647,20 @@ impl Provider for Cursor {
         // Cursor has no session-specific resume mechanism.
         // Best we can do is open Cursor.
         "cursor .".to_string()
+    }
+
+    fn rollback_write(&self, written: &WrittenSession) -> Result<(), CasrError> {
+        for path in &written.paths {
+            let removed = Self::parse_virtual_path(path)
+                .with_context(|| format!("{} is not a session in a database", path.display()))
+                .and_then(|(db_path, composer_id)| Self::delete_session(&db_path, &composer_id));
+            removed.map_err(|e| CasrError::SessionWriteError {
+                path: path.clone(),
+                provider: "cursor".to_string(),
+                detail: format!("failed to remove the unverified session: {e:#}"),
+            })?;
+        }
+        Ok(())
     }
 
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
@@ -1329,6 +1357,56 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&"session-a".to_string()));
         assert!(ids.contains(&"session-b".to_string()));
+    }
+
+    #[test]
+    fn a_rollback_removes_only_the_rows_of_its_session() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.vscdb");
+        let conn = create_test_db(&db_path);
+        for key in [
+            "composerData:abc",
+            "bubbleId:abc:1",
+            "bubbleId:abc:2",
+            // Neither the start of an id nor a mention of it is that session.
+            "composerData:abcd",
+            "bubbleId:abcd:1",
+            "bubbleId:other:abc:1",
+            "checkpointId:abc",
+        ] {
+            insert_kv(&conn, key, &json!({}));
+        }
+
+        let written = |path: PathBuf| WrittenSession {
+            paths: vec![path],
+            session_id: "abc".to_string(),
+            resume_command: String::new(),
+            backup_path: None,
+            warnings: Vec::new(),
+        };
+        let path = Cursor::virtual_session_path(&db_path, "abc");
+        Cursor.rollback_write(&written(path)).expect("rollback");
+        let left: Vec<String> = conn
+            .prepare("SELECT key FROM cursorDiskKV ORDER BY key")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            left,
+            [
+                "bubbleId:abcd:1",
+                "bubbleId:other:abc:1",
+                "checkpointId:abc",
+                "composerData:abcd",
+            ]
+        );
+
+        // Never the database itself.
+        let error = Cursor.rollback_write(&written(db_path.clone()));
+        assert!(error.is_err());
+        assert!(db_path.is_file());
     }
 
     #[test]
