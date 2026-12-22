@@ -416,6 +416,11 @@ impl Provider for Gemini {
             if let Some(ref t) = ts {
                 entry["timestamp"] = serde_json::Value::String(t.clone());
             }
+            // A native record has its own.
+            if native.is_null() && !msg.tool_calls.is_empty() {
+                entry["toolCalls"] =
+                    gemini_tool_calls(msg, ts.as_deref().unwrap_or(&start_time)).into();
+            }
 
             merge_gemini_extra_fields(&mut entry, native);
             json_messages.push(entry);
@@ -452,6 +457,10 @@ impl Provider for Gemini {
 
     fn resume_command(&self, session_id: &str) -> String {
         format!("gemini --resume {session_id}")
+    }
+
+    fn stores_tool_blocks(&self) -> bool {
+        true
     }
 
     fn keeps_results_with_calls(&self) -> bool {
@@ -719,6 +728,10 @@ fn gemini_tool_call_result_text(call: &serde_json::Value) -> String {
     }
 
     if let Some(result) = call.get("result") {
+        // A tool that ran and said nothing.
+        if result.pointer("/0/functionResponse/response/output") == Some(&"".into()) {
+            return String::new();
+        }
         let flat = flatten_content(result);
         if !flat.trim().is_empty() {
             return flat;
@@ -740,7 +753,14 @@ fn gemini_message_content(msg: &CanonicalMessage, native: &serde_json::Value) ->
         return content.clone();
     }
 
-    if msg.tool_calls.is_empty() && msg.tool_results.is_empty() {
+    // `toolCalls` has the results of calls in the same message. The pipeline
+    // leaves no others, but a session that didn't come through it can.
+    let stray_results: Vec<_> = msg
+        .tool_results
+        .iter()
+        .filter(|result| !msg.tool_calls.iter().any(|call| call.id == result.call_id))
+        .collect();
+    if stray_results.is_empty() {
         return serde_json::Value::String(msg.content.clone());
     }
 
@@ -751,15 +771,7 @@ fn gemini_message_content(msg: &CanonicalMessage, native: &serde_json::Value) ->
             "text": msg.content,
         }));
     }
-    for tc in &msg.tool_calls {
-        blocks.push(serde_json::json!({
-            "type": "tool_use",
-            "id": tc.id.as_deref().unwrap_or(""),
-            "name": tc.name,
-            "input": tc.arguments,
-        }));
-    }
-    for tr in &msg.tool_results {
+    for tr in stray_results {
         blocks.push(serde_json::json!({
             "type": "tool_result",
             "tool_use_id": tr.call_id.as_deref().unwrap_or(""),
@@ -767,12 +779,41 @@ fn gemini_message_content(msg: &CanonicalMessage, native: &serde_json::Value) ->
             "is_error": tr.is_error,
         }));
     }
+    serde_json::Value::Array(blocks)
+}
 
-    if blocks.is_empty() {
-        serde_json::Value::String(msg.content.clone())
-    } else {
-        serde_json::Value::Array(blocks)
-    }
+/// The `toolCalls` of a message: each call with its result, as in Gemini CLI's
+/// `ToolCallRecord` (`packages/core/src/services/chatRecordingTypes.ts`).
+fn gemini_tool_calls(msg: &CanonicalMessage, timestamp: &str) -> Vec<serde_json::Value> {
+    msg.tool_calls
+        .iter()
+        .map(|call| {
+            let mut record = serde_json::json!({
+                "id": call.id.as_deref().unwrap_or(""),
+                "name": call.name,
+                "args": call.arguments,
+                "status": "cancelled",
+                "timestamp": timestamp,
+            });
+            let result = msg.tool_results.iter().find(|r| r.call_id == call.id);
+            if let Some(result) = result {
+                let (status, key) = if result.is_error {
+                    ("error", "error")
+                } else {
+                    ("success", "output")
+                };
+                record["status"] = status.into();
+                record["result"] = serde_json::json!([{
+                    "functionResponse": {
+                        "id": call.id.as_deref().unwrap_or(""),
+                        "name": call.name,
+                        "response": { key: result.content },
+                    }
+                }]);
+            }
+            record
+        })
+        .collect()
 }
 
 fn merge_gemini_extra_fields(entry: &mut serde_json::Value, extra: &serde_json::Value) {
@@ -874,8 +915,9 @@ fn session_id_from_file(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Gemini, gemini_message_content, gemini_message_type, merge_gemini_extra_fields,
-        normalize_workspace_candidate, project_hash, session_filename,
+        Gemini, gemini_extract_tool_results, gemini_message_content, gemini_message_type,
+        gemini_tool_calls, merge_gemini_extra_fields, normalize_workspace_candidate, project_hash,
+        session_filename,
     };
     use serde_json::json;
     use std::path::Path;
@@ -950,8 +992,8 @@ mod tests {
     }
 
     #[test]
-    fn message_content_falls_back_to_tool_blocks_when_needed() {
-        let msg = CanonicalMessage {
+    fn tool_calls_are_written_with_their_results() {
+        let mut msg = CanonicalMessage {
             idx: 0,
             role: MessageRole::Assistant,
             content: "".to_string(),
@@ -970,12 +1012,37 @@ mod tests {
             extra: serde_json::Value::Null,
         };
 
+        assert_eq!(gemini_message_content(&msg, &msg.extra), json!(""));
+        let records = gemini_tool_calls(&msg, "2026-01-01T00:00:00Z");
+        assert_eq!(
+            records,
+            [json!({
+                "id": "call-7",
+                "name": "read_file",
+                "args": {"path": "README.md"},
+                "status": "success",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "result": [{"functionResponse": {
+                    "id": "call-7",
+                    "name": "read_file",
+                    "response": {"output": "ok"},
+                }}],
+            })]
+        );
+
+        // The reader gets back what was written, also for an empty output.
+        for (text, is_error) in [("ok", false), ("", false), ("broken", true)] {
+            msg.tool_results[0].content = text.to_string();
+            msg.tool_results[0].is_error = is_error;
+            let entry = json!({"toolCalls": gemini_tool_calls(&msg, "")});
+            assert_eq!(gemini_extract_tool_results(&entry, None), msg.tool_results);
+        }
+
+        // Without its call, a result stays in the content.
+        msg.tool_calls.clear();
         let content = gemini_message_content(&msg, &msg.extra);
-        let blocks = content
-            .as_array()
-            .expect("tool-rich Gemini content should serialize as array");
-        assert!(blocks.iter().any(|b| b["type"] == "tool_use"));
-        assert!(blocks.iter().any(|b| b["type"] == "tool_result"));
+        assert_eq!(content[0]["type"], "tool_result");
+        assert_eq!(content[0]["tool_use_id"], "call-7");
     }
 
     #[test]

@@ -1370,6 +1370,10 @@ impl Provider for OpenCode {
         "opencode".to_string()
     }
 
+    fn stores_tool_blocks(&self) -> bool {
+        true
+    }
+
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
         let db_files = Self::find_db_files();
         if db_files.is_empty() {
@@ -1509,14 +1513,6 @@ fn parse_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<ToolRes
     let mut content = text_chunks.join("\n");
     if content.trim().is_empty() {
         content = reasoning_chunks.join("\n");
-    }
-    if content.trim().is_empty() {
-        let result_texts: Vec<&str> = tool_results
-            .iter()
-            .map(|result| result.content.as_str())
-            .filter(|text| !text.trim().is_empty())
-            .collect();
-        content = result_texts.join("\n");
     }
 
     (content, tool_calls, tool_results)
@@ -1661,14 +1657,6 @@ fn parse_v1_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<Tool
     let mut content = text_chunks.join("\n");
     if content.trim().is_empty() {
         content = reasoning_chunks.join("\n");
-    }
-    if content.trim().is_empty() {
-        let result_texts: Vec<&str> = tool_results
-            .iter()
-            .map(|result| result.content.as_str())
-            .filter(|text| !text.trim().is_empty())
-            .collect();
-        content = result_texts.join("\n");
     }
 
     (content, tool_calls, tool_results)
@@ -1976,14 +1964,6 @@ fn parse_v2_assistant_content(
     let mut content = text_chunks.join("\n");
     if content.trim().is_empty() {
         content = reasoning_chunks.join("\n");
-    }
-    if content.trim().is_empty() {
-        let result_texts: Vec<&str> = tool_results
-            .iter()
-            .map(|result| result.content.as_str())
-            .filter(|text| !text.trim().is_empty())
-            .collect();
-        content = result_texts.join("\n");
     }
 
     (content, tool_calls, tool_results)
@@ -2473,13 +2453,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_parts_tool_result_fallback_when_no_text_or_reasoning() {
+    fn parse_parts_does_not_repeat_tool_output_as_text() {
         let raw = serde_json::json!([
             {"type":"tool_result","data":{"tool_call_id":"c1","content":"file contents here","is_error":false}}
         ]);
         let (content, _, tool_results) = parse_parts(&raw);
-        assert_eq!(content, "file contents here");
-        assert_eq!(tool_results.len(), 1);
+        assert_eq!(content, "");
+        assert_eq!(tool_results[0].content, "file contents here");
+
+        // 2.x keeps the output with the call.
+        let raw = serde_json::json!([
+            {"type": "tool", "id": "c1", "name": "read", "state": {
+                "status": "completed", "input": {"path": "a.rs"}, "output": "file contents here"
+            }}
+        ]);
+        let (content, tool_calls, tool_results) = parse_v2_assistant_content(&raw);
+        assert_eq!(content, "");
+        assert_eq!(tool_calls[0].name, "read");
+        assert_eq!(tool_results[0].content, "file contents here");
     }
 
     #[test]
@@ -3256,8 +3247,7 @@ INSERT INTO session (id, title, time_created) VALUES ('ses_partial', 'partial', 
         assert_eq!(results.len(), 1);
         assert!(results[0].is_error);
         assert_eq!(results[0].content, "file not found");
-        // No text or reasoning: content falls back to the tool result.
-        assert_eq!(content, "file not found");
+        assert_eq!(content, "");
     }
 
     #[test]
@@ -4289,10 +4279,7 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
         }]);
         let (text, _, results) = parse_v2_assistant_content(&content);
         assert_eq!(results[0].content, "hello\n[file: x.png]");
-        assert_eq!(
-            text, "hello\n[file: x.png]",
-            "result text stands in when there is no assistant text"
-        );
+        assert_eq!(text, "", "the assistant didn't say this");
 
         // Older betas: a bare `output` string.
         let content = serde_json::json!([{

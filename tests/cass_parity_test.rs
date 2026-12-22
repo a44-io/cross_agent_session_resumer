@@ -878,8 +878,12 @@ mod normalization_parity {
 
     #[test]
     fn flatten_tool_use_no_desc() {
-        let val = json!([{"type": "tool_use", "name": "Bash", "input": {"cmd": "ls"}}]);
+        let val = json!([{"type": "tool_use", "name": "Bash", "input": {"timeout": 5}}]);
         assert_eq!(flatten_content(&val), "[Tool: Bash]");
+        // CASS names only a description or a file path. casr also names the
+        // command, since a model has to continue from this text.
+        let val = json!([{"type": "tool_use", "name": "Bash", "input": {"cmd": "ls"}}]);
+        assert_eq!(flatten_content(&val), "[Tool: Bash - ls]");
     }
 
     #[test]

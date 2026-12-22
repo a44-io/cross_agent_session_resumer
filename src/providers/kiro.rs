@@ -460,6 +460,10 @@ impl Provider for Kiro {
     fn resume_command(&self, session_id: &str) -> String {
         format!("kiro-cli --resume-id {session_id}")
     }
+
+    fn stores_tool_blocks(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -725,6 +729,7 @@ fn message_to_envelope(msg: &CanonicalMessage) -> Option<serde_json::Value> {
 
     // Synthesize for messages that did not originate from Kiro.
     let kind = match msg.role {
+        MessageRole::User if !msg.tool_results.is_empty() => "ToolResults",
         MessageRole::User | MessageRole::System => "Prompt",
         MessageRole::Assistant => "AssistantMessage",
         MessageRole::Tool => "ToolResults",

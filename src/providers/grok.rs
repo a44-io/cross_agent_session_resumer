@@ -1102,6 +1102,10 @@ impl Provider for Grok {
         format!("grok --resume {session_id}")
     }
 
+    fn stores_tool_blocks(&self) -> bool {
+        true
+    }
+
     fn keeps_results_with_calls(&self) -> bool {
         true
     }

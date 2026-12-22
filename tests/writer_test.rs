@@ -317,8 +317,14 @@ fn providers_that_store_tool_blocks_return_them_as_written() {
         ),
         message(MessageRole::Assistant, "Done.", &[], &[]),
     ];
-    for (idx, msg) in session.messages.iter_mut().enumerate() {
-        msg.idx = idx;
+    // What the pipeline gives to a provider that keeps results with their calls.
+    let mut attached = session.clone();
+    attached.messages[1].tool_results = attached.messages.remove(2).tool_results;
+    attached.messages[2].tool_results = std::mem::take(&mut attached.messages[3].tool_results);
+    for session in [&mut session, &mut attached] {
+        for (idx, msg) in session.messages.iter_mut().enumerate() {
+            msg.idx = idx;
+        }
     }
 
     let registry = casr::discovery::ProviderRegistry::default_registry();
@@ -327,9 +333,14 @@ fn providers_that_store_tool_blocks_return_them_as_written() {
         if !provider.stores_tool_blocks() {
             continue;
         }
+        let session = if provider.keeps_results_with_calls() {
+            &attached
+        } else {
+            &session
+        };
         let slug = provider.slug();
         let written = provider
-            .write_session(&session, &WriteOptions { force: false })
+            .write_session(session, &WriteOptions { force: false })
             .unwrap_or_else(|e| panic!("{slug}: write failed: {e:#}"));
         let readback = provider
             .read_session(&written.paths[0])
@@ -349,7 +360,17 @@ fn providers_that_store_tool_blocks_return_them_as_written() {
     checked.sort();
     assert_eq!(
         checked,
-        ["amp", "claude-code", "cline", "codex", "openclaw"]
+        [
+            "amp",
+            "claude-code",
+            "cline",
+            "codex",
+            "gemini",
+            "grok",
+            "kiro",
+            "openclaw",
+            "opencode"
+        ]
     );
 }
 

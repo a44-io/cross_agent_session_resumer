@@ -5,7 +5,7 @@
 //! trait — concrete providers are wired in via the registry.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -445,7 +445,10 @@ session unless your cwd matches the written workspace."
                 .translate_harness_records(&mut canonical, target_provider);
 
             // 3d. Give tool results the place the target expects them in.
-            if !target_provider.keeps_results_with_calls() {
+            if target_provider.keeps_results_with_calls() {
+                let joined = join_tool_results(&mut canonical);
+                debug!(joined, "moved tool results to their calls");
+            } else {
                 let split = split_tool_results(&mut canonical);
                 debug!(split, "moved tool results out of assistant messages");
             }
@@ -532,29 +535,16 @@ session unless your cwd matches the written workspace."
         );
         all_warnings.extend(budget_warnings);
 
-        // 7b. Normalize tool-only messages with empty content.
-        //
-        // Some source formats (notably Codex with `originator: codex_exec`)
-        // produce canonical messages that have empty `content` but non-empty
-        // `tool_calls` and/or `tool_results`.  Target writers (e.g. Pi-Agent)
-        // synthesize readable content from tool metadata.  Unless we mirror
-        // that synthesis here the read-back verification will see a content
-        // mismatch ("wrote 0 bytes, read back N bytes").
-        //
-        // Fix: materialise the tool-call/result text into `content` on the
-        // canonical message itself so that write ↔ readback is consistent.
+        // 7b. Describe tool calls and results in the text for targets that
+        // store nothing else. This happens on the canonical message, so that
+        // read-back compares like with like.
         //
         // Targets with a form of their own for calls and results are left out.
         // They would hold each one twice, and the Anthropic API rejects a
         // replayed history with text next to the matching `tool_result`.
         if !target_provider.stores_tool_blocks() {
             for msg in &mut canonical.messages {
-                if msg.content.trim().is_empty() {
-                    let tool_text = msg.tool_text();
-                    if !tool_text.is_empty() {
-                        msg.content = tool_text;
-                    }
-                }
+                msg.describe_tools_in_text();
             }
         }
 
@@ -675,6 +665,43 @@ fn split_tool_results(session: &mut CanonicalSession) -> usize {
     session.messages = messages;
     reindex_messages(&mut session.messages);
     split
+}
+
+/// The reverse of [`split_tool_results`], for targets that keep a result with
+/// its call. A result without a call becomes text, since such a target has no
+/// other place for it. Returns how many messages had results to move.
+fn join_tool_results(session: &mut CanonicalSession) -> usize {
+    let mut joined = 0;
+    let mut callers: HashMap<String, usize> = HashMap::new();
+    let mut messages: Vec<CanonicalMessage> = Vec::with_capacity(session.messages.len());
+    for mut msg in std::mem::take(&mut session.messages) {
+        if msg.role == MessageRole::Assistant {
+            let ids = msg.tool_calls.iter().filter_map(|call| call.id.clone());
+            callers.extend(ids.map(|id| (id, messages.len())));
+            messages.push(msg);
+            continue;
+        }
+        if msg.tool_results.is_empty() {
+            messages.push(msg);
+            continue;
+        }
+        joined += 1;
+        for result in std::mem::take(&mut msg.tool_results) {
+            let caller = result.call_id.as_ref().and_then(|id| callers.get(id));
+            match caller {
+                Some(&caller) => messages[caller].tool_results.push(result),
+                None => msg.tool_results.push(result),
+            }
+        }
+        msg.describe_tools_in_text();
+        msg.tool_results.clear();
+        if !msg.content.trim().is_empty() {
+            messages.push(msg);
+        }
+    }
+    session.messages = messages;
+    reindex_messages(&mut session.messages);
+    joined
 }
 
 // ---------------------------------------------------------------------------
@@ -1678,6 +1705,26 @@ mod tests {
         msg
     }
 
+    /// Role, text, ids of the calls and ids of the results of each message.
+    fn tool_rows(session: &CanonicalSession) -> Vec<String> {
+        let row = |m: &CanonicalMessage| {
+            let calls: Vec<_> = m.tool_calls.iter().flat_map(|c| c.id.as_deref()).collect();
+            let results: Vec<_> = m
+                .tool_results
+                .iter()
+                .flat_map(|r| r.call_id.as_deref())
+                .collect();
+            format!(
+                "{} | {} | [{}] | [{}]",
+                message_role_label(&m.role),
+                m.content,
+                calls.join(", "),
+                results.join(", ")
+            )
+        };
+        session.messages.iter().map(row).collect()
+    }
+
     #[test]
     fn split_moves_results_behind_their_calls() {
         let mut stray = round_msg("", &[], &["gone"]);
@@ -1691,48 +1738,51 @@ mod tests {
         ]);
         assert_eq!(split_tool_results(&mut s), 3);
 
-        let shape: Vec<_> = s
-            .messages
-            .iter()
-            .map(|m| {
-                let calls: Vec<_> = m
-                    .tool_calls
-                    .iter()
-                    .filter_map(|c| c.id.as_deref())
-                    .collect();
-                let results: Vec<_> = m
-                    .tool_results
-                    .iter()
-                    .filter_map(|r| r.call_id.as_deref())
-                    .collect();
-                (
-                    message_role_label(&m.role),
-                    m.content.as_str(),
-                    calls.join(" "),
-                    results.join(" "),
-                )
-            })
-            .collect();
-        let row = |role: &str, content: &'static str, calls: &str, results: &str| {
-            (role.to_string(), content, calls.into(), results.into())
-        };
-        assert_eq!(
-            shape,
-            [
-                row("user", "hi", "", ""),
-                row("assistant", "Looking.", "a b", ""),
-                row("tool", "", "", "a b"),
-                row("assistant", "", "c d", ""),
-                row("tool", "", "", "d"),
-                row("tool", "", "", "gone"),
-                row("assistant", "Done.", "", ""),
-            ]
-        );
+        let split = [
+            "user | hi | [] | []",
+            "assistant | Looking. | [a, b] | []",
+            "tool |  | [] | [a, b]",
+            "assistant |  | [c, d] | []",
+            "tool |  | [] | [d]",
+            "tool |  | [] | [gone]",
+            "assistant | Done. | [] | []",
+        ];
+        assert_eq!(tool_rows(&s), split);
         assert_eq!(s.messages[5].timestamp, Some(7));
         assert_eq!(s.messages[6].idx, 6);
 
         assert_eq!(split_tool_results(&mut s), 0, "nothing left to move");
-        assert_eq!(s.messages.len(), 7);
+        assert_eq!(tool_rows(&s), split);
+    }
+
+    #[test]
+    fn join_moves_results_to_their_calls() {
+        let results = |role, content: &str, ids: &[&str]| CanonicalMessage {
+            role,
+            ..round_msg(content, &[], ids)
+        };
+        let mut s = budget_session(vec![
+            budget_msg(MessageRole::User, "hi"),
+            round_msg("Looking.", &["a", "b"], &[]),
+            results(MessageRole::User, "", &["b"]),
+            results(MessageRole::Tool, "", &["a"]),
+            round_msg("", &["c"], &[]),
+            results(MessageRole::User, "Then stop.", &["c"]),
+            results(MessageRole::Tool, "", &["gone"]),
+        ]);
+        assert_eq!(join_tool_results(&mut s), 4);
+        let joined = [
+            "user | hi | [] | []",
+            "assistant | Looking. | [a, b] | [b, a]",
+            "assistant |  | [c] | [c]",
+            "user | Then stop. | [] | []",
+            "tool | [Tool Output] output of gone | [] | []",
+        ];
+        assert_eq!(tool_rows(&s), joined);
+        assert_eq!(s.messages[4].idx, 4);
+
+        assert_eq!(join_tool_results(&mut s), 0, "nothing left to move");
+        assert_eq!(tool_rows(&s), joined);
     }
 
     #[test]

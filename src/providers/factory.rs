@@ -26,7 +26,7 @@ use tracing::{debug, info, trace};
 use crate::discovery::DetectionResult;
 use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
-    normalize_role, parse_timestamp, reindex_messages, truncate_title,
+    flatten_text, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
@@ -358,7 +358,7 @@ impl Provider for Factory {
 
                     let message_obj = val.get("message");
                     let content_value = message_obj.and_then(|m| m.get("content"));
-                    let content = content_value.map(flatten_content).unwrap_or_default();
+                    let content = content_value.map(flatten_text).unwrap_or_default();
                     let tool_calls = Self::extract_tool_calls(message_obj, content_value);
                     let tool_results = Self::extract_tool_results(message_obj, content_value);
 

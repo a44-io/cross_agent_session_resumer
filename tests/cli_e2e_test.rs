@@ -2211,16 +2211,54 @@ fn cli_sessions_with_tool_calls_convert_to_every_target() {
 }
 
 #[test]
+fn cli_text_only_targets_name_every_call_and_result_once() {
+    for target in ["cwb", "vib", "fac", "pi", "cur", "gpt", "aid"] {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("work");
+        fs::create_dir(&workspace).unwrap();
+        let id = setup_cc_tool_session(&tmp, &workspace);
+        let there = casr_json(&tmp, &["resume", target, &id]);
+        let path = PathBuf::from(there["written_paths"][0].as_str().unwrap());
+        // Cursor and Aider report a session inside a file.
+        let file = if path.is_file() {
+            path.as_path()
+        } else {
+            path.parent().unwrap()
+        };
+        let written = String::from_utf8_lossy(&fs::read(file).unwrap()).into_owned();
+        for expected in [
+            "[Tool: Read - t1]",
+            "[Tool: Read - t2]",
+            "One more.",
+            "[Tool: Read - t3]",
+            "[Tool Output] one",
+            "[Tool Error] no such file",
+            "[Tool Output] three",
+            "Stop after this.",
+        ] {
+            assert_eq!(written.matches(expected).count(), 1, "{target}: {expected}");
+        }
+    }
+}
+
+#[test]
 fn cli_native_tool_blocks_survive_a_round_trip() {
-    for target in ["cod", "cln", "amp", "ocl"] {
+    for target in ["cod", "cln", "amp", "ocl", "gmi", "opc", "kr", "grk"] {
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path().join("work");
         fs::create_dir(&workspace).unwrap();
         let id = setup_cc_tool_session(&tmp, &workspace);
 
         let there = casr_json(&tmp, &["resume", target, &id]);
-        let written = fs::read_to_string(there["written_paths"][0].as_str().unwrap()).unwrap();
-        assert!(!written.contains("[Tool: Read]"), "{target}: {written}");
+        let path = PathBuf::from(there["written_paths"][0].as_str().unwrap());
+        // OpenCode reports a session inside its database.
+        let file = if path.is_file() {
+            path.as_path()
+        } else {
+            path.parent().unwrap()
+        };
+        let written = String::from_utf8_lossy(&fs::read(file).unwrap()).into_owned();
+        assert!(!written.contains("[Tool: Read"), "{target}: {written}");
 
         let id = there["target_session_id"].as_str().unwrap();
         let back = casr_json(&tmp, &["resume", "cc", id, "--source", target]);

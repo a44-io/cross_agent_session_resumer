@@ -34,8 +34,8 @@ use tracing::{debug, info, trace};
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, normalize_role, parse_timestamp,
-    reindex_messages, truncate_title,
+    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, normalize_role,
+    parse_timestamp, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
@@ -67,8 +67,9 @@ impl PiAgent {
 
     /// Flatten Pi-Agent message content to a string.
     ///
-    /// Handles plain string content and arrays of typed blocks:
-    /// text, thinking, toolCall (image is skipped).
+    /// Handles plain string content and arrays of typed blocks: text and
+    /// thinking. Images are skipped, and [`Self::extract_tool_calls`] returns
+    /// the calls.
     fn flatten_content(content: &serde_json::Value) -> String {
         if let Some(s) = content.as_str() {
             return s.to_string();
@@ -86,14 +87,6 @@ impl PiAgent {
                             .get("thinking")
                             .and_then(|t| t.as_str())
                             .map(|t| format!("[Thinking] {t}")),
-                        Some("toolCall") => {
-                            let name = block
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown");
-                            Some(format!("[Tool: {name}]"))
-                        }
-                        Some("image") => None,
                         _ => None,
                     }
                 })
@@ -272,15 +265,27 @@ impl Provider for PiAgent {
                     let role = normalize_role(normalized);
 
                     let content_val = msg.get("content");
-                    let content = content_val.map(Self::flatten_content).unwrap_or_default();
-
-                    if content.trim().is_empty() {
-                        continue;
-                    }
-
+                    let mut content = content_val.map(Self::flatten_content).unwrap_or_default();
                     let tool_calls = content_val
                         .map(Self::extract_tool_calls)
                         .unwrap_or_default();
+
+                    // casr writes results as text, without the id of the call.
+                    let mut tool_results = Vec::new();
+                    if role == MessageRole::Tool
+                        && let Some(id) = msg.get("toolCallId").and_then(|v| v.as_str())
+                    {
+                        tool_results.push(ToolResult {
+                            call_id: Some(id.to_string()),
+                            content: std::mem::take(&mut content),
+                            is_error: msg["isError"] == true,
+                        });
+                    }
+
+                    if content.trim().is_empty() && tool_calls.is_empty() && tool_results.is_empty()
+                    {
+                        continue;
+                    }
 
                     let ts = val.get("timestamp").and_then(parse_timestamp);
 
@@ -308,7 +313,7 @@ impl Provider for PiAgent {
                         timestamp: ts,
                         author,
                         tool_calls,
-                        tool_results: vec![],
+                        tool_results,
                         extra: val,
                     });
                 }
@@ -438,39 +443,17 @@ impl Provider for PiAgent {
                 MessageRole::Other(r) => r.as_str(),
             };
 
-            // For tool-result-only messages (empty content, no tool_calls),
-            // synthesize readable content from the tool results so the Pi
-            // reader won't skip the message on read-back.
-            let effective_content = if msg.content.trim().is_empty()
-                && msg.tool_calls.is_empty()
-                && !msg.tool_results.is_empty()
-            {
-                msg.tool_results
-                    .iter()
-                    .map(|tr| {
-                        if tr.is_error {
-                            format!("[Tool Error] {}", tr.content)
-                        } else {
-                            format!("[Tool Output] {}", tr.content)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
+            // The pipeline has described calls and results in the text. A
+            // session that didn't come through it can lack one.
+            let effective_content = if msg.content.trim().is_empty() {
+                msg.tool_text()
             } else {
                 msg.content.clone()
             };
 
             // Build content: always an array of typed blocks so Pi's JS
             // `message.content.some(...)` never receives a plain string.
-            //
-            // We intentionally emit only a text block here — no toolCall
-            // blocks.  Pi's reader (`flatten_content`) extracts text from
-            // both "text" AND "toolCall" blocks, so emitting both would
-            // cause the read-back content to double up (e.g. "[Tool: shell]"
-            // appearing in both the text block and the toolCall block).
-            // Since the pipeline already normalises tool-call / tool-result
-            // info into `effective_content`, a single text block is both
-            // sufficient and round-trip-safe.
+            // No toolCall blocks, since the text names the calls.
             let blocks = vec![serde_json::json!({
                 "type": "text",
                 "text": effective_content,
@@ -713,9 +696,31 @@ mod tests {
         );
         let session = read_piagent(&[&line]);
 
-        assert!(session.messages[0].content.contains("[Tool: read_file]"));
+        assert_eq!(session.messages[0].content, "Let me check.");
         assert_eq!(session.messages[0].tool_calls.len(), 1);
         assert_eq!(session.messages[0].tool_calls[0].name, "read_file");
+    }
+
+    #[test]
+    fn reader_keeps_native_calls_and_results_out_of_the_text() {
+        let session = read_piagent(&[
+            r#"{"type":"message","timestamp":"2025-12-01T10:00:00Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"/test.rs"}}]}}"#,
+            r#"{"type":"message","timestamp":"2025-12-01T10:00:01Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"read","content":[{"type":"text","text":"no such file"}],"isError":true}}"#,
+            // As casr writes them.
+            r#"{"type":"message","timestamp":"2025-12-01T10:00:02Z","message":{"role":"toolResult","content":[{"type":"text","text":"[Tool Output] fine"}]}}"#,
+        ]);
+        let [call, result, written] = &session.messages[..] else {
+            panic!("{:?}", session.messages);
+        };
+        assert_eq!(call.content, "");
+        assert_eq!(call.tool_calls[0].id.as_deref(), Some("c1"));
+        assert_eq!(result.role, MessageRole::Tool);
+        assert_eq!(result.content, "");
+        assert_eq!(result.tool_results[0].call_id.as_deref(), Some("c1"));
+        assert_eq!(result.tool_results[0].content, "no such file");
+        assert!(result.tool_results[0].is_error);
+        assert_eq!(written.content, "[Tool Output] fine");
+        assert!(written.tool_results.is_empty());
     }
 
     #[test]

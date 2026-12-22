@@ -106,12 +106,60 @@ impl CanonicalMessage {
         let calls = self
             .tool_calls
             .iter()
-            .map(|call| format!("[Tool: {}]", call.name));
+            .map(|call| tool_call_label(&call.name, &call.arguments));
         let results = self.tool_results.iter().map(|result| {
             let label = if result.is_error { "Error" } else { "Output" };
             format!("[Tool {label}] {}", result.content)
         });
         calls.chain(results).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Put [`Self::tool_text`] into the text: what the assistant says comes
+    /// before its calls, what a user adds to a result comes after it.
+    pub fn describe_tools_in_text(&mut self) {
+        let tools = self.tool_text();
+        if tools.is_empty() {
+            return;
+        }
+        self.content = if self.content.trim().is_empty() {
+            tools
+        } else if self.role == MessageRole::Assistant {
+            format!("{}\n{tools}", self.content)
+        } else {
+            format!("{tools}\n{}", self.content)
+        };
+    }
+}
+
+/// A tool call as text, such as `[Tool: Read - src/main.rs]`. The argument that
+/// says most about the call follows the name: its first line, if it is a text.
+#[must_use]
+pub fn tool_call_label(name: &str, arguments: &serde_json::Value) -> String {
+    const TELLING: [&str; 10] = [
+        "command",
+        "cmd",
+        "description",
+        "file_path",
+        "filePath",
+        "pattern",
+        "path",
+        "query",
+        "url",
+        "prompt",
+    ];
+    // Codex keeps the arguments as JSON in a string.
+    let parsed = arguments
+        .as_str()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let arguments = parsed.as_ref().unwrap_or(arguments);
+    let about = TELLING
+        .iter()
+        .filter_map(|key| arguments.get(key)?.as_str())
+        .map(|text| truncate_title(text.trim(), 200))
+        .find(|text| !text.is_empty());
+    match about {
+        Some(about) => format!("[Tool: {name} - {about}]"),
+        None => format!("[Tool: {name}]"),
     }
 }
 
@@ -212,18 +260,8 @@ fn flatten(value: &serde_json::Value, with_tool_calls: bool) -> String {
                                     .get("name")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("unknown");
-                                let desc =
-                                    obj.get("input")
-                                        .and_then(|v| v.as_object())
-                                        .and_then(|inp| {
-                                            inp.get("description")
-                                                .or_else(|| inp.get("file_path"))
-                                                .and_then(|v| v.as_str())
-                                        });
-                                match desc {
-                                    Some(d) => parts.push(format!("[Tool: {name} - {d}]")),
-                                    None => parts.push(format!("[Tool: {name}]")),
-                                }
+                                let input = obj.get("input").unwrap_or(&serde_json::Value::Null);
+                                parts.push(tool_call_label(name, input));
                             }
                             _ => {
                                 // Object without recognized type but with text field.
@@ -910,6 +948,66 @@ mod tests {
             "Reading.\n[Tool: Read - a]\nDone."
         );
         assert_eq!(flatten_text(&json!("plain")), "plain");
+    }
+
+    #[test]
+    fn tool_call_label_names_the_telling_argument() {
+        let label = |arguments| tool_call_label("X", &arguments);
+        assert_eq!(label(json!({})), "[Tool: X]");
+        assert_eq!(label(json!(null)), "[Tool: X]");
+        assert_eq!(label(json!("not json")), "[Tool: X]");
+        assert_eq!(
+            label(json!({"description": "List files", "command": "ls -la\nwc"})),
+            "[Tool: X - ls -la]"
+        );
+        assert_eq!(
+            label(json!({"command": ["ls"], "path": "src"})),
+            "[Tool: X - src]"
+        );
+        assert_eq!(
+            label(json!(r#"{"cmd": "make", "timeout": 5}"#)),
+            "[Tool: X - make]"
+        );
+        let long = label(json!({"query": "a".repeat(300)}));
+        assert_eq!(long, format!("[Tool: X - {}...]", "a".repeat(200)));
+    }
+
+    #[test]
+    fn tools_are_described_around_the_text() {
+        let described = |role, text: &str, call: bool, result: bool| {
+            let mut message = msg(0, role, text);
+            if call {
+                message.tool_calls.push(ToolCall {
+                    id: None,
+                    name: "Read".to_string(),
+                    arguments: json!({"file_path": "a.rs"}),
+                });
+            }
+            if result {
+                message.tool_results.push(ToolResult {
+                    call_id: None,
+                    content: "fine".to_string(),
+                    is_error: false,
+                });
+            }
+            message.describe_tools_in_text();
+            message.content
+        };
+        use MessageRole::{Assistant, User};
+        assert_eq!(described(Assistant, "Hi.", false, false), "Hi.");
+        assert_eq!(
+            described(Assistant, "Reading.", true, false),
+            "Reading.\n[Tool: Read - a.rs]"
+        );
+        assert_eq!(
+            described(Assistant, " ", true, false),
+            "[Tool: Read - a.rs]"
+        );
+        assert_eq!(described(User, "", false, true), "[Tool Output] fine");
+        assert_eq!(
+            described(User, "Then stop.", false, true),
+            "[Tool Output] fine\nThen stop."
+        );
     }
 
     #[test]
