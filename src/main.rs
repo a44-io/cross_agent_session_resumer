@@ -59,7 +59,7 @@ enum Command {
     Resume {
         /// Target provider alias (cc, cod, gmi, agy, cur, cln, aid, amp, opc, gpt).
         target: String,
-        /// Session ID to convert.
+        /// Session ID to convert, or at least its first 8 characters.
         session_id: String,
 
         /// Show what would happen without writing anything.
@@ -135,7 +135,7 @@ enum Command {
 
     /// Show details for a specific session.
     Info {
-        /// Session ID to inspect.
+        /// Session ID to inspect, or at least its first 8 characters.
         session_id: String,
 
         /// Enrich output with filesystem-derived data (e.g. repo_name from git root).
@@ -1572,6 +1572,10 @@ fn cmd_info(
     let source_hint = source.as_deref().map(casr::discovery::SourceHint::parse);
     let resolved = registry.resolve_session(session_id, source_hint.as_ref())?;
     let session = resolved.provider.read_session(&resolved.path)?;
+    let warnings: Vec<String> = resolved
+        .completion_warning(session_id)
+        .into_iter()
+        .collect();
 
     let native_name = casr::model::native_name_from_metadata(&session.metadata);
     // The tail shows when `--peek` is passed OR `--peek-lines N` is given on its
@@ -1612,6 +1616,7 @@ fn cmd_info(
             workspace_name_source,
             repo_name,
             transcript_tail,
+            warnings,
         };
         println!("{}", serde_json::to_string_pretty(&response)?);
     } else {
@@ -1648,6 +1653,9 @@ fn cmd_info(
             "  {} {user_count} user, {asst_count} assistant",
             "Roles:".dimmed()
         );
+        for warning in &warnings {
+            println!("  {} {warning}", "⚠".yellow());
+        }
 
         if let Some(ref tail) = transcript_tail {
             println!(

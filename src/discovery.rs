@@ -10,6 +10,7 @@
 //! 1. If `--source <path>` → bypass discovery, resolve directly to file.
 //! 2. If `--source <alias>` → only search that provider.
 //! 3. Otherwise → search all installed providers, detect ambiguity.
+//! 4. If that finds nothing → look for sessions whose ID starts with the input.
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -73,6 +74,18 @@ pub struct ResolvedSession<'a> {
     pub provider: &'a dyn Provider,
     /// Path to the native session file.
     pub path: PathBuf,
+    /// The whole session ID, if the user typed only the start of it.
+    pub completed_id: Option<String>,
+}
+
+impl ResolvedSession<'_> {
+    /// What to tell a user who typed only the start of the ID, `typed`.
+    #[must_use]
+    pub fn completion_warning(&self, typed: &str) -> Option<String> {
+        let id = self.completed_id.as_deref()?;
+        let provider = self.provider.slug();
+        Some(format!("Resolved '{typed}' to {id} ({provider})."))
+    }
 }
 
 impl std::fmt::Debug for ResolvedSession<'_> {
@@ -191,7 +204,10 @@ impl ProviderRegistry {
     /// 3. Otherwise, search all installed providers via fast-path ownership checks.
     /// 4. Exactly one match → return it.
     /// 5. Multiple matches → [`CasrError::AmbiguousSessionId`].
-    /// 6. No matches → [`CasrError::SessionNotFound`] with diagnostics.
+    /// 6. No matches → the one session whose ID starts with `session_id`, if
+    ///    that is at least [`MIN_ID_START`] characters long. Several are
+    ///    ambiguous too.
+    /// 7. Still nothing → [`CasrError::SessionNotFound`] with diagnostics.
     pub fn resolve_session(
         &self,
         session_id: &str,
@@ -239,6 +255,7 @@ impl ProviderRegistry {
                     return Ok(ResolvedSession {
                         provider: provider.as_ref(),
                         path: path.to_path_buf(),
+                        completed_id: None,
                     });
                 }
             }
@@ -258,6 +275,7 @@ impl ProviderRegistry {
             return Ok(ResolvedSession {
                 provider,
                 path: path.to_path_buf(),
+                completed_id: None,
             });
         }
 
@@ -304,6 +322,7 @@ impl ProviderRegistry {
             return Ok(ResolvedSession {
                 provider,
                 path: path.to_path_buf(),
+                completed_id: None,
             });
         }
 
@@ -342,7 +361,11 @@ impl ProviderRegistry {
                     session_id,
                     "resolved session via alias hint"
                 );
-                Ok(ResolvedSession { provider, path })
+                Ok(ResolvedSession {
+                    provider,
+                    path,
+                    completed_id: None,
+                })
             }
             None => {
                 let roots: Vec<String> = provider
@@ -355,7 +378,7 @@ impl ProviderRegistry {
                     ?roots,
                     "session not found in hinted provider"
                 );
-                Err(not_found(session_id, &[provider]))
+                resolve_by_start(session_id, &[provider])
             }
         }
     }
@@ -392,8 +415,8 @@ impl ProviderRegistry {
 
         match matches.len() {
             0 => {
-                debug!(session_id, "session not found in any provider");
-                Err(not_found(session_id, &providers_checked))
+                debug!(session_id, "no provider has a session with this id");
+                resolve_by_start(session_id, &providers_checked)
             }
             1 => {
                 let (provider, path) = matches.into_iter().next().expect("checked len==1");
@@ -403,7 +426,11 @@ impl ProviderRegistry {
                     session_id,
                     "unique session match"
                 );
-                Ok(ResolvedSession { provider, path })
+                Ok(ResolvedSession {
+                    provider,
+                    path,
+                    completed_id: None,
+                })
             }
             _ => {
                 let candidates: Vec<Candidate> = matches
@@ -454,21 +481,67 @@ fn find_in_provider(provider: &dyn Provider, session_id: &str) -> Option<PathBuf
     provider.owns_session(session_id)
 }
 
-/// The most sessions an error for an unknown ID suggests.
+/// How many characters of an ID casr needs to find its session. Shorter ones
+/// only get suggestions.
+pub const MIN_ID_START: usize = 8;
+
+/// The most sessions an error suggests for an ID that is too short.
 const MAX_SUGGESTIONS: usize = 5;
 
-/// The error for an ID none of `providers` has. It suggests the sessions whose
-/// ID starts with it.
-fn not_found(session_id: &str, providers: &[&dyn Provider]) -> CasrError {
-    let candidates = sessions_starting_with(providers, session_id)
-        .take(MAX_SUGGESTIONS)
+/// The most sessions an error lists for the start of several IDs. Some IDs
+/// start with the time, so a few characters can fit hundreds.
+const MAX_AMBIGUOUS: usize = 10;
+
+/// Find a session by the start of its ID, once no provider has `session_id` as
+/// a whole one. Only a single match counts, and only of [`MIN_ID_START`]
+/// characters or more.
+fn resolve_by_start<'a>(
+    session_id: &str,
+    providers: &[&'a dyn Provider],
+) -> Result<ResolvedSession<'a>, CasrError> {
+    let is_long_enough = session_id.chars().count() >= MIN_ID_START;
+    let limit = if is_long_enough {
+        MAX_AMBIGUOUS
+    } else {
+        MAX_SUGGESTIONS
+    };
+    let mut matches: Vec<PrefixMatch<'a>> = sessions_starting_with(providers, session_id)
+        .take(limit)
+        .collect();
+
+    if is_long_enough && matches.len() == 1 {
+        let found = matches.remove(0);
+        info!(
+            provider = found.provider.name(),
+            path = %found.path.display(),
+            typed = session_id,
+            session_id = found.session_id,
+            "resolved session by the start of its id"
+        );
+        return Ok(ResolvedSession {
+            provider: found.provider,
+            path: found.path,
+            completed_id: Some(found.session_id),
+        });
+    }
+
+    let candidates: Vec<Candidate> = matches
+        .iter()
         .map(|found| candidate(found.provider, &found.session_id, &found.path))
         .collect();
-    CasrError::SessionNotFound {
-        session_id: session_id.to_string(),
-        providers_checked: providers.iter().map(|p| p.name().to_string()).collect(),
-        candidates,
-    }
+    let session_id = session_id.to_string();
+    Err(if is_long_enough && !candidates.is_empty() {
+        CasrError::AmbiguousSessionId {
+            session_id,
+            candidates,
+        }
+    } else {
+        CasrError::SessionNotFound {
+            session_id,
+            providers_checked: providers.iter().map(|p| p.name().to_string()).collect(),
+            candidates,
+        }
+    })
 }
 
 /// Describe a session for an error. Reads it for its project folder.
@@ -500,12 +573,11 @@ fn sessions_starting_with<'a>(
     providers: &[&'a dyn Provider],
     prefix: &str,
 ) -> impl Iterator<Item = PrefixMatch<'a>> + use<'a> {
-    let started = Instant::now();
-    let mut considered = 0;
     let mut found: Vec<(Option<SystemTime>, PrefixMatch<'a>)> = Vec::new();
     for &provider in providers.iter().filter(|_| !prefix.is_empty()) {
+        let started = Instant::now();
         let ids = possible_session_ids(provider);
-        considered += ids.len();
+        let considered = ids.len();
         let mut seen: HashSet<String> = HashSet::new();
         for (session_id, path) in ids {
             let is_match = session_id
@@ -523,14 +595,15 @@ fn sessions_starting_with<'a>(
                 ));
             }
         }
+        debug!(
+            provider = provider.name(),
+            prefix,
+            considered,
+            matches = seen.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "searched for session ids by their start"
+        );
     }
-    debug!(
-        prefix,
-        considered,
-        matches = found.len(),
-        elapsed_ms = started.elapsed().as_millis(),
-        "searched for session ids by their start"
-    );
     // Sessions in one database share a time and keep the order of its list.
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     found.into_iter().filter_map(|(_, found)| {

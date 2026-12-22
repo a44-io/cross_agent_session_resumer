@@ -378,6 +378,19 @@ fn discovery_and_reader_scalability_regression() {
         "discovery(miss) budget exceeded: {miss_ms}ms > {DISCOVERY_MISS_BUDGET_MS}ms"
     );
 
+    // The start of 399 ids, which are searched for once no whole id matches.
+    let start_shared = Instant::now();
+    let shared = registry.resolve_session("cc-noise", None);
+    let shared_ms = start_shared.elapsed().as_millis();
+    assert!(
+        matches!(shared, Err(CasrError::AmbiguousSessionId { .. })),
+        "the start of many ids should be ambiguous"
+    );
+    assert!(
+        shared_ms <= DISCOVERY_MISS_BUDGET_MS,
+        "discovery(start of many ids) budget exceeded: {shared_ms}ms > {DISCOVERY_MISS_BUDGET_MS}ms"
+    );
+
     let perf_dir = tmp.path().join("reader-perf");
     fs::create_dir_all(&perf_dir).expect("create perf dir");
 
@@ -409,6 +422,7 @@ fn discovery_and_reader_scalability_regression() {
             "found_budget_ms": DISCOVERY_FOUND_BUDGET_MS,
             "miss_elapsed_ms": miss_ms,
             "miss_budget_ms": DISCOVERY_MISS_BUDGET_MS,
+            "start_of_many_ids_elapsed_ms": shared_ms,
             "resolved_provider": resolved.provider.slug(),
             "resolved_path": resolved.path,
         },

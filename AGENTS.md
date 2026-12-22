@@ -311,6 +311,7 @@ cross_agent_session_resumer/
 ### CLI Surface
 
 - Primary flow: `casr resume <target-alias> <session-id>` (shorthand: `casr -cod <session-id>`)
+- `<session-id>` can be the first 8 or more characters of an ID, if they fit one session (`resolve_by_start` in `discovery.rs`). A whole ID always wins.
 - Inspection flows:
   - `casr list`
   - `casr info <session-id>`

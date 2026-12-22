@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, changes 17 and 18 about tool calls and results in all others, and change 19 about OpenCode as a target.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, changes 17 and 18 about tool calls and results in all others, change 19 about OpenCode as a target, and change 20 about finding a session by its ID.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -146,7 +146,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 6 | **Claude Code reader, rewinds and forks** | Every entry was read in file order. Rewinding to an earlier message, or resuming one with `claude --fork-session`, leaves the abandoned branch in the file, so a question asked again appeared twice, each copy followed by its own answer. | The reader follows the `parentUuid` tree and keeps the live branch. Details in [Claude Code](#claude-code) under Provider Format Notes. |
 | 7 | **Codex, paginated history** | The thread was left in Codex's legacy history format. Codex resumed it, but rewinding or editing a prompt failed with `thread/revert only supports paginated threads`. | Once the conversion verifies, casr runs Codex's own `codex migrate-rollouts --thread <id> --apply`, which moves the thread to paginated history and keeps the model-visible history byte for byte. Details in [Paginated history](#paginated-history). |
 | 8 | **Session IDs, other writers** | ClawdBot, Vibe, Factory, OpenClaw, OpenCode and Pi-Agent sessions kept the source session's ID. Converting a session again failed with `SessionConflict`, the source ID then matched several providers, and `--enrich --force` within one provider replaced the source session. | Every writer mints a new ID, and the pipeline rejects a writer that returns the source's. |
-| 9 | **Codex reader, rewinds and lookup** | Codex continues a rewound thread in a second rollout file. casr read only the first one, so it converted the abandoned turns and none of the new ones. Any ending of an ID also matched, so `casr resume cc 41` converted some session whose ID ends in `41`. | casr takes the thread's newest file and reads the earlier files it continues, up to where each one was left. Rollouts that Codex has compressed (`.jsonl.zst`), which casr used to skip, are read too. Only whole IDs match. Details in [Reading Codex sessions](#reading-codex-sessions). |
+| 9 | **Codex reader, rewinds and lookup** | Codex continues a rewound thread in a second rollout file. casr read only the first one, so it converted the abandoned turns and none of the new ones. Any ending of an ID also matched, so `casr resume cc 41` converted some session whose ID ends in `41`. | casr takes the thread's newest file and reads the earlier files it continues, up to where each one was left. Rollouts that Codex has compressed (`.jsonl.zst`), which casr used to skip, are read too. The ending of an ID matches nothing. Details in [Reading Codex sessions](#reading-codex-sessions). |
 | 10 | **Claude Code, several accounts** | casr looked only in `CLAUDE_HOME` or `~/.claude` and ignored `CLAUDE_CONFIG_DIR`, the variable Claude Code itself reads. Sessions of a second account weren't found, and conversions into Claude Code landed in the first account. | Without `CLAUDE_HOME`, casr reads and writes in `CLAUDE_CONFIG_DIR`. |
 | 11 | **ChatGPT and OpenCode, message order** | Messages without a time, or with the same one, were read back in random order. Cline and Aider record no times, so converting their sessions to ChatGPT or OpenCode usually failed verification. | ChatGPT messages follow the links between them, and OpenCode messages keep the order they were written in. |
 | 12 | **Gemini and Pi writers, foreign records** | The Gemini writer copied fields from the source's raw records into its own files. ChatGPT's content has a shape Gemini can't read, so that conversion always failed. The Pi writer copied token counts the same way. | Both reuse a raw record only if it is in their own format, and build everything else from the canonical message. |
@@ -157,6 +157,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 17 | **Gemini, Grok and OpenCode as sources, tool results** | These tools keep a result with its call. casr wrote it into the assistant's message, where the Anthropic API accepts none, and Claude Code left all tool output out of the resumed session. The Grok reader also put what the agent said after a tool call in front of it. | A result goes into a message of its own right after the call. Gemini, Grok and OpenCode as targets keep it with the call. Text that follows a tool call in Grok stays behind it. |
 | 18 | **Tool calls in every other target** | Targets that store only text lost each call of a message that also had text, which is most of them, and never learned which file or command a call was about. Gemini, OpenCode, Kiro and Grok got calls twice, as text and natively, and Gemini and Grok got the results as things the user typed. The OpenCode reader repeated tool output as the assistant's words, uncut. | Text-only targets name every call and what it was about. The others get calls and results once, in their own form. |
 | 19 | **OpenCode as a target** | casr created `./.opencode/opencode.db` in your project, with the layout of the archived Go version. Current OpenCode never opens that file, so no converted session could be resumed, and casr still reported success. | casr hands the session to OpenCode 2's own `opencode session import` and prints `opencode --session <id>`. If OpenCode can't take the session, the conversion fails and says why. Details in [OpenCode](#opencode). |
+| 20 | **Session lookup** | casr needed the whole ID. For anything else it said `0 sessions scanned`, whatever it had looked at. The IDs that `casr list` shows for Pi did not work at all. | The first 8 characters are enough if they fit one session. Otherwise the error names the sessions you may have meant. Details in [Session Resolution](#session-resolution). |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -530,7 +531,7 @@ casr resume cc <session-id> --json
 | Option | Default | Effect |
 |---|---|---|
 | `<target>` | required | Target provider alias, slug or name (`cc`, `cod`, `gmi`, `cur`, `cln`, `aid`, `amp`, `opc`, `gpt`, `cwb`, `vib`, `fac`, `ocl`, `pi`, `kr`, `grk`). `agy` is accepted, but the write always fails because Antigravity sessions can't be created |
-| `<session-id>` | required | The source session's ID. For Codex this can also be the rollout path relative to `~/.codex/sessions`, such as `2026/02/06/rollout-1` |
+| `<session-id>` | required | The source session's ID, or at least its first 8 characters if no other ID starts with them. For Codex this can also be the rollout path relative to `~/.codex/sessions`, such as `2026/02/06/rollout-1` |
 | `--dry-run` | off | Resolve, read, translate and validate, then print the message count and warnings. Writes nothing. The context budget is not applied in a dry run, so the count can be higher than a real run's |
 | `--force` | off | If the target file already exists, rename it to `.bak` (or `.bak.1`, `.bak.2`, …) and write the new one. Every conversion gets a new session ID, so this is rarely needed |
 | `--source <alias-or-path>` | auto | Limit the search to one provider, or read a specific session file. See [Session Resolution](#session-resolution) |
@@ -672,7 +673,7 @@ With `--dry-run`, `target_session_id`, `written_paths` and `resume_command` are 
 
 **`list --json`.** The output is an envelope `{"schema_version": 2, "items": [...]}`. Each item has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `messages`, `workspace`, `started_at`, `last_active_at` (epoch milliseconds), `file_size_bytes`, `file_size_kb`, `unique_user_messages`, `avg_agent_response_chars`, `avg_agent_response_chars_rounded`, `tool_uses`, `path`, `workspace_name`, `workspace_name_source`, and `repo_name` with `--enrich-fs`.
 
-**`info --json`.** The object has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `workspace`, `messages`, `started_at`, `ended_at`, `model_name`, `source_path`, `metadata` (provider-specific), `workspace_name`, `workspace_name_source`, plus `repo_name` with `--enrich-fs` and `transcript_tail` (`[{idx, role, snippet}]`) with `--peek`.
+**`info --json`.** The object has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `workspace`, `messages`, `started_at`, `ended_at`, `model_name`, `source_path`, `metadata` (provider-specific), `workspace_name`, `workspace_name_source`, plus `repo_name` with `--enrich-fs`, `transcript_tail` (`[{idx, role, snippet}]`) with `--peek`, and `warnings` if you gave only the start of the ID.
 
 **`providers --json`.** The output is an array of `{name, slug, alias, installed, version, evidence}`.
 
@@ -686,7 +687,7 @@ With `--dry-run`, `target_session_id`, `written_paths` and `resume_command` are 
 }
 ```
 
-If the error is about an ID that belongs to several sessions, or that is the start of one, the envelope also has `candidates`: `[{session_id, provider, workspace, path}]`, where `workspace` can be `null`.
+If sessions match an ambiguous or too short ID, the envelope also has `candidates`: `[{session_id, provider, workspace, path}]`, where `workspace` can be `null`.
 
 ### Exit codes
 
@@ -701,7 +702,7 @@ If the error is about an ID that belongs to several sessions, or that is the sta
 | `error_type` | When |
 |---|---|
 | `SessionNotFound` | No installed provider owns the ID, the `--source` provider doesn't, or the `--source` path doesn't exist |
-| `AmbiguousSessionId` | More than one provider owns the ID. The message lists them, so pick one with `--source` |
+| `AmbiguousSessionId` | More than one provider owns the ID, or several IDs start with it. The message lists them, so pick a provider with `--source` or type more of the ID |
 | `UnknownProviderAlias` | The target or `--source` alias matches no provider. The message lists all aliases |
 | `SessionReadError` | A source file could not be parsed, or a `--source` path outside every provider's folders matched no provider's format |
 | `SessionWriteError` | Creating folders, writing the temp file, renaming, or restoring a backup failed |
@@ -1067,7 +1068,8 @@ The readers share these helpers.
 1. **`--source` looks like a path** (contains `/`, or starts with `.` or `~`). casr reads that file directly and expands `~/`. A "virtual" path whose parent is a file is accepted too, for providers that keep many sessions in one file (`state.vscdb/<id>`, `opencode.db/<id>`, `.aider.chat.history.md/<id>`). The owning provider is the one whose session folder contains the path. Outside every provider's folders, casr checks the file's shape (Codex `session_meta`, Grok ACP updates, Factory `session_start`, OpenClaw or Pi-Agent `session` headers, Claude Code `sessionId`+`uuid`+`cwd`, ClawdBot bare `role`/`content`, Gemini `sessionId`+`messages`, ChatGPT `mapping`, `.vscdb` for Cursor). If that fails, every provider tries to parse it and the best parse wins. A parse with both a user and an assistant message ranks first, then the one with the most messages.
 2. **`--source` is an alias or slug.** Only that provider is asked.
 3. **No `--source`.** Every installed provider is asked whether it owns the ID, and all of them are asked (there is no early exit), so a collision is caught.
-4. **The result.** With no match, casr fails with `SessionNotFound`. It suggests the sessions whose ID starts with what you typed, the five newest at most, or lists the providers it checked if there are none. With one match, it uses that one. With several, it fails with `AmbiguousSessionId` and lists each provider and path.
+4. **The result.** With one match, casr uses that one. With several, it fails with `AmbiguousSessionId` and lists the providers.
+5. **No match.** casr looks for sessions whose ID starts with what you typed, in any case. If there is one and you typed at least 8 characters, casr uses it and warns which session that is. If there are several, it fails with `AmbiguousSessionId` and lists them, the 10 newest at most. With fewer than 8 characters, it fails with `SessionNotFound` and suggests up to 5 of them.
 
 Each provider recognizes its IDs in its own way. Claude Code looks for `<id>.jsonl` in each project folder. Codex accepts a whole thread ID, a rollout file name, or a path relative to `sessions/`. If several rollouts have the same thread ID, the one started last wins, with a warning if they are copies and not a rewound thread. Database-backed providers look the ID up in their database.
 
@@ -1205,7 +1207,7 @@ Implement `Provider` (`src/providers/mod.rs`) in `src/providers/<name>.rs` and a
 | `read_session(path)` | Yes | Native format → `CanonicalSession` |
 | `write_session(session, opts)` | Yes | `CanonicalSession` → native format via `pipeline::atomic_write`, returning paths, new ID and resume command |
 | `resume_command(id)` | Yes | The exact command a user should run |
-| `list_sessions()` | No | Enumerate sessions when several live in one file or database |
+| `list_sessions()` | No | Enumerate sessions when several live in one file or database, or when a file isn't named after its session's ID. Return the IDs that `owns_session` accepts, since casr completes the start of an ID from this list |
 | `translate_harness_records(session, target)` | No | Rewrite this tool's own harness records for another tool (no change by default) |
 | `render_harness_context(context)` | No | Render another tool's `HarnessContext` natively (plain text by default) |
 | `stores_tool_blocks()` | No | Return `true` if the writer stores tool calls and results in a form of their own and the reader returns them apart from the text. Otherwise the pipeline describes them in the text (default) |
@@ -1317,7 +1319,7 @@ The repository's CI workflow (`.github/workflows/ci.yml`) runs format, clippy, u
 
 ### `Session '<id>' not found`
 
-The ID isn't owned by any installed provider casr checked. If the message asks `Did you mean …?`, you typed the start of an ID. Use the whole one it names.
+The ID isn't owned by any installed provider casr checked. If the message asks `Did you mean …?`, you typed the start of an ID, but fewer than the 8 characters casr needs.
 
 ```bash
 casr list --all                          # list every session casr can see
@@ -1341,6 +1343,10 @@ Two tools claim the same ID. The message lists them, so choose one with `--sourc
 ```bash
 casr resume cc <id> --source cod
 ```
+
+### `Several session IDs start with '<id>'`
+
+You typed part of an ID, and it fits more than one session. Type more of it. Codex, Grok and other tools start their IDs with the time, so sessions from the same minute can share more than 8 characters.
 
 ### `Unknown provider alias '<x>'`
 
@@ -1441,6 +1447,10 @@ Yes. Type `casr resume cod "$CLAUDE_CODE_SESSION_ID"` after `!`, or have Claude 
 ### Why does every conversion produce a new session ID?
 
 Writers mint a fresh ID (a UUID for most tools) so a conversion never overwrites an earlier one or the source. Converting the same session twice gives two independent target sessions, and the source's ID keeps pointing at the source alone.
+
+### Do I have to type the whole session ID?
+
+No. The first 8 characters are enough if no other session's ID starts with them. casr then prints which session it used. A whole ID always wins over longer ones that start with it.
 
 ### How do I know which casr I'm running?
 

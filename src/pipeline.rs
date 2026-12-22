@@ -376,6 +376,7 @@ but resume may fail until the CLI is installed.",
             path = %resolved.path.display(),
             "source session resolved"
         );
+        all_warnings.extend(resolved.completion_warning(session_id));
 
         // 3. Read source session into canonical IR.
         let mut canonical = resolved.provider.read_session(&resolved.path)?;

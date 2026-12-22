@@ -121,8 +121,11 @@ pub trait Provider: Send + Sync {
     ///
     /// Returns `Some(vec)` of `(session_id, path)` pairs when the provider
     /// stores multiple sessions in a single file or database and directory
-    /// walking alone would undercount.  The default returns `None`, which
-    /// tells the caller to fall back to directory walking + `read_session`.
+    /// walking alone would undercount, or when a file is not named after its
+    /// session's ID. [`Provider::owns_session`] has to accept the IDs, since
+    /// the start of an ID is completed from them. The default returns `None`,
+    /// which tells the caller to fall back to directory walking, with file and
+    /// folder names as possible IDs.
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
         None
     }

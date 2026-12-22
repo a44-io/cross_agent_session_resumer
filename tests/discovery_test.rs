@@ -378,6 +378,122 @@ fn an_unknown_id_suggests_the_sessions_it_starts() {
 }
 
 #[test]
+fn the_start_of_one_id_resolves_to_its_session() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let claude = ["abcdefgh-1", "exact-id", "exact-id-2", "same-start-1"];
+    let codex = ["ABCDEFGH_9", "exact-id-3", "same-start-2"];
+    let registry = registry_with_sessions(tmp.path(), &claude, &codex);
+
+    // What was typed, --source, and the provider and whole id.
+    for (typed, source, provider, id) in [
+        ("abcdefgh-", None, "claude-code", "abcdefgh-1"),
+        ("ABCDEFGH-", None, "claude-code", "abcdefgh-1"),
+        ("abcdefgh_", None, "codex", "ABCDEFGH_9"),
+        ("abcdefgh", Some("cc"), "claude-code", "abcdefgh-1"),
+        ("abcdefgh", Some("cod"), "codex", "ABCDEFGH_9"),
+        ("same-start", Some("cod"), "codex", "same-start-2"),
+    ] {
+        let hint = source.map(SourceHint::parse);
+        let found = registry
+            .resolve_session(typed, hint.as_ref())
+            .unwrap_or_else(|e| panic!("{typed} from {source:?}: {e}"));
+        assert_eq!(found.provider.slug(), provider, "{typed} from {source:?}");
+        assert_eq!(found.completed_id.as_deref(), Some(id), "{typed}");
+        let file = tmp.path().join(provider).join(format!("{id}.jsonl"));
+        assert_eq!(found.path, file, "{typed}");
+        assert_eq!(
+            found.completion_warning(typed),
+            Some(format!("Resolved '{typed}' to {id} ({provider})."))
+        );
+    }
+
+    // A whole id wins over the longer ones it starts.
+    let found = registry.resolve_session("exact-id", None).expect("exact");
+    assert!(found.path.ends_with("claude-code/exact-id.jsonl"));
+    assert_eq!(found.completed_id, None);
+    assert_eq!(found.completion_warning("exact-id"), None);
+}
+
+#[test]
+fn the_start_of_several_ids_is_ambiguous() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let many: Vec<String> = (10..25).map(|n| format!("many-of-them-{n}")).collect();
+    let mut claude = vec!["abcdefgh-1", "abcdefgh-2"];
+    claude.extend(many.iter().map(String::as_str));
+    let codex = ["abcdefgh-3"];
+    let registry = registry_with_sessions(tmp.path(), &claude, &codex);
+
+    for (typed, source, expected) in [
+        (
+            "abcdefgh",
+            None,
+            &[
+                "codex:abcdefgh-3",
+                "claude-code:abcdefgh-2",
+                "claude-code:abcdefgh-1",
+            ][..],
+        ),
+        (
+            "abcdefgh",
+            Some("cc"),
+            &["claude-code:abcdefgh-2", "claude-code:abcdefgh-1"],
+        ),
+    ] {
+        let (error, candidates) = resolve_error(&registry, typed, source);
+        assert!(
+            matches!(error, CasrError::AmbiguousSessionId { .. }),
+            "{typed} from {source:?}: {error:?}"
+        );
+        assert_eq!(candidates, expected, "{typed} from {source:?}");
+    }
+
+    // The newest ten.
+    let (error, candidates) = resolve_error(&registry, "many-of-them", None);
+    assert!(matches!(error, CasrError::AmbiguousSessionId { .. }));
+    assert_eq!(candidates.len(), 10);
+    assert_eq!(candidates[0], "claude-code:many-of-them-24");
+}
+
+#[test]
+fn fewer_than_eight_characters_never_resolve() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let registry =
+        registry_with_sessions(tmp.path(), &["abcdefgh-1"], &["\u{e9}\u{e9}\u{e9}\u{e9}-1"]);
+
+    // The accented characters are eight bytes, but only four characters.
+    for (typed, suggestion) in [
+        ("abcdefg", "claude-code:abcdefgh-1"),
+        (
+            "\u{e9}\u{e9}\u{e9}\u{e9}",
+            "codex:\u{e9}\u{e9}\u{e9}\u{e9}-1",
+        ),
+    ] {
+        let (error, candidates) = resolve_error(&registry, typed, None);
+        assert!(
+            matches!(error, CasrError::SessionNotFound { .. }),
+            "{typed}: {error:?}"
+        );
+        assert_eq!(candidates, [suggestion]);
+    }
+
+    // Long enough, but not how an id starts.
+    for typed in [
+        "bcdefgh-1",
+        "abcdefgh-1/",
+        "abcdefgh*",
+        "../abcdefgh",
+        "        ",
+    ] {
+        let (error, candidates) = resolve_error(&registry, typed, None);
+        assert!(
+            matches!(error, CasrError::SessionNotFound { .. }),
+            "{typed}: {error:?}"
+        );
+        assert!(candidates.is_empty(), "{typed}: {candidates:?}");
+    }
+}
+
+#[test]
 fn suggestions_are_ids_the_provider_accepts() {
     let mut provider = MockProvider::new("Claude Code", "claude-code", "cc", true, vec![]);
     provider

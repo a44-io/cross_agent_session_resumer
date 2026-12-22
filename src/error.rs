@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::discovery::MIN_ID_START;
+
 /// A session the user may have meant: one of several with the same ID, or one
 /// whose ID starts with what they typed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,10 +36,9 @@ impl std::fmt::Display for Candidate {
 
 fn not_found_message(session_id: &str, checked: &[String], candidates: &[Candidate]) -> String {
     let hint = if !candidates.is_empty() {
-        let ids: Vec<String> = candidates.iter().map(Candidate::to_string).collect();
         format!(
-            "Did you mean {}? casr needs the whole session ID.",
-            ids.join(" or ")
+            "Did you mean {}? casr needs at least the first {MIN_ID_START} characters.",
+            join(candidates, " or ")
         )
     } else if checked.is_empty() {
         "No installed provider to look in. Run 'casr providers' to see what casr looks for."
@@ -49,6 +50,30 @@ fn not_found_message(session_id: &str, checked: &[String], candidates: &[Candida
         )
     };
     format!("Session '{session_id}' not found. {hint}")
+}
+
+fn ambiguous_message(session_id: &str, candidates: &[Candidate]) -> String {
+    let is_whole_id = candidates
+        .iter()
+        .all(|c| c.session_id.eq_ignore_ascii_case(session_id));
+    if is_whole_id {
+        let providers: Vec<&str> = candidates.iter().map(|c| c.provider.as_str()).collect();
+        return format!(
+            "Session '{session_id}' found in multiple providers: {}. \
+             Use --source <alias> to choose.",
+            providers.join(", ")
+        );
+    }
+    // There can be more than an error should list.
+    format!(
+        "Several session IDs start with '{session_id}', such as {}. Type more of the ID.",
+        join(candidates, ", ")
+    )
+}
+
+fn join(candidates: &[Candidate], separator: &str) -> String {
+    let texts: Vec<String> = candidates.iter().map(Candidate::to_string).collect();
+    texts.join(separator)
 }
 
 /// Errors that casr surfaces to the user.
@@ -66,13 +91,13 @@ pub enum CasrError {
         candidates: Vec<Candidate>,
     },
 
-    /// Session ID matched in multiple providers — user must disambiguate.
-    #[error(
-        "Session '{session_id}' found in multiple providers: {}. Use --source <alias> to choose.",
-        candidates.iter().map(|c| c.provider.as_str()).collect::<Vec<_>>().join(", ")
-    )]
+    /// Session ID matched in multiple providers, or is the start of several
+    /// IDs — user must disambiguate.
+    #[error("{}", ambiguous_message(session_id, candidates))]
     AmbiguousSessionId {
         session_id: String,
+        /// The sessions that match. For the start of an ID the newest ones, of
+        /// which there can be more.
         candidates: Vec<Candidate>,
     },
 
@@ -194,7 +219,7 @@ mod tests {
                 ]
             ),
             "Session 'abc' not found. Did you mean abc-123 (claude-code, /data/app) \
-             or abc-456 (codex)? casr needs the whole session ID."
+             or abc-456 (codex)? casr needs at least the first 8 characters."
         );
         assert!(message(&[], vec![]).contains("casr providers"));
     }
@@ -213,6 +238,22 @@ mod tests {
         assert!(msg.contains("claude-code"));
         assert!(msg.contains("codex"));
         assert!(msg.contains("--source"));
+    }
+
+    #[test]
+    fn ambiguous_start_of_an_id_display() {
+        let err = CasrError::AmbiguousSessionId {
+            session_id: "shared-0".to_string(),
+            candidates: vec![
+                candidate("codex", "shared-01", Some("/data/app")),
+                candidate("codex", "shared-02", None),
+            ],
+        };
+        assert_eq!(
+            err.to_string(),
+            "Several session IDs start with 'shared-0', such as shared-01 (codex, /data/app), \
+             shared-02 (codex). Type more of the ID."
+        );
     }
 
     #[test]

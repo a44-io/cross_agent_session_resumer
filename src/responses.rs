@@ -97,6 +97,10 @@ pub struct InfoResponse {
     /// Tail of the transcript (last few turns), present only with `--peek`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_tail: Option<Vec<crate::model::TranscriptTurn>>,
+    /// What the user should know about how the session was found. Left out if
+    /// there is nothing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +299,7 @@ mod tests {
             workspace_name_source: Some("none".to_string()),
             repo_name: None,
             transcript_tail: None,
+            warnings: vec![],
         };
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["schema_version"], 2);
@@ -467,6 +472,7 @@ mod tests {
             workspace_name_source: Some("none".to_string()),
             repo_name: None,
             transcript_tail: None,
+            warnings: vec![],
         };
         let json = serde_json::to_value(&info).unwrap();
         assert!(

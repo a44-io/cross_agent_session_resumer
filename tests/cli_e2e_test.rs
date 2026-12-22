@@ -2802,10 +2802,83 @@ fn casr_json_error(tmp: &TempDir, args: &[&str]) -> serde_json::Value {
     serde_json::from_slice(&output.stderr).unwrap_or_else(|e| panic!("{e}: {context}"))
 }
 
+#[test]
+fn cli_the_start_of_an_id_finds_its_session() {
+    const ONE: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const TWO: &str = "aaaaaaaa-0000-4000-8000-000000000002";
+    const OTHER: &str = "bbbbbbbb-0000-4000-8000-000000000003";
+    let tmp = TempDir::new().unwrap();
+    for id in [ONE, TWO, OTHER] {
+        setup_cc_fixture_custom(&tmp, "cc_simple", None, Some(id));
+    }
+    let warning = format!("Resolved 'bbbbbbbb' to {OTHER} (claude-code).");
+
+    let preview = casr_json(&tmp, &["resume", "cod", "bbbbbbbb", "--dry-run"]);
+    assert_eq!(preview["source_session_id"], OTHER);
+    assert_eq!(preview["warnings"], json!([warning]));
+
+    let resumed = casr_json(&tmp, &["resume", "cod", "bbbbbbbb"]);
+    assert_eq!(resumed["source_session_id"], OTHER);
+    assert_eq!(resumed["warnings"][0], warning.as_str());
+    assert!(Path::new(resumed["written_paths"][0].as_str().unwrap()).is_file());
+
+    let info = casr_json(&tmp, &["info", "BBBBBBBB"]);
+    assert_eq!(info["session_id"], OTHER);
+    assert_eq!(info["warnings"].as_array().unwrap().len(), 1);
+    casr_cmd(&tmp)
+        .args(["info", "bbbbbbbb"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&warning));
+    // A whole id needs no warning.
+    let info = casr_json(&tmp, &["info", OTHER]);
+    assert!(info.get("warnings").is_none(), "{info:#}");
+
+    for args in [
+        &["resume", "cod", "aaaaaaaa", "--dry-run"][..],
+        &["resume", "cod", "aaaaaaaa"],
+        &["info", "aaaaaaaa"],
+        &["info", "aaaaaaaa", "--source", "cc"],
+    ] {
+        let error = casr_json_error(&tmp, args);
+        assert_eq!(
+            error["error_type"], "AmbiguousSessionId",
+            "{args:?}: {error:#}"
+        );
+        let message = error["message"].as_str().unwrap();
+        let mut ids: Vec<&str> = Vec::new();
+        for candidate in error["candidates"].as_array().unwrap() {
+            let id = candidate["session_id"].as_str().unwrap();
+            assert!(message.contains(id), "{args:?}: {message}");
+            assert_eq!(candidate["provider"], "claude-code", "{args:?}");
+            let path = candidate["path"].as_str().unwrap();
+            assert!(path.ends_with(&format!("{id}.jsonl")), "{args:?}: {path}");
+            ids.push(id);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [ONE, TWO], "{args:?}");
+    }
+
+    for args in [
+        &["resume", "cod", "cccccccc", "--dry-run"][..],
+        &["resume", "cod", "cccccccc"],
+        &["info", "cccccccc"],
+        &["info", "bbbbbbbb", "--source", "cod"],
+        // Seven characters are only good for a suggestion.
+        &["info", "bbbbbbb"],
+    ] {
+        let error = casr_json_error(&tmp, args);
+        assert_eq!(
+            error["error_type"], "SessionNotFound",
+            "{args:?}: {error:#}"
+        );
+    }
+}
+
 /// Most providers have no list of their sessions, so this covers the search
 /// for ids in each layout.
 #[test]
-fn cli_the_start_of_an_id_suggests_the_session_of_every_provider() {
+fn cli_the_start_of_an_id_works_for_every_provider() {
     let tmp = TempDir::new().unwrap();
     let source_id = setup_cc_fixture_in_workspace(&tmp, "cc_simple");
     let workspace = tmp.path().join("work");
@@ -2825,6 +2898,10 @@ fn cli_the_start_of_an_id_suggests_the_session_of_every_provider() {
         assert_eq!(candidates[0]["session_id"], id, "{target}");
         let message = error["message"].as_str().unwrap();
         assert!(message.contains(&id), "{target}: {message}");
+
+        let start = &id[..id.len() - 1];
+        let info = casr_json(&tmp, &["info", start, "--source", target]);
+        assert_eq!(info["session_id"], id, "{target}");
 
         // Not every tool records the folder.
         if *target == "cc" {
