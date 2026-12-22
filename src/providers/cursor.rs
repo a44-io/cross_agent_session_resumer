@@ -567,14 +567,10 @@ impl Provider for Cursor {
 
         for msg in &session.messages {
             let bubble_id = uuid::Uuid::new_v4().to_string();
-            let bubble_type = match msg.role {
-                MessageRole::User => BUBBLE_TYPE_USER,
-                _ => BUBBLE_TYPE_ASSISTANT,
-            };
 
             let bubble = serde_json::json!({
                 "text": msg.content,
-                "type": bubble_type,
+                "type": bubble_type(&msg.role),
                 "timestamp": msg.timestamp.unwrap_or(now_millis),
                 "modelType": msg.author.as_deref().or(session.model_name.as_deref()),
             });
@@ -730,6 +726,15 @@ fn parse_bubble(
         tool_results: Vec::new(),
         extra: bubble.clone(),
     })
+}
+
+/// The bubble type for a role. Cursor has only two, and tool results and system
+/// notes aren't something the model said.
+fn bubble_type(role: &MessageRole) -> i64 {
+    match role {
+        MessageRole::Assistant => BUBBLE_TYPE_ASSISTANT,
+        _ => BUBBLE_TYPE_USER,
+    }
 }
 
 /// Determine message role from bubble data.
@@ -1048,6 +1053,15 @@ mod tests {
     // -----------------------------------------------------------------------
     // Cursor role normalization
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn only_the_assistant_gets_assistant_bubbles() {
+        use super::bubble_type;
+        assert_eq!(bubble_type(&MessageRole::Assistant), BUBBLE_TYPE_ASSISTANT);
+        for role in [MessageRole::User, MessageRole::Tool, MessageRole::System] {
+            assert_eq!(bubble_type(&role), BUBBLE_TYPE_USER, "{role:?}");
+        }
+    }
 
     #[test]
     fn normalize_cursor_role_standard() {
@@ -1376,13 +1390,9 @@ mod tests {
         let mut headers: Vec<serde_json::Value> = Vec::new();
         for msg in &session.messages {
             let bubble_id = uuid::Uuid::new_v4().to_string();
-            let bubble_type = match msg.role {
-                MessageRole::User => BUBBLE_TYPE_USER,
-                _ => BUBBLE_TYPE_ASSISTANT,
-            };
             let bubble = json!({
                 "text": msg.content,
-                "type": bubble_type,
+                "type": super::bubble_type(&msg.role),
                 "timestamp": msg.timestamp.unwrap_or(now_millis),
                 "modelType": msg.author.as_deref(),
             });

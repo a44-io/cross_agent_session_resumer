@@ -580,7 +580,7 @@ impl Provider for ClaudeCode {
                 Some(u) => serde_json::Value::String(u.clone()),
                 None => serde_json::Value::Null,
             };
-            let entry = serde_json::json!({
+            let mut entry = serde_json::json!({
                 "parentUuid": parent_uuid_val,
                 "isSidechain": false,
                 "userType": "external",
@@ -593,6 +593,12 @@ impl Provider for ClaudeCode {
                 "uuid": entry_uuid,
                 "timestamp": msg_ts,
             });
+            if is_plain_user_record(msg)
+                && msg.content.starts_with(SYSTEM_REMINDER_OPEN)
+                && strip_system_reminders(&msg.content).is_empty()
+            {
+                entry["isMeta"] = true.into();
+            }
 
             lines.push(serde_json::to_string(&entry)?);
             prev_uuid = Some(entry_uuid);
@@ -629,6 +635,13 @@ impl Provider for ClaudeCode {
 
     fn resume_command(&self, session_id: &str) -> String {
         format!("claude --resume {session_id}")
+    }
+
+    /// In `<system-reminder>` tags, which Claude knows as the harness speaking.
+    /// The writer marks such a record `isMeta`, as Claude Code does.
+    fn render_harness_context(&self, context: &HarnessContext) -> String {
+        let text = context.plain_text();
+        format!("{SYSTEM_REMINDER_OPEN}\n{text}\n{SYSTEM_REMINDER_CLOSE}")
     }
 
     fn translate_harness_records(&self, session: &mut CanonicalSession, target: &dyn Provider) {
@@ -1304,7 +1317,7 @@ fn claude_extract_text_content(content: Option<&serde_json::Value>) -> String {
 mod tests {
     use super::{
         ClaudeHome, build_inner_message, build_message_content, claude_entry_type, project_dir_key,
-        resolve_claude_home,
+        resolve_claude_home, strip_system_reminders,
     };
 
     #[test]
@@ -1429,6 +1442,16 @@ mod tests {
         let inner = build_inner_message(&msg, Some("claude-3-7-sonnet"), "assistant");
         assert_eq!(inner["role"], "assistant");
         assert_eq!(inner["model"], "claude-3-7-sonnet");
+    }
+
+    #[test]
+    fn harness_context_renders_as_a_system_reminder() {
+        let notice = crate::model::HarnessContext::Notice("Task done.".to_string());
+        let text = ClaudeCode.render_harness_context(&notice);
+        assert_eq!(text, "<system-reminder>\nTask done.\n</system-reminder>");
+        // The writer marks a record `isMeta` when nothing else is in it.
+        assert!(strip_system_reminders(&text).is_empty());
+        assert_eq!(strip_system_reminders(&format!("{text}\nhi")), "hi");
     }
 
     #[test]

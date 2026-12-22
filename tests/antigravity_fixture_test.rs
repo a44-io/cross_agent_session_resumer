@@ -35,7 +35,8 @@ const SUBAGENT: &str = "7a910000-0000-4000-8000-000000000002";
 const EMPTY: &str = "7a910000-0000-4000-8000-000000000003";
 
 const WORKSPACE_URI: &str = "file:///tmp/casr-fixture/agy%20project";
-/// 2026-03-01T10:00:00Z. Step `n` is `n` minutes later.
+/// 2026-03-01T10:00:00Z. A minute passes every two steps. agy's transcript has
+/// whole seconds, so the results of parallel calls often have the same time.
 const START: i64 = 1_772_359_200;
 /// agy keeps this many bytes of a long text at either end.
 const KEPT: usize = 2048;
@@ -132,7 +133,7 @@ fn decode_text(message: &[u8], path: &[u32]) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 fn seconds_at(idx: i64) -> i64 {
-    START + idx * 60
+    START + idx / 2 * 60
 }
 
 fn time_at(idx: i64) -> String {

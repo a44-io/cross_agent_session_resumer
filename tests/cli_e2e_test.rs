@@ -2063,16 +2063,157 @@ fn cli_antigravity_conversations_missing_from_list_are_still_reachable() {
     assert_eq!(info["messages"], 0);
     // Without a user message there is nothing to convert. The session is
     // found, though, and the error says what is wrong with it.
-    for id in [SUBAGENT, EMPTY] {
-        casr_cmd(&tmp)
-            .args(["--json", "resume", "cc", id, "--source", "agy"])
-            .assert()
-            .failure()
-            .stderr(predicate::str::contains("ValidationError"));
-    }
+    casr_cmd(&tmp)
+        .args(["--json", "resume", "cc", EMPTY, "--source", "agy"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("ValidationError"));
+
+    // A subagent's prompt is its task, without Antigravity's wrapper.
+    let records = converted_agy_records(&tmp, "cc", SUBAGENT);
+    assert_eq!(records[0]["type"], "user");
+    assert_eq!(records[0].get("isMeta"), None);
+    assert_eq!(
+        records[0]["message"]["content"],
+        "Find every place that reads a.toml.\nReport file and line."
+    );
 
     let info = casr_json(&tmp, &["info", PARENT, "--source", "agy"]);
     assert_eq!(info["metadata"].get("parent_conversation_id"), None);
+}
+
+/// Convert an Antigravity fixture and return the lines of the written file.
+fn converted_agy_records(tmp: &TempDir, target: &str, id: &str) -> Vec<serde_json::Value> {
+    let resumed = casr_json(tmp, &["resume", target, id, "--source", "agy"]);
+    fs::read_to_string(resumed["written_paths"][0].as_str().unwrap())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn cli_antigravity_tool_rounds_are_native_in_claude_code() {
+    let tmp = TempDir::new().unwrap();
+    setup_agy_fixtures(&tmp);
+    let records = converted_agy_records(&tmp, "cc", "7a910000-0000-4000-8000-000000000001");
+
+    // The API rejects a call that is not answered right after its turn, and a
+    // result that answers no call.
+    let mut open: Vec<String> = Vec::new();
+    let mut calls = 0;
+    let mut errors = 0;
+    for record in &records {
+        let blocks = record["message"]["content"].as_array();
+        let ids = |kind: &str, key: &str| -> Vec<String> {
+            blocks
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == kind)
+                .map(|block| block[key].as_str().unwrap().to_string())
+                .collect()
+        };
+        let results = ids("tool_result", "tool_use_id");
+        if results.is_empty() {
+            assert!(open.is_empty(), "{open:?} unanswered before {record}");
+        }
+        for id in results {
+            assert_eq!(record["type"], "user");
+            assert_eq!(open.remove(0), id);
+        }
+        errors += blocks
+            .into_iter()
+            .flatten()
+            .filter(|block| block["is_error"] == true)
+            .count();
+        let started = ids("tool_use", "id");
+        calls += started.len();
+        open.extend(started);
+    }
+    assert!(open.is_empty(), "{open:?}");
+    assert_eq!((calls, errors), (7, 2));
+
+    let text = serde_json::to_string(&records).unwrap();
+    assert!(!text.contains("Created At: "), "the times are not output");
+
+    // Notes of the harness are context, not something the user typed.
+    let notes: Vec<_> = records.iter().filter(|r| r["isMeta"] == true).collect();
+    assert_eq!(notes.len(), 3);
+    for note in notes {
+        let text = note["message"]["content"].as_str().unwrap();
+        assert!(text.starts_with("<system-reminder>\n"), "{text}");
+        assert!(!text.contains("[Message] timestamp="), "{text}");
+    }
+}
+
+#[test]
+fn cli_antigravity_converts_to_every_target() {
+    const ID: &str = "7a910000-0000-4000-8000-000000000001";
+    let mut failed = Vec::new();
+    for target in WRITABLE_TARGETS {
+        let tmp = TempDir::new().unwrap();
+        setup_agy_fixtures(&tmp);
+        // Aider and OpenCode write into the workspace.
+        let workspace = tmp.path().join("work");
+        fs::create_dir(&workspace).unwrap();
+        let output = casr_cmd(&tmp)
+            .args(["--json", "resume", target, ID, "--source", "agy"])
+            .arg("--workspace")
+            .arg(&workspace)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            eprintln!("{target}: {}", String::from_utf8_lossy(&output.stderr));
+            failed.push(*target);
+        }
+    }
+    // Any session with such tool calls fails there. Cline, Amp and OpenClaw
+    // read the text of a call back twice (bd-iho9), and Aider merges results
+    // that follow each other (bd-izq5).
+    assert_eq!(failed, ["cln", "aid", "amp", "ocl"]);
+}
+
+#[test]
+fn cli_antigravity_notes_stay_out_of_the_codex_transcript() {
+    let tmp = TempDir::new().unwrap();
+    setup_agy_fixtures(&tmp);
+    let records = converted_agy_records(&tmp, "cod", "7a910000-0000-4000-8000-000000000001");
+
+    let typed: Vec<_> = records
+        .iter()
+        .filter(|r| r["payload"]["type"] == "user_message")
+        .map(|r| r["payload"]["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        typed,
+        [
+            "Compare both config files, then run the checks.",
+            "Skip the deployment and write the report.",
+        ]
+    );
+
+    let items: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "response_item" && r["payload"]["type"] == "message")
+        .map(|r| &r["payload"])
+        .collect();
+    // casr writes calls and results as text and keeps the ids beside it.
+    let ids = |role: &str, field: &str, key: &str| -> Vec<&str> {
+        items
+            .iter()
+            .filter(|item| item["role"] == role)
+            .flat_map(|item| item["content"].as_array().unwrap())
+            .filter_map(|block| block[field][key].as_str())
+            .collect()
+    };
+    let calls = ids("assistant", "casr_tool_call", "id");
+    assert_eq!(calls.len(), 7);
+    assert_eq!(ids("user", "casr_tool_result", "tool_use_id"), calls);
+    // The Responses API rejects a request with any other role.
+    for item in items {
+        let role = item["role"].as_str().unwrap();
+        assert!(["user", "assistant", "developer"].contains(&role), "{role}");
+    }
 }
 
 #[test]
@@ -2130,7 +2271,7 @@ fn cli_same_provider_enrich_force_leaves_the_source_session_alone() {
         let enrich = [
             "resume", target, &source_id, "--source", target, "--enrich", "--force",
         ];
-        if ["cur", "aid", "gpt"].contains(target) {
+        if ["aid", "gpt"].contains(target) {
             // These don't read the synthetic system messages back (bd-izq5).
             // The source has to survive the failed conversion too.
             casr_cmd(&tmp).args(enrich).assert().failure();

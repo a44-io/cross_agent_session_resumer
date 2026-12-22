@@ -989,11 +989,26 @@ fn codex_events_for_message(msg: &CanonicalMessage, msg_ts: &str) -> Vec<serde_j
     events
 }
 
+/// Whether `next` is the second record of the prompt `prev`: Codex stores each
+/// prompt for the model and for the UI. Tool results are stored once. Two of
+/// them can have the same time and no text, and are still different messages.
+fn is_mirrored_prompt(prev: &CanonicalMessage, next: &CanonicalMessage) -> bool {
+    let is_prompt = |msg: &CanonicalMessage| {
+        msg.role == MessageRole::User && msg.tool_calls.is_empty() && msg.tool_results.is_empty()
+    };
+    is_prompt(prev)
+        && is_prompt(next)
+        && prev.content == next.content
+        && prev.timestamp == next.timestamp
+}
+
+/// The role of a `message` item. Codex sends these to the Responses API, which
+/// knows user, assistant, system and developer, and rejects a request with
+/// `tool`. Tool results are the user's side, as for a Claude Code source.
 fn codex_role_string(role: &MessageRole) -> String {
     match role {
-        MessageRole::User => "user".to_string(),
+        MessageRole::User | MessageRole::Tool => "user".to_string(),
         MessageRole::Assistant => "assistant".to_string(),
-        MessageRole::Tool => "tool".to_string(),
         MessageRole::System => "developer".to_string(),
         MessageRole::Other(other) => other.clone(),
     }
@@ -1315,13 +1330,10 @@ impl Codex {
                         // Some Codex files mirror user turns in both
                         // `response_item(message:user)` and `event_msg(user_message)`.
                         // Drop exact adjacent duplicates to preserve clean alternation.
-                        let is_adjacent_user_duplicate = messages.last().is_some_and(|prev| {
-                            prev.role == MessageRole::User
-                                && next_message.role == MessageRole::User
-                                && prev.content == next_message.content
-                                && prev.timestamp == next_message.timestamp
-                        });
-                        if is_adjacent_user_duplicate {
+                        if messages
+                            .last()
+                            .is_some_and(|prev| is_mirrored_prompt(prev, &next_message))
+                        {
                             trace!(line = line_num, "skipping duplicate user response_item");
                             continue;
                         }
@@ -1351,13 +1363,10 @@ impl Codex {
                                         extra: envelope,
                                     };
 
-                                    let is_adjacent_user_duplicate =
-                                        messages.last().is_some_and(|prev| {
-                                            prev.role == MessageRole::User
-                                                && prev.content == next_message.content
-                                                && prev.timestamp == next_message.timestamp
-                                        });
-                                    if is_adjacent_user_duplicate {
+                                    if messages
+                                        .last()
+                                        .is_some_and(|prev| is_mirrored_prompt(prev, &next_message))
+                                    {
                                         trace!(
                                             line = line_num,
                                             "skipping duplicate user event_msg"
@@ -2943,6 +2952,33 @@ mod tests {
     }
 
     #[test]
+    fn parallel_tool_results_with_the_same_time_are_kept() {
+        let results = ["one", "two"].map(|content| CanonicalMessage {
+            idx: 0,
+            role: MessageRole::Tool,
+            content: String::new(),
+            timestamp: None,
+            author: None,
+            tool_calls: vec![],
+            tool_results: vec![ToolResult {
+                call_id: Some(format!("call-{content}")),
+                content: content.to_string(),
+                is_error: false,
+            }],
+            extra: serde_json::Value::Null,
+        });
+        let lines: Vec<String> = results
+            .iter()
+            .flat_map(|msg| codex_events_for_message(msg, "2026-02-09T06:07:08.000Z"))
+            .map(|event| event.to_string())
+            .collect();
+
+        let session = read_codex_jsonl(&lines.join("\n"));
+        let read: Vec<_> = session.messages.iter().map(|m| &m.tool_results).collect();
+        assert_eq!(read, [&results[0].tool_results, &results[1].tool_results]);
+    }
+
+    #[test]
     fn reader_jsonl_tolerates_malformed_lines() {
         let session = read_codex_jsonl(
             r#"{"type":"session_meta","timestamp":1700000000.0,"payload":{"id":"mf1","cwd":"/tmp"}}
@@ -3129,7 +3165,7 @@ not json
     fn writer_codex_role_string_mapping() {
         assert_eq!(codex_role_string(&MessageRole::User), "user");
         assert_eq!(codex_role_string(&MessageRole::Assistant), "assistant");
-        assert_eq!(codex_role_string(&MessageRole::Tool), "tool");
+        assert_eq!(codex_role_string(&MessageRole::Tool), "user");
         assert_eq!(codex_role_string(&MessageRole::System), "developer");
         assert_eq!(
             codex_role_string(&MessageRole::Other("custom".to_string())),

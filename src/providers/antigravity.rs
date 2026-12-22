@@ -23,11 +23,15 @@
 //!
 //! ## Transcript step model
 //!
-//! | `source`         | role               |
-//! |------------------|--------------------|
-//! | `USER_EXPLICIT`  | [`MessageRole::User`]      |
-//! | `MODEL`          | [`MessageRole::Assistant`] |
-//! | `SYSTEM`         | [`MessageRole::System`]    |
+//! | `source`         | `type`             | role                       |
+//! |------------------|--------------------|----------------------------|
+//! | `USER_EXPLICIT`  |                    | [`MessageRole::User`]      |
+//! | `MODEL`          | `PLANNER_RESPONSE` | [`MessageRole::Assistant`] |
+//! | `MODEL`          | any other          | [`MessageRole::Tool`]      |
+//! | `SYSTEM`         |                    | [`MessageRole::System`]    |
+//!
+//! Tool calls have no ids, and their results follow in order. [`StepReader`]
+//! pairs them. For another tool, `SYSTEM` steps become harness notices.
 //!
 //! User content is wrapped in `<USER_REQUEST>…</USER_REQUEST>` tags which are
 //! unwrapped for the canonical title/content. `SYSTEM` housekeeping steps
@@ -48,6 +52,7 @@
 //! **read/resume-only** provider: [`Provider::write_session`] returns an
 //! actionable error rather than writing an un-resumable stub.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -56,8 +61,8 @@ use tracing::{debug, trace};
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, MessageRole, parse_timestamp, reindex_messages,
-    truncate_title,
+    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, parse_timestamp,
+    reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
@@ -331,9 +336,7 @@ impl Provider for Antigravity {
 
         let transcript = Self::transcript_path(&cli_dir, &uuid);
 
-        let mut messages: Vec<CanonicalMessage> = Vec::new();
-        let mut started_at: Option<i64> = None;
-        let mut ended_at: Option<i64> = None;
+        let mut reader = StepReader::default();
 
         if transcript.is_file() {
             let content = std::fs::read_to_string(&transcript)
@@ -349,16 +352,7 @@ impl Provider for Antigravity {
                     continue;
                 };
 
-                let Some(msg) = step_to_message(&step) else {
-                    continue;
-                };
-
-                if let Some(ts) = msg.timestamp {
-                    started_at = Some(started_at.map_or(ts, |s: i64| s.min(ts)));
-                    ended_at = Some(ended_at.map_or(ts, |e: i64| e.max(ts)));
-                }
-
-                messages.push(msg);
+                reader.push(&step);
             }
         } else {
             debug!(
@@ -367,7 +361,10 @@ impl Provider for Antigravity {
             );
         }
 
+        let mut messages = reader.finish();
         reindex_messages(&mut messages);
+        let times = || messages.iter().filter_map(|m| m.timestamp);
+        let (started_at, ended_at) = (times().min(), times().max());
 
         let info = conversation_info(path, &cli_dir, &uuid);
 
@@ -454,7 +451,35 @@ impl Provider for Antigravity {
     fn resume_command(&self, session_id: &str) -> String {
         format!("agy --conversation {session_id} --model \"{AGY_REQUIRED_MODEL}\"")
     }
+
+    /// `SYSTEM` steps tell the model something the user didn't type: messages
+    /// from tasks and other agents, summaries and errors. They become
+    /// [`HarnessContext::Notice`]s. The user of a subagent is the conversation
+    /// that started it, so its task, the first of them, becomes the prompt.
+    fn translate_harness_records(&self, session: &mut CanonicalSession, target: &dyn Provider) {
+        let mut has_prompt = session.messages.iter().any(|m| m.role == MessageRole::User);
+        for msg in &mut session.messages {
+            let text = match msg.extra["type"].as_str() {
+                Some("SYSTEM_MESSAGE") => unwrap_system_message(&msg.content).to_string(),
+                Some("CHECKPOINT") => format!("{CHECKPOINT_LABEL}\n{}", msg.content),
+                Some("ERROR_MESSAGE") => msg.content.clone(),
+                _ => continue,
+            };
+            msg.role = MessageRole::User;
+            if !has_prompt && msg.extra["type"] == "SYSTEM_MESSAGE" {
+                has_prompt = true;
+                msg.content = text;
+            } else {
+                msg.content = target.render_harness_context(&HarnessContext::Notice(text));
+                msg.extra["synthetic"] = true.into();
+            }
+        }
+    }
 }
+
+/// Put ahead of agy's own summary of the conversation, so that it doesn't read
+/// as something the user wrote.
+const CHECKPOINT_LABEL: &str = "Summary of the conversation up to this point:";
 
 // ---------------------------------------------------------------------------
 // Conversation database
@@ -747,9 +772,11 @@ fn extract_tool_calls(step: &serde_json::Value) -> Vec<crate::model::ToolCall> {
         .filter_map(|call| {
             let obj = call.as_object()?;
             Some(crate::model::ToolCall {
+                // agy writes none so far; see `StepReader`.
                 id: obj
                     .get("id")
                     .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
                     .map(ToString::to_string),
                 name: obj
                     .get("name")
@@ -760,6 +787,166 @@ fn extract_tool_calls(step: &serde_json::Value) -> Vec<crate::model::ToolCall> {
             })
         })
         .collect()
+}
+
+/// Turns transcript steps into messages and pairs tool calls with results.
+///
+/// agy writes no call ids. The results follow the `PLANNER_RESPONSE` with the
+/// calls, one step each and in the same order. This makes up ids, so that every
+/// call has one result and every result one call, as targets expect.
+#[derive(Default)]
+struct StepReader {
+    messages: Vec<CanonicalMessage>,
+    /// Ids of the calls still waiting for a result.
+    pending: VecDeque<String>,
+}
+
+impl StepReader {
+    fn push(&mut self, step: &serde_json::Value) {
+        if is_tool_result(step) {
+            self.push_result(step);
+            return;
+        }
+        let Some(mut msg) = step_to_message(step) else {
+            return;
+        };
+        self.close_round(msg.timestamp);
+        for (n, call) in msg.tool_calls.iter_mut().enumerate() {
+            let id = call.id.get_or_insert_with(|| call_id(step, n));
+            self.pending.push_back(id.clone());
+        }
+        self.messages.push(msg);
+    }
+
+    fn push_result(&mut self, step: &serde_json::Value) {
+        let timestamp = step.get("created_at").and_then(parse_timestamp);
+        let id = self
+            .pending
+            .pop_front()
+            .unwrap_or_else(|| self.add_missing_call(step, timestamp));
+        self.messages.push(CanonicalMessage {
+            extra: step.clone(),
+            ..tool_message(
+                id,
+                strip_result_header(step_text(step)).to_string(),
+                step["status"] == "ERROR",
+                timestamp,
+            )
+        });
+    }
+
+    /// Record a call for a result that has none, on the turn it belongs to.
+    /// Returns its id. Current versions of agy don't need this.
+    fn add_missing_call(&mut self, step: &serde_json::Value, timestamp: Option<i64>) -> String {
+        let id = call_id(step, 0);
+        let step_type = step["type"].as_str().unwrap_or("unknown");
+        debug!(id, step_type, "Antigravity tool result without a call");
+        let call = crate::model::ToolCall {
+            id: Some(id.clone()),
+            // Older versions name the step after the tool: `VIEW_FILE`.
+            name: step_type.to_ascii_lowercase(),
+            arguments: serde_json::json!({}),
+        };
+        let turn = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.role != MessageRole::Tool);
+        if let Some(turn) = turn.filter(|m| m.role == MessageRole::Assistant) {
+            turn.tool_calls.push(call);
+        } else {
+            self.messages.push(CanonicalMessage {
+                idx: 0,
+                role: MessageRole::Assistant,
+                content: String::new(),
+                timestamp,
+                author: None,
+                tool_calls: vec![call],
+                tool_results: Vec::new(),
+                extra: serde_json::Value::Null,
+            });
+        }
+        id
+    }
+
+    /// Answer the calls that got no result, for example because the stream
+    /// broke off.
+    fn close_round(&mut self, timestamp: Option<i64>) {
+        for id in self.pending.drain(..) {
+            debug!(id, "Antigravity tool call without a result");
+            self.messages.push(tool_message(
+                id,
+                "No result was recorded for this tool call.".to_string(),
+                true,
+                timestamp,
+            ));
+        }
+    }
+
+    fn finish(mut self) -> Vec<CanonicalMessage> {
+        let last = self.messages.last().and_then(|m| m.timestamp);
+        self.close_round(last);
+        self.messages
+    }
+}
+
+/// The id of the `n`th call of a step: the same on every read, and made only of
+/// characters that Claude's API accepts.
+fn call_id(step: &serde_json::Value, n: usize) -> String {
+    let index = step["step_index"].as_u64().unwrap_or_default();
+    format!("agy_{index}_{n}")
+}
+
+/// The model's steps are its replies (`PLANNER_RESPONSE`) and the results of
+/// its tool calls: `GENERIC`, or in older versions a type for each tool.
+fn is_tool_result(step: &serde_json::Value) -> bool {
+    step["source"] == "MODEL"
+        && step["type"]
+            .as_str()
+            .is_some_and(|t| t != "PLANNER_RESPONSE")
+}
+
+fn tool_message(
+    call_id: String,
+    content: String,
+    is_error: bool,
+    timestamp: Option<i64>,
+) -> CanonicalMessage {
+    CanonicalMessage {
+        idx: 0,
+        role: MessageRole::Tool,
+        content: String::new(),
+        timestamp,
+        author: None,
+        tool_calls: Vec::new(),
+        tool_results: vec![crate::model::ToolResult {
+            call_id: Some(call_id),
+            content,
+            is_error,
+        }],
+        extra: serde_json::Value::Null,
+    }
+}
+
+/// A result without the times agy puts ahead of it:
+/// `Created At: …\nCompleted At: …\n`. A background task has only the first.
+fn strip_result_header(text: &str) -> &str {
+    let mut rest = text;
+    for label in ["Created At: ", "Completed At: "] {
+        if rest.starts_with(label) {
+            rest = rest.split_once('\n').map_or("", |(_, rest)| rest);
+        }
+    }
+    rest
+}
+
+/// The text of a step. Some errors have only an `error`.
+fn step_text(step: &serde_json::Value) -> &str {
+    ["content", "error"]
+        .iter()
+        .filter_map(|key| step[*key].as_str())
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default()
 }
 
 /// Convert a single transcript step into a [`CanonicalMessage`], or `None` if
@@ -774,10 +961,10 @@ fn step_to_message(step: &serde_json::Value) -> Option<CanonicalMessage> {
     }
 
     let raw_content = step.get("content").and_then(|v| v.as_str()).unwrap_or("");
-    let content = if role == MessageRole::User {
-        unwrap_user_request(raw_content)
-    } else {
-        raw_content.trim().to_string()
+    let content = match role {
+        MessageRole::User => unwrap_user_request(raw_content),
+        MessageRole::System => step_text(step).trim().to_string(),
+        _ => raw_content.trim().to_string(),
     };
 
     // The model's internal reasoning is preserved as a fallback when the
@@ -824,11 +1011,209 @@ mod tests {
         hidden_reason, is_housekeeping_type, list_conversations_in, open_db, proto_values,
         role_for_source, step_to_message, unwrap_system_message, unwrap_user_request,
     };
-    use crate::model::MessageRole;
+    use super::{StepReader, strip_result_header};
+    use crate::model::{CanonicalMessage, MessageRole};
     use crate::providers::Provider;
+    use crate::providers::codex::Codex;
     use serde_json::json;
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
+
+    // -----------------------------------------------------------------------
+    // Tool rounds and system steps
+    // -----------------------------------------------------------------------
+
+    fn read_steps(steps: &[serde_json::Value]) -> Vec<CanonicalMessage> {
+        let mut reader = StepReader::default();
+        for step in steps {
+            reader.push(step);
+        }
+        reader.finish()
+    }
+
+    /// A model step with calls to tools of these names.
+    fn calls(index: u64, names: &[&str]) -> serde_json::Value {
+        let calls: Vec<_> = names
+            .iter()
+            .map(|name| json!({"name": name, "args": {}}))
+            .collect();
+        json!({"step_index": index, "source": "MODEL", "type": "PLANNER_RESPONSE",
+               "status": "DONE", "content": "", "tool_calls": calls})
+    }
+
+    fn result(index: u64, status: &str, text: &str) -> serde_json::Value {
+        json!({"step_index": index, "source": "MODEL", "type": "GENERIC", "status": status,
+               "created_at": "2026-01-01T00:00:00Z",
+               "content": format!("Created At: a\nCompleted At: b\n{text}")})
+    }
+
+    /// One line per message: calls as `name=id`, results as `id:text`, `!` for
+    /// errors.
+    fn outline(messages: &[CanonicalMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|msg| {
+                let mut parts = vec![format!("{:?}", msg.role)];
+                if !msg.content.is_empty() {
+                    parts.push(msg.content.clone());
+                }
+                for call in &msg.tool_calls {
+                    parts.push(format!("{}={}", call.name, call.id.as_deref().unwrap()));
+                }
+                for result in &msg.tool_results {
+                    let id = result.call_id.as_deref().unwrap();
+                    let mark = if result.is_error { "!" } else { "" };
+                    parts.push(format!("{mark}{id}:{}", result.content));
+                }
+                parts.join(" ")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn results_are_paired_with_calls_in_order() {
+        let steps = [
+            calls(1, &["read", "run"]),
+            result(2, "DONE", "one"),
+            result(3, "ERROR", "two"),
+            calls(4, &["read"]),
+            result(5, "RUNNING", "three"),
+        ];
+        let messages = read_steps(&steps);
+        assert_eq!(
+            outline(&messages),
+            [
+                "Assistant read=agy_1_0 run=agy_1_1",
+                "Tool agy_1_0:one",
+                "Tool !agy_1_1:two",
+                "Assistant read=agy_4_0",
+                "Tool agy_4_0:three",
+            ]
+        );
+        assert_eq!(messages[1].extra, steps[1], "the raw step keeps its times");
+        assert!(messages[1].timestamp.is_some());
+    }
+
+    #[test]
+    fn calls_without_a_result_are_answered() {
+        let error = json!({"step_index": 3, "source": "SYSTEM", "type": "ERROR_MESSAGE",
+                           "error": "The stream broke off."});
+        let housekeeping = json!({"source": "SYSTEM", "type": "EPHEMERAL_MESSAGE", "content": "x"});
+        let messages = read_steps(&[
+            calls(0, &["read", "run"]),
+            housekeeping, // not a step of its own, so the round goes on
+            result(1, "DONE", "one"),
+            error,
+            calls(4, &["run"]),
+        ]);
+        let missing = "No result was recorded for this tool call.";
+        assert_eq!(
+            outline(&messages),
+            [
+                "Assistant read=agy_0_0 run=agy_0_1".to_string(),
+                "Tool agy_0_0:one".to_string(),
+                format!("Tool !agy_0_1:{missing}"),
+                "System The stream broke off.".to_string(),
+                "Assistant run=agy_4_0".to_string(),
+                format!("Tool !agy_4_0:{missing}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn results_without_a_call_get_one() {
+        let named = |index: u64, name: &str| json!({"step_index": index, "source": "MODEL", "type": name, "content": "ok"});
+        let prompt = json!({"step_index": 5, "source": "USER_EXPLICIT", "content": "go on"});
+        let messages = read_steps(&[
+            calls(1, &["view_file"]),
+            named(2, "VIEW_FILE"),
+            named(3, "RUN_COMMAND"),
+            prompt,
+            named(6, "VIEW_FILE"),
+        ]);
+        assert_eq!(
+            outline(&messages),
+            [
+                "Assistant view_file=agy_1_0 run_command=agy_3_0",
+                "Tool agy_1_0:ok",
+                "Tool agy_3_0:ok",
+                "User go on",
+                "Assistant view_file=agy_6_0",
+                "Tool agy_6_0:ok",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_id_from_agy_is_used() {
+        let step = json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                          "tool_calls": [{"id": "real", "name": "a"}, {"id": "", "name": "b"}]});
+        let messages = read_steps(&[step, result(2, "DONE", "x"), result(3, "DONE", "y")]);
+        assert_eq!(
+            outline(&messages),
+            [
+                "Assistant a=real b=agy_1_1",
+                "Tool real:x",
+                "Tool agy_1_1:y"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_leading_times_are_stripped_from_a_result() {
+        assert_eq!(
+            strip_result_header("Created At: a\nCompleted At: b\ntext\nCreated At: c"),
+            "text\nCreated At: c"
+        );
+        assert_eq!(strip_result_header("Created At: a\ntext"), "text");
+        assert_eq!(strip_result_header("Created At: a"), "");
+        assert_eq!(strip_result_header("text"), "text");
+    }
+
+    #[test]
+    fn system_steps_become_notices_for_another_tool() {
+        let system = |step_type: &str, content: &str| json!({"source": "SYSTEM", "type": step_type, "content": content});
+        let message = system(
+            "SYSTEM_MESSAGE",
+            "Note.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=t content=Task done.\n</SYSTEM_MESSAGE>",
+        );
+        let steps = [
+            message.clone(),
+            system("CHECKPOINT", "Read a file."),
+            system("ERROR_MESSAGE", "Broke off."),
+            message,
+        ];
+        let translate = |prompt: Option<serde_json::Value>| {
+            let steps: Vec<_> = prompt.into_iter().chain(steps.clone()).collect();
+            let mut session = Antigravity
+                .read_session(Path::new("/nowhere/conversations/x.db"))
+                .unwrap();
+            session.messages = read_steps(&steps);
+            Antigravity.translate_harness_records(&mut session, &Codex);
+            assert!(session.messages.iter().all(|m| m.role == MessageRole::User));
+            session.messages
+        };
+        let is_notice = |msg: &CanonicalMessage| {
+            msg.content.starts_with("<codex_internal_context") && msg.extra["synthetic"] == true
+        };
+
+        let messages = translate(Some(json!({"source": "USER_EXPLICIT", "content": "hi"})));
+        assert_eq!(messages[0].content, "hi");
+        assert!(messages[1..].iter().all(is_notice));
+        assert!(messages[1].content.contains("\nTask done.\n"));
+        assert!(!messages[1].content.contains("timestamp="));
+        assert!(
+            messages[2]
+                .content
+                .contains("Summary of the conversation up to this point:\nRead a file.")
+        );
+
+        // A subagent: its task is the prompt, later messages are not.
+        let messages = translate(None);
+        assert_eq!(messages[0].content, "Task done.");
+        assert!(!is_notice(&messages[0]));
+        assert!(messages[1..].iter().all(is_notice));
+    }
 
     // -----------------------------------------------------------------------
     // Conversation database

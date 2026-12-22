@@ -91,7 +91,7 @@ codex exec resume <new-session-id> "Review the approach in this session. What wo
 | **Automatic source detection** | You give a session ID, and casr asks every installed provider whether it owns that ID. It stops with a clear error if two do. |
 | **Read-back verification** | Every write is read back with the target's own reader and compared message by message. A mismatch rolls the write back. |
 | **Safe writes** | Session files are written to a temp file, fsynced and renamed into place. Existing files are never overwritten without `--force`, and `--force` keeps a `.bak`. The source session is only ever read. |
-| **Harness translation** | Claude Code's `!` commands, folder changes and background notices become context records the target understands. Reminders, skill bodies and local slash-command output are dropped. |
+| **Harness translation** | Claude Code's `!` commands, folder changes and background notices, and Antigravity's system messages, become context records the target understands. Reminders, skill bodies and local slash-command output are dropped. |
 | **Context budget** | Cross-provider conversions drop the source agent's hidden reasoning, trim tool output to 4,000 characters each and cap history at about 200,000 tokens, while keeping the original task and the latest turns. |
 | **Built for scripts and agents** | `--json` output for `resume`, `list`, `info` and `providers`, stable exit codes, typed error names. |
 
@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, and change 13 about Antigravity as the source.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, and changes 13 and 14 about Antigravity as the source.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -151,6 +151,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 11 | **ChatGPT and OpenCode, message order** | Messages without a time, or with the same one, were read back in random order. Cline and Aider record no times, so converting their sessions to ChatGPT or OpenCode usually failed verification. | ChatGPT messages follow the links between them, and OpenCode messages keep the order they were written in. |
 | 12 | **Gemini and Pi writers, foreign records** | The Gemini writer copied fields from the source's raw records into its own files. ChatGPT's content has a shape Gemini can't read, so that conversion always failed. The Pi writer copied token counts the same way. | Both reuse a raw record only if it is in their own format, and build everything else from the canonical message. |
 | 13 | **Antigravity reader, workspace and list** | casr never knew the folder of an Antigravity conversation. `casr list` showed none of them for any project, and conversions landed in the current folder. `casr list --all` was full of untitled subagents and empty conversations. | casr reads the folder from Antigravity's database, and lists only conversations the user started. |
+| 14 | **Antigravity reader, tool calls** | Tool results were read as things the assistant said, and the calls had no IDs. Claude Code got calls without an answer, and messages from background tasks looked typed by the user. | Each result is paired with its call, and system steps go through harness record translation. For this, Cursor and Codex as targets now store tool results as the user's side. Cursor rejected such sessions before, and Codex got a role that OpenAI's API doesn't accept. The Codex reader keeps parallel results that have the same time. |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -866,7 +867,18 @@ fn render_harness_context(&self, context: &HarnessContext) -> String { context.p
 | `<system-reminder>…</system-reminder>` inside a typed message | Stripped. The message is dropped if nothing else is left |
 | Every other `isMeta` record (the `!` caveat, reminders, skill bodies, injected tool docs) | Dropped |
 
-Translated records are marked synthetic (`extra.synthetic = true`) so the context budget treats them as context, not as the task. A session that never changed folders gets no working-directory records. Same-provider conversions (Claude Code to Claude Code) keep every record as it was.
+A session that never changed folders gets no working-directory records. Same-provider conversions (Claude Code to Claude Code) keep every record as it was.
+
+### Antigravity source
+
+| Antigravity step | Becomes |
+|---|---|
+| `SYSTEM_MESSAGE` (a background task finished, or a message from another agent) | A `Notice` with the message, without Antigravity's wrapper |
+| The first `SYSTEM_MESSAGE` of a conversation without a user prompt, which is a subagent's task | The prompt |
+| `CHECKPOINT` (Antigravity's summary of the conversation so far) | A `Notice` that starts with `Summary of the conversation up to this point:` |
+| `ERROR_MESSAGE` | A `Notice` |
+
+Translated records are marked synthetic (`extra.synthetic = true`) so the context budget treats them as context, not as the task.
 
 ### Rendering by target
 
@@ -876,7 +888,9 @@ Translated records are marked synthetic (`extra.synthetic = true`) so the contex
 | `WorkingDirectory` | `<environment_context>` `<cwd>/path</cwd>` `</environment_context>` (XML-escaped) | `Working directory: /path` |
 | `Notice` | `<codex_internal_context source="external_agent">` text `</codex_internal_context>` | The notice text |
 
-These are the forms Codex itself writes for the same events (its shell-command record also has an exit code and duration, which Claude Code doesn't record). The Codex writer gives them no `user_message` UI event, so the Codex transcript lists only what the user typed while the model still sees the context. A session converted from the `cc_harness_records.jsonl` test fixture looks like this.
+Claude Code gets the plain text in a `<system-reminder>` block, on a record marked `isMeta`, as its own harness does.
+
+The Codex forms are the ones Codex itself writes for the same events (its shell-command record also has an exit code and duration, which Claude Code doesn't record). The Codex writer gives them no `user_message` UI event, so the Codex transcript lists only what the user typed while the model still sees the context. A session converted from the `cc_harness_records.jsonl` test fixture looks like this.
 
 ```text
 response_item user       <environment_context><cwd>/data/projects/start</cwd></environment_context>
@@ -918,7 +932,7 @@ For each canonical message, the writer (`codex_events_for_message` in `src/provi
 | Assistant reply | `event_msg/agent_message` with the text and rendered tools, then `response_item` (role `assistant`, `output_text`), then `event_msg/token_count` if the source had token usage |
 | Assistant reasoning (`--keep-reasoning`) | `event_msg/agent_reasoning` |
 | System (for example `--enrich` notices) | `response_item` with role `developer` |
-| Tool | `response_item` with role `tool` |
+| Tool | `response_item` with role `user`. The Responses API rejects a request with a `tool` message |
 
 The order (UI event first, then the response item) matches Codex's own importer for external sessions.
 
@@ -1131,8 +1145,9 @@ See [How Sessions Are Written for Codex](#how-sessions-are-written-for-codex).
 
 - **Files.** Conversations live in `~/.gemini/antigravity-cli/conversations/<uuid>.db` (SQLite with protobuf blobs) and `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` (the readable transcript, where casr gets the messages).
 - **Workspace.** The folder, git root and repository name come from the database. If it can't be read, the folder comes from agy's cache, `cache/conversation_metadata.json`. casr opens the database so that no `-wal` or `-shm` files are left next to it.
-- **Not listed.** `casr list` leaves out subagents, which another conversation started, and empty conversations, which Antigravity creates on every start. `casr info <id>` still reads them, and a subagent's metadata names its `parent_conversation_id`. Neither can be converted, because they have no user message.
-- **Steps.** `USER_EXPLICIT` becomes user (the `<USER_REQUEST>` wrapper is removed), `MODEL` becomes assistant and `SYSTEM` becomes system. Housekeeping steps are skipped.
+- **Not listed.** `casr list` leaves out subagents, which another conversation started, and empty conversations, which Antigravity creates on every start. `casr info <id>` still reads them, and a subagent's metadata names its `parent_conversation_id`. A subagent can be converted by its ID, with its task as the prompt. An empty conversation can't.
+- **Steps.** `USER_EXPLICIT` becomes user (the `<USER_REQUEST>` wrapper is removed), a `PLANNER_RESPONSE` from `MODEL` becomes assistant, any other `MODEL` step is a tool result, and `SYSTEM` becomes system. Housekeeping steps are skipped.
+- **Tool calls.** Antigravity records no call IDs. Results follow their calls one by one and in the same order, so casr pairs them and makes up an ID from the step number (`agy_<step>_<n>`). A call that never got a result, for example because the stream broke off, gets an error result that says so. The `Created At:` and `Completed At:` lines ahead of a result are removed.
 - **Resume command.** casr prints `agy --conversation <uuid> --model "Gemini 3.1 Pro (High)"`, which always pins the model.
 
 ### Cursor
@@ -1354,7 +1369,9 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 |---|---|
 | Images | Not carried over. Claude Code image blocks are dropped, and the target sees `[Image #1]`-style text with no picture. A Claude Code `[Image: source: …]` note survives as a notice, so the target learns the file path but not the pixels |
 | Thinking and reasoning | Claude Code thinking blocks are not read. Reasoning traces from Codex, Grok, Kiro and OpenCode are dropped unless `--keep-reasoning` |
-| Harness translation | Implemented for Claude Code sources only. Native rendering exists for Codex, and other targets get plain text. Records from other sources pass through unchanged |
+| Harness translation | Implemented for Claude Code and Antigravity sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
+| Cline, Amp and OpenClaw as targets | A session in which the assistant calls a tool without writing any text fails verification, and nothing is written. That is most sessions with tool calls |
+| Aider as a target | Tool results or system messages that follow each other are merged in Aider's file, so the conversion fails verification |
 | Antigravity CLI | Read only, so it can't be a target |
 | OpenCode | Writes only into the legacy database layout. 1.x and 2.x databases are read only |
 | ChatGPT | Only unencrypted v1 desktop conversations, and the default location is macOS only |

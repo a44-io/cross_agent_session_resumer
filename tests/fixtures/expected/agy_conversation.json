@@ -4,13 +4,13 @@
   "session_id": "7a910000-0000-4000-8000-000000000001",
   "workspace": "/tmp/casr-fixture/agy project",
   "title": "Compare both config files, then run the checks.",
-  "message_count": 17,
-  "roles": ["User", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "System", "System", "System", "Assistant", "User", "Assistant"],
+  "message_count": 18,
+  "roles": ["User", "Assistant", "Tool", "Tool", "Assistant", "Tool", "Assistant", "Tool", "Tool", "Tool", "Assistant", "Tool", "System", "System", "System", "Assistant", "User", "Assistant"],
   "started_at_present": true,
   "ended_at_present": true,
   "model_name": "Gemini 3.1 Pro (High)",
   "has_tool_calls": true,
-  "has_tool_results": false,
-  "known_lossy_fields": ["tool_results", "tool_calls.id", "content"],
-  "notes": "What the reader does today, not what it should do. The workspace comes from the database, but the steps don't, so cut texts stay cut (bd-tqzk). Tool results are read as assistant messages (bd-w5ky)."
+  "has_tool_results": true,
+  "known_lossy_fields": ["content"],
+  "notes": "Every call has one result; the last one never got its own, so the reader adds an error. The workspace comes from the database, but the steps don't, so cut texts stay cut (bd-tqzk)."
 }
