@@ -918,6 +918,46 @@ fn writer_codex_registers_thread_in_state_db() {
     );
 }
 
+/// The settings of the user's latest thread are copied, but not where it came
+/// from: Codex leaves threads of `codex exec` out of its list.
+#[test]
+fn writer_codex_registers_a_listed_thread_after_codex_exec() {
+    let _lock = CODEX_ENV.lock().unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _env = EnvGuard::set("CODEX_HOME", tmp.path());
+    let conn = rusqlite::Connection::open(tmp.path().join("state_5.sqlite")).unwrap();
+    conn.execute_batch(CODEX_THREADS_SCHEMA).unwrap();
+    conn.execute_batch(
+        "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider,
+           cwd, title, sandbox_policy, approval_mode, thread_source, model)
+         VALUES ('t', '/r', 1, 1, 'exec', 'custom', '/w', 'T', 'policy', 'never', 'user', 'm')",
+    )
+    .unwrap();
+
+    let written = Codex
+        .write_session(&simple_session(), &WriteOptions { force: false })
+        .expect("Codex write_session should succeed");
+    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+
+    let row: [String; 5] = conn
+        .query_row(
+            "SELECT source, model_provider, sandbox_policy, approval_mode, model
+             FROM threads WHERE id = ?1",
+            [&written.session_id],
+            |row| {
+                Ok([
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ])
+            },
+        )
+        .unwrap();
+    assert_eq!(row, ["cli", "custom", "policy", "never", "m"]);
+}
+
 /// A missing Codex state DB must not fail the write; the rollout is still
 /// produced and a clear warning is surfaced.
 #[test]

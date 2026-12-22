@@ -564,7 +564,6 @@ fn introspect_threads(conn: &Connection) -> anyhow::Result<HashMap<String, ColIn
 /// `threads` row, so values like `sandbox_policy` are guaranteed to be ones
 /// Codex itself wrote and can parse back. Falls back to conservative literals.
 struct EnvTemplate {
-    source: String,
     model_provider: String,
     sandbox_policy: String,
     approval_mode: String,
@@ -576,7 +575,6 @@ struct EnvTemplate {
 
 fn read_env_template(conn: &Connection, cols: &HashMap<String, ColInfo>) -> EnvTemplate {
     let mut t = EnvTemplate {
-        source: "cli".to_string(),
         model_provider: "openai".to_string(),
         sandbox_policy: r#"{"type":"read-only"}"#.to_string(),
         approval_mode: "on-request".to_string(),
@@ -588,7 +586,6 @@ fn read_env_template(conn: &Connection, cols: &HashMap<String, ColInfo>) -> EnvT
 
     // Prefer real values from the most recent normal user session.
     let wanted = [
-        "source",
         "model_provider",
         "sandbox_policy",
         "approval_mode",
@@ -637,7 +634,6 @@ fn read_env_template(conn: &Connection, cols: &HashMap<String, ColInfo>) -> EnvT
                 continue;
             }
             match *name {
-                "source" => t.source = v,
                 "model_provider" => t.model_provider = v,
                 "sandbox_policy" => t.sandbox_policy = v,
                 "approval_mode" => t.approval_mode = v,
@@ -700,7 +696,9 @@ fn register_thread_in_db(
         ("updated_at_ms", Value::Integer(created_ms)),
         ("recency_at", Value::Integer(created)),
         ("recency_at_ms", Value::Integer(created_ms)),
-        ("source", Value::Text(env.source)),
+        // As in the rollout. Codex doesn't list threads of `codex exec`, so the
+        // user's latest thread is no model for this one.
+        ("source", Value::Text("cli".to_string())),
         ("model_provider", Value::Text(env.model_provider)),
         ("cwd", Value::Text(cwd.to_string())),
         ("title", Value::Text(title.to_string())),
