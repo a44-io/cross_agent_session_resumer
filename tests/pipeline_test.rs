@@ -8,8 +8,8 @@
 mod test_env;
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    fmt, fs,
+    collections::HashMap,
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -1331,147 +1331,6 @@ fn pipeline_real_unknown_target_alias() {
         err.downcast_ref::<CasrError>(),
         Some(CasrError::UnknownProviderAlias { .. })
     ));
-}
-
-// ---------------------------------------------------------------------------
-// Tracing / observability tests
-// ---------------------------------------------------------------------------
-
-use tracing_subscriber::prelude::*;
-
-#[derive(Debug, Clone)]
-struct CapturedEvent {
-    level: tracing::Level,
-    fields: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Default)]
-struct LogCollector {
-    events: Arc<Mutex<Vec<CapturedEvent>>>,
-}
-
-impl LogCollector {
-    fn snapshot(&self) -> Vec<CapturedEvent> {
-        self.events.lock().expect("log collector lock").clone()
-    }
-}
-
-impl<S> tracing_subscriber::Layer<S> for LogCollector
-where
-    S: tracing::Subscriber,
-{
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        let meta = event.metadata();
-        let mut fields = BTreeMap::new();
-        event.record(&mut FieldVisitor {
-            fields: &mut fields,
-        });
-        self.events
-            .lock()
-            .expect("log collector lock")
-            .push(CapturedEvent {
-                level: *meta.level(),
-                fields,
-            });
-    }
-}
-
-struct FieldVisitor<'a> {
-    fields: &'a mut BTreeMap<String, String>,
-}
-
-impl<'a> tracing::field::Visit for FieldVisitor<'a> {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
-        self.fields
-            .insert(field.name().to_string(), format!("{value:?}"));
-    }
-}
-
-fn event_has_message(event: &CapturedEvent, needle: &str) -> bool {
-    event
-        .fields
-        .get("message")
-        .is_some_and(|msg| msg.contains(needle))
-}
-
-#[test]
-fn pipeline_emits_trace_events_for_detection_read_write_verify() {
-    let _cc_lock = CC_ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let _codex_lock = CODEX_ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = tempfile::TempDir::new().unwrap();
-    let _cc_env = EnvGuard::set("CLAUDE_HOME", &tmp.path().join("claude"));
-    let _codex_env = EnvGuard::set("CODEX_HOME", &tmp.path().join("codex"));
-    let cc_sid = seed_cc_fixture(&tmp.path().join("claude"));
-
-    let collector = LogCollector::default();
-    let subscriber = tracing_subscriber::registry().with(
-        collector
-            .clone()
-            .with_filter(tracing_subscriber::filter::LevelFilter::TRACE),
-    );
-    let _guard = tracing::subscriber::set_default(subscriber);
-
-    let pipeline = ConversionPipeline {
-        registry: ProviderRegistry::new(vec![Box::new(ClaudeCode), Box::new(Codex)]),
-    };
-
-    pipeline
-        .convert(
-            "cod",
-            &cc_sid,
-            ConvertOptions {
-                dry_run: false,
-                force: false,
-                verbose: false,
-                enrich: false,
-                source_hint: None,
-                ..Default::default()
-            },
-        )
-        .expect("conversion should succeed");
-
-    let events = collector.snapshot();
-
-    assert!(
-        events
-            .iter()
-            .any(|e| e.level == tracing::Level::INFO && event_has_message(e, "starting conversion")),
-        "missing starting conversion INFO event; got {events:#?}"
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e.level == tracing::Level::TRACE && event_has_message(e, "detection")),
-        "missing provider detection TRACE event; got {events:#?}"
-    );
-    assert!(
-        events.iter().any(|e| e.level == tracing::Level::DEBUG
-            && event_has_message(e, "found Claude Code session")),
-        "missing session discovery DEBUG event; got {events:#?}"
-    );
-    assert!(
-        events.iter().any(|e| e.level == tracing::Level::DEBUG
-            && event_has_message(e, "Claude Code session parsed")),
-        "missing source read DEBUG event; got {events:#?}"
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e.level == tracing::Level::INFO
-                && event_has_message(e, "atomic write complete")),
-        "missing atomic write INFO event; got {events:#?}"
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e.level == tracing::Level::DEBUG
-                && event_has_message(e, "Codex session parsed")),
-        "missing read-back verify DEBUG event; got {events:#?}"
-    );
 }
 
 /// A relative `--workspace` must be made absolute before it reaches the

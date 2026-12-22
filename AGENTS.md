@@ -451,6 +451,7 @@ Unit tests live inline in `src/` (`cargo test --lib`). Integration suites in `te
 | `atomic_write_test.rs` | Atomic writes for real providers |
 | `scalability_test.rs` | Discovery + reader scalability regression |
 | `trace_event_test.rs`, `verbose_trace_test.rs` | Trace events and `--verbose`/`--trace` output |
+| `pipeline_trace_test.rs` | Trace events of a conversion, captured in process. One test only: see the note in the file |
 | `grok_test.rs`, `kiro_test.rs`, `opencode_v2_test.rs` | Provider-specific integration |
 
 `test_env.rs` is a helper that serializes access to process-global environment variables, not a suite.
