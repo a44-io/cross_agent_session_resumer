@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, and change 9 about Codex as the source.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, and change 10 about where Claude Code keeps its sessions.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -147,6 +147,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 7 | **Codex, paginated history** | The thread was left in Codex's legacy history format. Codex resumed it, but rewinding or editing a prompt failed with `thread/revert only supports paginated threads`. | Once the conversion verifies, casr runs Codex's own `codex migrate-rollouts --thread <id> --apply`, which moves the thread to paginated history and keeps the model-visible history byte for byte. Details in [Paginated history](#paginated-history). |
 | 8 | **Session IDs, other writers** | ClawdBot, Vibe, Factory, OpenClaw, OpenCode and Pi-Agent sessions kept the source session's ID. Converting a session again failed with `SessionConflict`, the source ID then matched several providers, and `--enrich --force` within one provider replaced the source session. | Every writer mints a new ID, and the pipeline rejects a writer that returns the source's. |
 | 9 | **Codex reader, rewinds and lookup** | Codex continues a rewound thread in a second rollout file. casr read only the first one, so it converted the abandoned turns and none of the new ones. Any ending of an ID also matched, so `casr resume cc 41` converted some session whose ID ends in `41`. | casr takes the thread's newest file and reads the earlier files it continues, up to where each one was left. Rollouts that Codex has compressed (`.jsonl.zst`), which casr used to skip, are read too. Only whole IDs match. Details in [Reading Codex sessions](#reading-codex-sessions). |
+| 10 | **Claude Code, several accounts** | casr looked only in `CLAUDE_HOME` or `~/.claude` and ignored `CLAUDE_CONFIG_DIR`, the variable Claude Code itself reads. Sessions of a second account weren't found, and conversions into Claude Code landed in the first account. | Without `CLAUDE_HOME`, casr reads and writes in `CLAUDE_CONFIG_DIR`. |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -313,7 +314,7 @@ A provider counts as installed when its binary is on `PATH` or its data director
 
 | Provider | Default location (Linux unless noted) | Override |
 |---|---|---|
-| Claude Code | `~/.claude/projects/<project-key>/<session-id>.jsonl`, where `<project-key>` is the workspace path with every non-alphanumeric character replaced by `-` | `CLAUDE_HOME` (replaces `~/.claude`) |
+| Claude Code | `~/.claude/projects/<project-key>/<session-id>.jsonl`, where `<project-key>` is the workspace path with every non-alphanumeric character replaced by `-` | `CLAUDE_HOME`, then Claude Code's own `CLAUDE_CONFIG_DIR` (each replaces `~/.claude`) |
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (compressed `.jsonl.zst` and legacy `.json` also read), and the thread index `~/.codex/state_*.sqlite` | `CODEX_HOME` (replaces `~/.codex`) |
 | Gemini CLI | `~/.gemini/tmp/<sha256-of-workspace-path>/chats/session-*.json` | `GEMINI_HOME` (replaces `~/.gemini`) |
 | Antigravity CLI | `~/.gemini/antigravity-cli/conversations/<uuid>.db` plus `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `GEMINI_HOME` (shared with Gemini CLI) |
@@ -708,7 +709,8 @@ casr has no config file. It is configured with flags and environment variables.
 ```bash
 # Provider data locations (see "Where sessions live" for what each one replaces).
 # Set only the ones you need; the values are examples.
-export CLAUDE_HOME="$HOME/.claude"
+export CLAUDE_HOME="$HOME/.claude"            # wins over CLAUDE_CONFIG_DIR
+export CLAUDE_CONFIG_DIR="$HOME/.claude-work" # Claude Code's own variable, honoured too
 export CODEX_HOME="$HOME/.codex"
 export GEMINI_HOME="$HOME/.gemini"            # also Antigravity CLI
 export CURSOR_HOME="$HOME/.config/Cursor"
@@ -1270,6 +1272,12 @@ casr resume cc <id> --source /path/to/session.jsonl   # skip discovery
 ```
 
 If the tool keeps its data somewhere unusual, set its override variable (see [Configuration](#configuration)).
+
+If you run several Claude Code accounts, casr uses the one in `CLAUDE_CONFIG_DIR`, which Claude Code passes on to the `!` commands you run in a session. For a session from another account, name that account's folder. `casr providers` shows the folder in use.
+
+```bash
+CLAUDE_HOME=~/.claude-work casr resume cod <id>
+```
 
 ### `Session '<id>' found in multiple providers`
 

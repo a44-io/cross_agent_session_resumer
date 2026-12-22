@@ -300,7 +300,7 @@ cross_agent_session_resumer/
   - `gmi` -> Gemini CLI (legacy)
   - `grk` -> Grok Build (read + write; `grok --resume <session-id>`)
 - Provider home overrides:
-  - `CLAUDE_HOME`
+  - `CLAUDE_HOME`, then `CLAUDE_CONFIG_DIR` (Claude Code's own variable); resolved in one place, `claude_home()` in `claude_code.rs`
   - `CODEX_HOME`
   - `GEMINI_HOME`
 

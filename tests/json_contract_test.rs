@@ -25,6 +25,7 @@ fn casr_cmd(tmp: &TempDir) -> Command {
     #[allow(deprecated)]
     let mut cmd = Command::cargo_bin("casr").expect("casr binary should be built");
     cmd.env("CLAUDE_HOME", tmp.path().join("claude"))
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("CODEX_HOME", tmp.path().join("codex"))
         .env("GEMINI_HOME", tmp.path().join("gemini"))
         .env("CURSOR_HOME", tmp.path().join("cursor"))

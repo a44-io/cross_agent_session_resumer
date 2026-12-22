@@ -1074,11 +1074,9 @@ fn cmd_list(
         let ws = workspace_filter?;
         match provider_slug {
             "claude-code" => {
-                let claude_home = std::env::var("CLAUDE_HOME")
-                    .ok()
-                    .map(PathBuf::from)
-                    .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))?;
-                let projects_dir = claude_home.join("projects");
+                let projects_dir = casr::providers::claude_code::claude_home()?
+                    .dir
+                    .join("projects");
 
                 // Each spelling of the workspace derives its own project key;
                 // sessions may sit under any of them, and a missing dir for

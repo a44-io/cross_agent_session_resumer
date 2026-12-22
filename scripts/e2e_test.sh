@@ -121,6 +121,7 @@ TMPDIR_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/casr-e2e-XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 
 export CLAUDE_HOME="$TMPDIR_ROOT/claude"
+unset CLAUDE_CONFIG_DIR
 export CODEX_HOME="$TMPDIR_ROOT/codex"
 export GEMINI_HOME="$TMPDIR_ROOT/gemini"
 export CURSOR_HOME="$TMPDIR_ROOT/cursor"

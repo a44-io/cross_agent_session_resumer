@@ -25,9 +25,11 @@
 //! live branch (see [`RecordTree`]).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use anyhow::Context;
 use tracing::{debug, info, trace, warn};
@@ -59,19 +61,79 @@ pub fn project_dir_key(workspace: &Path) -> String {
         .collect()
 }
 
-impl ClaudeCode {
-    /// Root directory for Claude Code sessions.
-    /// Respects `CLAUDE_HOME` env var override.
-    fn home_dir() -> Option<PathBuf> {
-        if let Ok(home) = std::env::var("CLAUDE_HOME") {
-            return Some(PathBuf::from(home));
-        }
-        dirs::home_dir().map(|h| h.join(".claude"))
-    }
+/// The folder Claude Code keeps its data in, and the variable that chose it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeHome {
+    pub dir: PathBuf,
+    /// `None` for the default `~/.claude`.
+    pub variable: Option<&'static str>,
+}
 
+/// Find Claude Code's data folder.
+///
+/// `CLAUDE_HOME` is casr's own override and wins. `CLAUDE_CONFIG_DIR` is the
+/// one Claude Code reads, set for example to run several accounts side by
+/// side. Without either it is `~/.claude`.
+#[must_use]
+pub fn claude_home() -> Option<ClaudeHome> {
+    static REPORT: Once = Once::new();
+
+    let home = resolve_claude_home(
+        |name| std::env::var_os(name),
+        dirs::home_dir(),
+        std::env::current_dir().ok(),
+    )?;
+    REPORT.call_once(|| {
+        debug!(
+            dir = %home.dir.display(),
+            variable = home.variable.unwrap_or("none"),
+            "Claude Code folder"
+        );
+        if std::env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|dir| Path::new(&dir).is_relative())
+            && home.variable == Some("CLAUDE_CONFIG_DIR")
+        {
+            warn!(
+                dir = %home.dir.display(),
+                "CLAUDE_CONFIG_DIR is a relative path; using it relative to the current folder"
+            );
+        }
+    });
+    Some(home)
+}
+
+fn resolve_claude_home(
+    variable: impl Fn(&str) -> Option<OsString>,
+    user_home: Option<PathBuf>,
+    current_dir: Option<PathBuf>,
+) -> Option<ClaudeHome> {
+    let set = |name: &'static str| {
+        variable(name)
+            .filter(|value| !value.is_empty())
+            .map(|value| ClaudeHome {
+                dir: PathBuf::from(value),
+                variable: Some(name),
+            })
+    };
+    if let Some(home) = set("CLAUDE_HOME") {
+        return Some(home);
+    }
+    if let Some(mut home) = set("CLAUDE_CONFIG_DIR") {
+        if let Some(current_dir) = current_dir {
+            // `join` keeps an absolute path as it is.
+            home.dir = current_dir.join(home.dir);
+        }
+        return Some(home);
+    }
+    user_home.map(|home| ClaudeHome {
+        dir: home.join(".claude"),
+        variable: None,
+    })
+}
+
+impl ClaudeCode {
     /// Projects directory where session files live.
     fn projects_dir() -> Option<PathBuf> {
-        Self::home_dir().map(|h| h.join("projects"))
+        claude_home().map(|home| home.dir.join("projects"))
     }
 }
 
@@ -99,10 +161,14 @@ impl Provider for ClaudeCode {
         }
 
         // Check for config directory.
-        if let Some(home) = Self::home_dir()
-            && home.is_dir()
+        if let Some(home) = claude_home()
+            && home.dir.is_dir()
         {
-            evidence.push(format!("{} exists", home.display()));
+            let dir = home.dir.display();
+            evidence.push(match home.variable {
+                Some(variable) => format!("{dir} exists ({variable})"),
+                None => format!("{dir} exists"),
+            });
             installed = true;
         }
 
@@ -1236,7 +1302,52 @@ fn claude_extract_text_content(content: Option<&serde_json::Value>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_inner_message, build_message_content, claude_entry_type, project_dir_key};
+    use super::{
+        ClaudeHome, build_inner_message, build_message_content, claude_entry_type, project_dir_key,
+        resolve_claude_home,
+    };
+
+    #[test]
+    fn claude_home_prefers_casrs_variable_then_claudes_own_then_the_default() {
+        let resolve = |claude_home: Option<&str>, config_dir: Option<&str>| {
+            resolve_claude_home(
+                |name| {
+                    match name {
+                        "CLAUDE_HOME" => claude_home,
+                        "CLAUDE_CONFIG_DIR" => config_dir,
+                        other => panic!("unexpected variable {other}"),
+                    }
+                    .map(Into::into)
+                },
+                Some("/home/user".into()),
+                Some("/work".into()),
+            )
+        };
+        let home = |dir: &str, variable| {
+            Some(ClaudeHome {
+                dir: dir.into(),
+                variable,
+            })
+        };
+        let casr = Some("CLAUDE_HOME");
+        let claude = Some("CLAUDE_CONFIG_DIR");
+
+        assert_eq!(resolve(None, None), home("/home/user/.claude", None));
+        assert_eq!(resolve(None, Some("/acct2")), home("/acct2", claude));
+        assert_eq!(resolve(Some("/casr"), None), home("/casr", casr));
+        assert_eq!(resolve(Some("/casr"), Some("/acct2")), home("/casr", casr));
+        // Empty counts as unset.
+        assert_eq!(
+            resolve(Some(""), Some("")),
+            home("/home/user/.claude", None)
+        );
+        assert_eq!(resolve(Some(""), Some("/acct2")), home("/acct2", claude));
+        assert_eq!(resolve(None, Some("acct2")), home("/work/acct2", claude));
+
+        // The default needs a home folder; the variables don't.
+        assert_eq!(resolve_claude_home(|_| None, None, None), None);
+    }
+
     use crate::model::{CanonicalMessage, MessageRole, ToolCall, ToolResult};
     use std::path::Path;
 

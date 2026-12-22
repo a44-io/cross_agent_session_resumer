@@ -155,7 +155,7 @@ run_casr() {
 # ---------------------------------------------------------------------------
 declare -A PROVIDER_SLUG=( [cc]="claude-code" [cod]="codex" [gmi]="gemini" )
 declare -A PROVIDER_HOME=(
-    [cc]="${CLAUDE_HOME:-$HOME/.claude}"
+    [cc]="${CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
     [cod]="${CODEX_HOME:-$HOME/.codex}"
     [gmi]="${GEMINI_HOME:-$HOME/.gemini}"
 )

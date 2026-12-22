@@ -26,6 +26,7 @@ fn casr_cmd(tmp: &TempDir) -> Command {
     #[allow(deprecated)]
     let mut cmd = Command::cargo_bin("casr").expect("casr binary should be built");
     cmd.env("CLAUDE_HOME", tmp.path().join("claude"))
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("CODEX_HOME", tmp.path().join("codex"))
         .env("GEMINI_HOME", tmp.path().join("gemini"))
         .env("CURSOR_HOME", tmp.path().join("cursor"))
@@ -2029,6 +2030,85 @@ fn cli_same_provider_enrich_force_leaves_the_source_session_alone() {
             assert!(!backup.exists(), "{target}: the source file was renamed");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Claude Code's own CLAUDE_CONFIG_DIR
+// ---------------------------------------------------------------------------
+
+/// Run `casr --json <args>` the way it runs inside a Claude Code session of a
+/// second account: `CLAUDE_CONFIG_DIR` set, `CLAUDE_HOME` not.
+fn casr_json_with_config_dir(tmp: &TempDir, args: &[&str]) -> serde_json::Value {
+    let output = casr_cmd(tmp)
+        .env_remove("CLAUDE_HOME")
+        .env("CLAUDE_CONFIG_DIR", tmp.path().join("claude"))
+        .env("HOME", tmp.path().join("home"))
+        .arg("--json")
+        .args(args)
+        .output()
+        .expect("casr should run");
+    assert!(
+        output.status.success(),
+        "casr {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("--json output should parse")
+}
+
+#[test]
+fn cli_claude_config_dir_is_read_and_written() {
+    let tmp = TempDir::new().unwrap();
+    let source_id = setup_cc_fixture(&tmp, "cc_simple");
+    let projects = tmp.path().join("claude/projects");
+
+    let info = casr_json_with_config_dir(&tmp, &["info", &source_id]);
+    let source_path = PathBuf::from(info["source_path"].as_str().expect("source path"));
+    assert!(source_path.starts_with(&projects), "{source_path:?}");
+    let workspace = info["workspace"].as_str().expect("workspace");
+
+    // With a workspace, `list` looks the project folder up directly.
+    for scope in [vec!["--all"], vec!["--workspace", workspace]] {
+        let args = [vec!["list", "--provider", "cc"], scope].concat();
+        let list = casr_json_with_config_dir(&tmp, &args);
+        assert_eq!(
+            list["items"][0]["session_id"].as_str(),
+            Some(source_id.as_str()),
+            "{args:?}"
+        );
+    }
+
+    let codex = casr_json_with_config_dir(&tmp, &["resume", "cod", &source_id]);
+    let codex_id = codex["target_session_id"].as_str().expect("codex id");
+    let back = casr_json_with_config_dir(&tmp, &["resume", "cc", codex_id]);
+    let written = PathBuf::from(back["written_paths"][0].as_str().expect("written path"));
+    assert!(written.starts_with(&projects), "{written:?}");
+    assert!(!tmp.path().join("home/.claude").exists());
+
+    let providers = casr_json_with_config_dir(&tmp, &["providers"]).to_string();
+    let evidence = format!(
+        "{} exists (CLAUDE_CONFIG_DIR)",
+        tmp.path().join("claude").display()
+    );
+    assert!(providers.contains(&evidence), "{providers}");
+}
+
+#[test]
+fn cli_claude_home_wins_over_claude_config_dir() {
+    let tmp = TempDir::new().unwrap();
+    let source_id = setup_cc_fixture(&tmp, "cc_simple");
+    let filled = tmp.path().join("claude");
+    let empty = tmp.path().join("empty");
+    fs::create_dir_all(&empty).expect("create empty dir");
+
+    let info = |claude_home: &PathBuf, config_dir: &PathBuf| {
+        casr_cmd(&tmp)
+            .env("CLAUDE_HOME", claude_home)
+            .env("CLAUDE_CONFIG_DIR", config_dir)
+            .args(["info", &source_id])
+            .assert()
+    };
+    info(&filled, &empty).success();
+    info(&empty, &filled).failure();
 }
 
 // ---------------------------------------------------------------------------
