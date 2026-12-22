@@ -2874,6 +2874,24 @@ fn cli_claude_home_wins_over_claude_config_dir() {
 // Part of a session id
 // ---------------------------------------------------------------------------
 
+/// Stderr has colors if it is a terminal or they are asked for.
+#[test]
+fn cli_colors_on_stderr_can_be_forced() {
+    let tmp = TempDir::new().unwrap();
+    let info = |force: &str| {
+        let output = casr_cmd(&tmp)
+            .env("CLICOLOR_FORCE", force)
+            .args(["--verbose", "info", "nope-123"])
+            .output()
+            .expect("info should run");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let colored = info("1");
+    assert!(colored.contains("\x1b[1;31mError:"), "{colored}");
+    assert!(colored.starts_with('\x1b'), "the log, too: {colored}");
+    assert!(!info("0").contains('\x1b'));
+}
+
 /// Run a casr command that has to fail, and return its error envelope.
 fn casr_json_error(tmp: &TempDir, args: &[&str]) -> serde_json::Value {
     let output = casr_cmd(tmp)

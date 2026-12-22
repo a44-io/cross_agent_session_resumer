@@ -376,7 +376,7 @@ but resume may fail until the CLI is installed.",
             path = %resolved.path.display(),
             "source session resolved"
         );
-        all_warnings.extend(resolved.completion_warning(session_id));
+        all_warnings.extend(resolved.warnings.iter().cloned());
 
         // 2b. Ask the target whether it can take a session, before any work
         // and in dry runs too. A session it already has needs no writing.

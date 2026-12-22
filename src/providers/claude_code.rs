@@ -519,7 +519,7 @@ impl Provider for ClaudeCode {
             "Claude Code session parsed"
         );
 
-        Ok(CanonicalSession {
+        let mut session = CanonicalSession {
             session_id,
             provider_slug: "claude-code".to_string(),
             workspace,
@@ -530,7 +530,9 @@ impl Provider for ClaudeCode {
             metadata: serde_json::Value::Object(metadata),
             source_path: path.to_path_buf(),
             model_name,
-        })
+        };
+        session.warn_of_skipped_lines(skipped);
+        Ok(session)
     }
 
     fn write_session(

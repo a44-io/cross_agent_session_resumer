@@ -5,7 +5,7 @@
 //! CLI entry point: parses arguments, dispatches subcommands, renders output.
 
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -188,18 +188,29 @@ fn long_version() -> &'static str {
 /// Initialize the tracing subscriber based on CLI flags.
 ///
 /// Priority: `--trace` > `--verbose` > `RUST_LOG` env var > default (warn).
+/// Whether to color what goes to stderr, by the rules `colored` has for stdout.
+fn color_stderr() -> bool {
+    let is_set = |name| std::env::var_os(name).is_some_and(|value| value != "0");
+    is_set("CLICOLOR_FORCE")
+        || (std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal())
+}
+
 fn init_tracing(cli: &Cli) {
     let filter = if cli.trace {
         EnvFilter::new("casr=trace")
     } else if cli.verbose {
         EnvFilter::new("casr=debug")
     } else {
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"))
+        // With --json, stderr is for the error alone. What a user has to know
+        // is in it or in the `warnings` of the result.
+        let default = if cli.json { "off" } else { "warn" };
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default))
     };
 
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(true)
+        .with_ansi(color_stderr())
         .with_writer(std::io::stderr)
         .init();
 }
@@ -346,11 +357,17 @@ fn main() -> ExitCode {
                     .downcast_ref::<casr::error::CasrError>()
                     .map_or(&[][..], casr::error::CasrError::candidates);
                 let envelope = ErrorEnvelope::new(error_type_name(&e), format!("{e}"), candidates);
-                eprintln!(
-                    "{}",
-                    serde_json::to_string_pretty(&envelope).unwrap_or_default()
-                );
+                // One line, so that it can be told apart from any log lines
+                // before it.
+                let text = if std::io::stderr().is_terminal() {
+                    serde_json::to_string_pretty(&envelope)
+                } else {
+                    serde_json::to_string(&envelope)
+                };
+                eprintln!("{}", text.unwrap_or_default());
             } else {
+                // `colored` goes by stdout, and this is the last output.
+                colored::control::set_override(color_stderr());
                 eprintln!("{} {e}", "Error:".red().bold());
             }
             ExitCode::FAILURE
@@ -1586,10 +1603,8 @@ fn cmd_info(
     let source_hint = source.as_deref().map(casr::discovery::SourceHint::parse);
     let resolved = registry.resolve_session(session_id, source_hint.as_ref())?;
     let session = resolved.provider.read_session(&resolved.path)?;
-    let warnings: Vec<String> = resolved
-        .completion_warning(session_id)
-        .into_iter()
-        .collect();
+    let mut warnings = resolved.warnings;
+    warnings.extend(casr::model::read_warnings_from_metadata(&session.metadata));
 
     let native_name = casr::model::native_name_from_metadata(&session.metadata);
     // The tail shows when `--peek` is passed OR `--peek-lines N` is given on its

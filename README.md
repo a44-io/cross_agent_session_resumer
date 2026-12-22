@@ -510,7 +510,7 @@ These global flags work before or after the subcommand.
 
 | Flag | Effect |
 |---|---|
-| `--json` | Machine-readable JSON on stdout. Errors become a JSON envelope on stderr |
+| `--json` | Machine-readable JSON on stdout. Errors become a JSON envelope on stderr, and log lines are left out unless you ask for them |
 | `--verbose` | Debug logging for casr (`casr=debug`) on stderr |
 | `--trace` | Trace logging, including per-message parsing (`casr=trace`) |
 
@@ -654,7 +654,13 @@ casr completions fish > ~/.config/fish/completions/casr.fish
 
 ## JSON Output, Exit Codes and Errors
 
-Every command accepts `--json`. Results go to stdout, and errors go to **stderr** as a JSON envelope.
+Every command accepts `--json`. Results go to stdout, and errors go to **stderr** as a JSON envelope. When stderr is not a terminal, the envelope is a single line without colors:
+
+- On failure, stderr has the envelope and nothing else, and stdout is empty.
+- On success, stderr is empty. What you should know about the result is in its `warnings`.
+- `--verbose`, `--trace` and `RUST_LOG` add log lines to stderr as plain text. The envelope is then the last line.
+
+Usage errors (exit code 2) are plain text.
 
 **`resume --json`.**
 
@@ -678,7 +684,7 @@ With `--dry-run`, `target_session_id`, `written_paths` and `resume_command` are 
 
 **`list --json`.** The output is an envelope `{"schema_version": 2, "items": [...]}`. Each item has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `messages`, `workspace`, `started_at`, `last_active_at` (epoch milliseconds), `file_size_bytes`, `file_size_kb`, `unique_user_messages`, `avg_agent_response_chars`, `avg_agent_response_chars_rounded`, `tool_uses`, `path`, `workspace_name`, `workspace_name_source`, and `repo_name` with `--enrich-fs`.
 
-**`info --json`.** The object has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `workspace`, `messages`, `started_at`, `ended_at`, `model_name`, `source_path`, `metadata` (provider-specific), `workspace_name`, `workspace_name_source`, plus `repo_name` with `--enrich-fs`, `transcript_tail` (`[{idx, role, snippet}]`) with `--peek`, and `warnings` if you gave only the start of the ID.
+**`info --json`.** The object has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `workspace`, `messages`, `started_at`, `ended_at`, `model_name`, `source_path`, `metadata` (provider-specific), `workspace_name`, `workspace_name_source`, plus `repo_name` with `--enrich-fs`, `transcript_tail` (`[{idx, role, snippet}]`) with `--peek`, and `warnings` if there are any, for example about lines that could not be read.
 
 **`providers --json`.** The output is an array of `{name, slug, alias, installed, version, evidence, capabilities}`. `capabilities` is `{read, write, resume_by_id, notes}`: whether the provider can be a source, whether it can be a target, whether its resume command opens the session itself, and what to know before choosing it as a target (or `null`).
 
@@ -1077,7 +1083,7 @@ The readers share these helpers.
 4. **The result.** With one match, casr uses that one. With several, it fails with `AmbiguousSessionId` and lists the providers.
 5. **No match.** casr looks for sessions whose ID starts with what you typed, in any case. If there is one and you typed at least 8 characters, casr uses it and warns which session that is. If there are several, it fails with `AmbiguousSessionId` and lists them, the 10 newest at most. With fewer than 8 characters, it fails with `SessionNotFound` and suggests up to 5 of them.
 
-Each provider recognizes its IDs in its own way. Claude Code looks for `<id>.jsonl` in each project folder. Codex accepts a whole thread ID, a rollout file name, or a path relative to `sessions/`. If several rollouts have the same thread ID, the one started last wins, with a warning if they are copies and not a rewound thread. Database-backed providers look the ID up in their database.
+Each provider recognizes its IDs in its own way. Claude Code looks for `<id>.jsonl` in each project folder. Codex accepts a whole thread ID, a rollout file name, or a path relative to `sessions/`. If several rollouts have the same thread ID, the one started last wins, with a warning in the log if they are copies and not a rewound thread. Database-backed providers look the ID up in their database.
 
 An absolute path or one with `..` is never an ID. To convert a specific file, pass it with `--source <path>`.
 

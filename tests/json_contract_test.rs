@@ -922,19 +922,74 @@ fn assert_error_envelope(obj: &serde_json::Value) {
     assert_string(&obj["message"], "message", ctx);
 }
 
-fn parse_json_from_maybe_logged_stream(raw: &str, stream_name: &str) -> serde_json::Value {
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) {
-        return parsed;
+/// With `--json`, the error is all there is on stderr, on one line.
+fn parse_error_stream(stderr: &str) -> serde_json::Value {
+    assert_eq!(stderr.lines().count(), 1, "one line in: {stderr}");
+    serde_json::from_str(stderr).unwrap_or_else(|e| panic!("{e} in stderr: {stderr}"))
+}
+
+#[test]
+fn contract_error_json_is_alone_on_stderr() {
+    let tmp = TempDir::new().unwrap();
+    let id = setup_cc_fixture(&tmp, "cc_simple");
+    // Vibe has a session with this id, too, which casr logs as a warning.
+    let vibe = tmp.path().join("vibe").join(&id);
+    fs::create_dir_all(&vibe).unwrap();
+    fs::write(vibe.join("messages.jsonl"), "{}\n").unwrap();
+
+    let resume = |flags: &[&str]| {
+        let output = casr_cmd(&tmp)
+            .env_remove("NO_COLOR")
+            .env_remove("RUST_LOG")
+            .args(["resume", "cod", &id, "--dry-run"])
+            .args(flags)
+            .output()
+            .expect("resume should run");
+        assert_eq!(output.status.code(), Some(1), "{flags:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{flags:?}: {output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+
+    let parsed = parse_error_stream(&resume(&["--json"]));
+    assert_eq!(parsed["error_type"], "AmbiguousSessionId");
+    assert_eq!(parsed["candidates"].as_array().unwrap().len(), 2);
+
+    // Logs come before it if they are asked for.
+    for flag in ["--verbose", "--trace"] {
+        let stderr = resume(&["--json", flag]);
+        assert!(stderr.lines().count() > 1, "{flag}: {stderr}");
+        assert!(!stderr.contains('\x1b'), "{flag}: {stderr}");
+        assert_eq!(parse_error_stream(stderr.lines().last().unwrap()), parsed);
     }
 
-    if let Some(idx) = raw.find('{') {
-        let candidate = &raw[idx..];
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(candidate) {
-            return parsed;
-        }
-    }
+    // Without --json, the warning is there and has no colors either.
+    let stderr = resume(&[]);
+    assert!(stderr.contains("WARN"), "{stderr}");
+    assert!(stderr.contains("\nError: Session"), "{stderr}");
+    assert!(!stderr.contains('\x1b'), "{stderr}");
+}
 
-    panic!("Invalid JSON in {stream_name}: {raw}");
+#[test]
+fn contract_json_reports_skipped_lines_as_a_warning() {
+    let tmp = TempDir::new().unwrap();
+    let id = setup_cc_fixture(&tmp, "cc_malformed");
+    for args in [&["resume", "cod", &id, "--dry-run"][..], &["info", &id]] {
+        let output = casr_cmd(&tmp)
+            .env_remove("RUST_LOG")
+            .arg("--json")
+            .args(args)
+            .output()
+            .expect("casr should run");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let warnings = parsed["warnings"].as_array().unwrap();
+        let expected = "Skipped 2 line(s) of the session file that could not be read as JSON.";
+        assert!(
+            warnings.iter().any(|w| w == expected),
+            "{args:?}: {warnings:?}"
+        );
+    }
 }
 
 #[test]
@@ -947,7 +1002,7 @@ fn contract_error_json_unknown_session() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed = parse_json_from_maybe_logged_stream(&stderr, "stderr");
+    let parsed = parse_error_stream(&stderr);
 
     assert_error_envelope(&parsed);
     assert_eq!(parsed["error_type"].as_str().unwrap(), "SessionNotFound");
@@ -964,7 +1019,7 @@ fn contract_error_json_unknown_session_with_candidates() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed = parse_json_from_maybe_logged_stream(&stderr, "stderr");
+    let parsed = parse_error_stream(&stderr);
 
     let ctx = "error_envelope";
     assert_exact_keys(&parsed, &["ok", "error_type", "message", "candidates"], ctx);
@@ -991,7 +1046,7 @@ fn contract_error_json_unknown_provider() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed = parse_json_from_maybe_logged_stream(&stderr, "stderr");
+    let parsed = parse_error_stream(&stderr);
 
     assert_error_envelope(&parsed);
     assert_eq!(
@@ -1010,7 +1065,7 @@ fn contract_error_json_unknown_resume_session() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed = parse_json_from_maybe_logged_stream(&stderr, "stderr");
+    let parsed = parse_error_stream(&stderr);
 
     assert_error_envelope(&parsed);
     assert_eq!(parsed["error_type"].as_str().unwrap(), "SessionNotFound");
@@ -1025,7 +1080,7 @@ fn contract_error_json_message_is_nonempty() {
         .unwrap();
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed = parse_json_from_maybe_logged_stream(&stderr, "stderr");
+    let parsed = parse_error_stream(&stderr);
 
     let msg = parsed["message"].as_str().unwrap();
     assert!(!msg.is_empty(), "error message should not be empty");

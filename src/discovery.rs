@@ -74,18 +74,8 @@ pub struct ResolvedSession<'a> {
     pub provider: &'a dyn Provider,
     /// Path to the native session file.
     pub path: PathBuf,
-    /// The whole session ID, if the user typed only the start of it.
-    pub completed_id: Option<String>,
-}
-
-impl ResolvedSession<'_> {
-    /// What to tell a user who typed only the start of the ID, `typed`.
-    #[must_use]
-    pub fn completion_warning(&self, typed: &str) -> Option<String> {
-        let id = self.completed_id.as_deref()?;
-        let provider = self.provider.slug();
-        Some(format!("Resolved '{typed}' to {id} ({provider})."))
-    }
+    /// What the user should know about how the session was found.
+    pub warnings: Vec<String>,
 }
 
 impl std::fmt::Debug for ResolvedSession<'_> {
@@ -255,7 +245,7 @@ impl ProviderRegistry {
                     return Ok(ResolvedSession {
                         provider: provider.as_ref(),
                         path: path.to_path_buf(),
-                        completed_id: None,
+                        warnings: Vec::new(),
                     });
                 }
             }
@@ -275,7 +265,7 @@ impl ProviderRegistry {
             return Ok(ResolvedSession {
                 provider,
                 path: path.to_path_buf(),
-                completed_id: None,
+                warnings: Vec::new(),
             });
         }
 
@@ -306,12 +296,19 @@ impl ProviderRegistry {
         }
 
         if let Some((provider, _len, plausible)) = best {
+            let mut warnings = Vec::new();
             if !plausible {
                 warn!(
                     provider = provider.name(),
                     path = %path.display(),
                     "no provider root matched path; selected best-effort parser (session may not be resumable)"
                 );
+                warnings.push(format!(
+                    "{} is in no provider's folder, and its format is not certain. casr read it \
+                     as a {} session.",
+                    path.display(),
+                    provider.name()
+                ));
             } else {
                 info!(
                     provider = provider.name(),
@@ -322,7 +319,7 @@ impl ProviderRegistry {
             return Ok(ResolvedSession {
                 provider,
                 path: path.to_path_buf(),
-                completed_id: None,
+                warnings,
             });
         }
 
@@ -364,7 +361,7 @@ impl ProviderRegistry {
                 Ok(ResolvedSession {
                     provider,
                     path,
-                    completed_id: None,
+                    warnings: Vec::new(),
                 })
             }
             None => {
@@ -429,7 +426,7 @@ impl ProviderRegistry {
                 Ok(ResolvedSession {
                     provider,
                     path,
-                    completed_id: None,
+                    warnings: Vec::new(),
                 })
             }
             _ => {
@@ -518,10 +515,15 @@ fn resolve_by_start<'a>(
             session_id = found.session_id,
             "resolved session by the start of its id"
         );
+        let warning = format!(
+            "Resolved '{session_id}' to {} ({}).",
+            found.session_id,
+            found.provider.slug()
+        );
         return Ok(ResolvedSession {
             provider: found.provider,
             path: found.path,
-            completed_id: Some(found.session_id),
+            warnings: vec![warning],
         });
     }
 

@@ -47,9 +47,8 @@ use walkdir::WalkDir;
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, READ_WARNINGS_META_KEY,
-    ToolCall, ToolResult, flatten_content, normalize_role, parse_timestamp, reindex_messages,
-    truncate_title,
+    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
+    flatten_content, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 use crate::subprocess;
@@ -1471,13 +1470,14 @@ impl Codex {
         let mut session = self.build_session(
             path, session_id, workspace, started_at, ended_at, messages, skipped,
         )?;
+        session.warn_of_skipped_lines(skipped);
         if let Some(segment) = missing_base {
             warn!(path = %path.display(), segment, "start of the Codex session not found");
-            session.metadata[READ_WARNINGS_META_KEY] = serde_json::json!([format!(
+            session.add_read_warning(format!(
                 "The start of this Codex session is missing. It continues an earlier \
                  rollout ({segment}) that casr could not find or read. Only the later part \
                  was converted."
-            )]);
+            ));
         }
         Ok(session)
     }

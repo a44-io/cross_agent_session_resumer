@@ -204,34 +204,20 @@ impl Cursor {
     fn fetch_bubbles(
         conn: &Connection,
         composer_id: &str,
-    ) -> std::collections::HashMap<String, serde_json::Value> {
+    ) -> rusqlite::Result<std::collections::HashMap<String, serde_json::Value>> {
         let prefix = format!("bubbleId:{composer_id}:");
         // Increment last char for upper bound.
         let prefix_upper = format!("bubbleId:{composer_id};");
 
         let mut bubbles = std::collections::HashMap::new();
 
-        let mut stmt = match conn
-            .prepare("SELECT key, value FROM cursorDiskKV WHERE key >= ?1 AND key < ?2")
-        {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(error = %e, "failed to query bubble data");
-                return bubbles;
-            }
-        };
-
-        let rows = match stmt.query_map(rusqlite::params![prefix, prefix_upper], |row| {
+        let mut stmt =
+            conn.prepare("SELECT key, value FROM cursorDiskKV WHERE key >= ?1 AND key < ?2")?;
+        let rows = stmt.query_map(rusqlite::params![prefix, prefix_upper], |row| {
             let key: String = row.get(0)?;
             let value: String = row.get(1)?;
             Ok((key, value))
-        }) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(error = %e, "failed to fetch bubble rows");
-                return bubbles;
-            }
-        };
+        })?;
 
         for row in rows.flatten() {
             let (key, value_str) = row;
@@ -242,7 +228,7 @@ impl Cursor {
             }
         }
 
-        bubbles
+        Ok(bubbles)
     }
 
     /// Read a single session from a composerData entry.
@@ -264,9 +250,19 @@ impl Cursor {
             serde_json::from_str(&composer_json).context("invalid composerData JSON")?;
 
         // Fetch all bubbles for this composer.
+        // Without them, an old session can still have its messages inline.
         let bubbles = Self::fetch_bubbles(conn, composer_id);
+        let problem = bubbles.as_ref().err().map(ToString::to_string);
+        let bubbles = bubbles.unwrap_or_default();
 
-        Self::parse_composer(composer_id, &composer, &bubbles, db_path)
+        let mut session = Self::parse_composer(composer_id, &composer, &bubbles, db_path)?;
+        if let Some(problem) = problem {
+            warn!(problem, composer_id, "failed to query bubble data");
+            session.add_read_warning(format!(
+                "Could not read the messages of this session from Cursor's database: {problem}."
+            ));
+        }
+        Ok(session)
     }
 
     /// Parse a composerData entry + bubbles into a CanonicalSession.

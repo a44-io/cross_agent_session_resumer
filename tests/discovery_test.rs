@@ -85,12 +85,12 @@ impl Provider for MockProvider {
         Some(listed)
     }
 
-    fn read_session(&self, _path: &Path) -> anyhow::Result<CanonicalSession> {
+    fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         if !self.can_read_orphan_paths {
             return Err(anyhow::anyhow!("mock provider cannot read this path"));
         }
 
-        Ok(CanonicalSession {
+        let mut session = CanonicalSession {
             session_id: "mock-session".to_string(),
             provider_slug: self.slug.clone(),
             workspace: None,
@@ -120,9 +120,13 @@ impl Provider for MockProvider {
                 },
             ],
             metadata: serde_json::json!({}),
-            source_path: _path.to_path_buf(),
+            source_path: path.to_path_buf(),
             model_name: None,
-        })
+        };
+        if std::fs::read_to_string(path).is_ok_and(|content| content == "no answer") {
+            session.messages.truncate(1);
+        }
+        Ok(session)
     }
 
     fn write_session(
@@ -398,20 +402,18 @@ fn the_start_of_one_id_resolves_to_its_session() {
             .resolve_session(typed, hint.as_ref())
             .unwrap_or_else(|e| panic!("{typed} from {source:?}: {e}"));
         assert_eq!(found.provider.slug(), provider, "{typed} from {source:?}");
-        assert_eq!(found.completed_id.as_deref(), Some(id), "{typed}");
         let file = tmp.path().join(provider).join(format!("{id}.jsonl"));
         assert_eq!(found.path, file, "{typed}");
         assert_eq!(
-            found.completion_warning(typed),
-            Some(format!("Resolved '{typed}' to {id} ({provider})."))
+            found.warnings,
+            [format!("Resolved '{typed}' to {id} ({provider}).")]
         );
     }
 
     // A whole id wins over the longer ones it starts.
     let found = registry.resolve_session("exact-id", None).expect("exact");
     assert!(found.path.ends_with("claude-code/exact-id.jsonl"));
-    assert_eq!(found.completed_id, None);
-    assert_eq!(found.completion_warning("exact-id"), None);
+    assert!(found.warnings.is_empty());
 }
 
 #[test]
@@ -676,4 +678,13 @@ fn source_path_hint_without_root_match_selects_best_effort_provider() {
         .expect("best-effort provider should be selected");
     assert_eq!(resolved.provider.slug(), "codex");
     assert_eq!(resolved.path, orphan_path);
+    assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+
+    // A question without an answer is not much to go by.
+    std::fs::write(&orphan_path, "no answer").expect("seed orphan file");
+    let resolved = registry
+        .resolve_session("ignored", Some(&hint))
+        .expect("best-effort provider should be selected");
+    assert_eq!(resolved.warnings.len(), 1, "{:?}", resolved.warnings);
+    assert!(resolved.warnings[0].contains("read it as a Codex session"));
 }

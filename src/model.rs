@@ -411,6 +411,26 @@ pub fn native_name_from_metadata(metadata: &serde_json::Value) -> Option<String>
 /// as an array of strings.
 pub const READ_WARNINGS_META_KEY: &str = "casr_read_warnings";
 
+impl CanonicalSession {
+    /// Leave a warning for the user in the metadata of a session just read.
+    pub fn add_read_warning(&mut self, warning: String) {
+        let warnings = &mut self.metadata[READ_WARNINGS_META_KEY];
+        match warnings.as_array_mut() {
+            Some(warnings) => warnings.push(warning.into()),
+            None => *warnings = serde_json::json!([warning]),
+        }
+    }
+
+    /// Warn that `count` lines of a session file are missing, if there are any.
+    pub fn warn_of_skipped_lines(&mut self, count: usize) {
+        if count > 0 {
+            self.add_read_warning(format!(
+                "Skipped {count} line(s) of the session file that could not be read as JSON."
+            ));
+        }
+    }
+}
+
 /// The warnings a reader left in session metadata. The pipeline reports them
 /// with the conversion's own.
 #[must_use]
