@@ -461,22 +461,12 @@ impl Provider for ClaudeCode {
                 .to_string()
         });
 
-        // Derive title: prefer the latest away_summary recap — a session that
-        // opens with a slash command otherwise gets titled with the
-        // `<local-command-caveat>` harness chrome. The user-message fallback
-        // skips chrome-only messages for the same reason, keeping the plain
-        // first user message as the last resort.
-        let first_user_title = messages
-            .iter()
-            .filter(|m| m.role == MessageRole::User)
-            .find(|m| !is_harness_chrome(&m.content))
-            .or_else(|| messages.iter().find(|m| m.role == MessageRole::User))
-            .map(|m| truncate_title(&m.content, 100));
+        // Derive title: prefer the latest away_summary recap.
         let title = away_summary
             .as_deref()
             .map(|s| truncate_title(s, 100))
             .filter(|s| !s.is_empty())
-            .or(first_user_title);
+            .or_else(|| typed_title(&messages));
 
         // Most common model name.
         let model_name = model_counts
@@ -856,45 +846,72 @@ fn away_summary_description(content: &str) -> Option<String> {
     (!body.is_empty()).then(|| body.to_string())
 }
 
-/// True for user messages that are Claude Code harness chrome (local-command
-/// caveats and slash-command echoes) rather than something a person typed.
-fn is_harness_chrome(content: &str) -> bool {
-    let t = content.trim_start();
-    [
-        "<local-command-caveat>",
-        "<command-name>",
-        "<command-message>",
-        "<local-command-stdout>",
-    ]
-    .iter()
-    .any(|tag| t.starts_with(tag))
+/// Openers of the lines Claude Code puts around pasted text. Both have an id.
+const PASTE_TAGS: [&str; 2] = ["<pasted_content ", "</pasted_content "];
+
+/// A title from what the person typed: the first prompt, or else the first
+/// command, the way Claude Code shows it. Never the markup around it.
+fn typed_title(messages: &[CanonicalMessage]) -> Option<String> {
+    let prompts = messages
+        .iter()
+        .filter(|msg| is_typed_prompt(msg))
+        .map(|msg| {
+            let text = strip_system_reminders(&msg.content);
+            let is_paste_tag = |line: &&str| PASTE_TAGS.iter().any(|tag| line.starts_with(tag));
+            let mut lines = text.lines().map(str::trim);
+            let line = lines.find(|line| !line.is_empty() && !is_paste_tag(line));
+            (msg, line.unwrap_or_default().to_string())
+        });
+    let commands = messages
+        .iter()
+        .filter(|msg| is_plain_user_record(msg))
+        .filter_map(|msg| Some((msg, typed_command(msg.content.trim())?)));
+    prompts
+        .chain(commands)
+        .map(|(msg, text)| (msg, truncate_title(&text, 100)))
+        .find(|(_, title)| !title.is_empty())
+        .map(|(msg, title)| {
+            trace!(message = msg.idx, title, "title taken from a user record");
+            title
+        })
+}
+
+/// The line the person typed for a `!` command or a slash command.
+fn typed_command(text: &str) -> Option<String> {
+    if text.starts_with("<bash-input>") {
+        Some(format!("! {}", tag_body(text, "bash-input")?.trim()))
+    } else if text.starts_with("<command-") {
+        Some(slash_command_line(text))
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Rewound and forked branches
 // ---------------------------------------------------------------------------
 
-/// Openers of user records Claude Code writes for the person, beyond
-/// [`is_harness_chrome`]: `!` commands and their output, local command
-/// output, background-task notices and interrupt markers.
-const RECORDED_INPUT_OPENERS: [&str; 6] = [
+/// Openers of user records Claude Code writes for the person: `!` and slash
+/// commands and their output, background-task notices and interrupt markers.
+const RECORDED_INPUT_OPENERS: [&str; 8] = [
     "<bash-input>",
     "<bash-stdout>",
     "<bash-stderr>",
+    "<command-name>",
+    "<command-message>",
     "<local-command-",
     TASK_NOTIFICATION_OPENER,
     "[Request interrupted by user",
 ];
 
-/// Something the person typed: plain user text that is not harness chrome,
-/// a command record, a compaction summary or an interrupt marker.
+/// Something the person typed: plain user text that is not a command record,
+/// a compaction summary or an interrupt marker.
 fn is_typed_prompt(msg: &CanonicalMessage) -> bool {
     let flagged = |key: &str| msg.extra.get(key).and_then(serde_json::Value::as_bool) == Some(true);
     let text = msg.content.trim_start();
     is_plain_user_record(msg)
         && !flagged("isMeta")
         && !flagged("isCompactSummary")
-        && !is_harness_chrome(text)
         && !RECORDED_INPUT_OPENERS
             .iter()
             .any(|opener| text.starts_with(opener))
@@ -1743,16 +1760,81 @@ not json at all
     }
 
     #[test]
-    fn reader_all_chrome_user_messages_fall_back_to_first() {
-        let session = read_cc_jsonl(
-            r#"{"type":"user","sessionId":"as6","message":{"role":"user","content":"<local-command-caveat>Caveat: local commands</local-command-caveat>"},"uuid":"u1","timestamp":"2026-01-01T00:00:00Z"}"#,
+    fn reader_title_is_what_the_person_typed() {
+        // User records in order, some with a flag, and the title they give.
+        let title = |records: &[(&str, &str)]| {
+            let lines: Vec<String> = records
+                .iter()
+                .enumerate()
+                .map(|(i, (flag, content))| {
+                    let mut entry = serde_json::json!({
+                        "type": "user", "sessionId": "t", "uuid": format!("u{i}"),
+                        "message": {"role": "user", "content": content},
+                    });
+                    if !flag.is_empty() {
+                        entry[*flag] = true.into();
+                    }
+                    entry.to_string()
+                })
+                .collect();
+            read_cc_jsonl(&lines.join("\n")).title
+        };
+
+        let not_typed = [
+            (
+                "isMeta",
+                "<local-command-caveat>Caveat</local-command-caveat>",
+            ),
+            ("", "<bash-input>git status</bash-input>"),
+            (
+                "",
+                "<bash-stdout>On main</bash-stdout><bash-stderr></bash-stderr>",
+            ),
+            ("", "<bash-stderr>warning</bash-stderr>"),
+            (
+                "",
+                "<command-name>/clear</command-name>\n<command-args></command-args>",
+            ),
+            (
+                "",
+                "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>the parser</command-args>",
+            ),
+            ("", "<local-command-stdout>Done</local-command-stdout>"),
+            ("", "<local-command-stderr>Failed</local-command-stderr>"),
+            ("", "<task-notification>done</task-notification>"),
+            ("", "[Request interrupted by user]"),
+            ("isMeta", "Base directory for this skill: /skills/x"),
+            (
+                "isCompactSummary",
+                "This session is being continued from a previous one.",
+            ),
+            ("", "<system-reminder>\nBe brief.\n</system-reminder>"),
+        ];
+        let prompt = "Summarise the repo state";
+        for record in not_typed {
+            assert_eq!(
+                title(&[record, ("", prompt)]).as_deref(),
+                Some(prompt),
+                "after {record:?}"
+            );
+        }
+        let reminded = format!("<system-reminder>\nBe brief.\n</system-reminder>\n{prompt}");
+        assert_eq!(title(&[("", &reminded)]).as_deref(), Some(prompt));
+        let pasted = format!(
+            "\n\n<pasted_content id=\"1f\">\n{prompt}\nand more\n</pasted_content id=\"1f\">\n"
         );
-        assert!(
-            session
-                .title
-                .as_deref()
-                .is_some_and(|t| t.starts_with("<local-command-caveat>"))
+        assert_eq!(title(&[("", &pasted)]).as_deref(), Some(prompt));
+
+        // Without a prompt, the first command as Claude Code shows it.
+        assert_eq!(title(&not_typed).as_deref(), Some("! git status"));
+        assert_eq!(title(&not_typed[4..5]).as_deref(), Some("/clear"));
+        assert_eq!(
+            title(&not_typed[5..6]).as_deref(),
+            Some("/review the parser")
         );
+        // And nothing if there is none. An unclosed tag holds no command.
+        assert_eq!(title(&not_typed[6..]), None);
+        assert_eq!(title(&[("", "<bash-input>git status")]), None);
     }
 
     #[test]

@@ -881,12 +881,8 @@ fn cli_resume_cc_to_codex_translates_harness_records() {
     assert_eq!(model_user_texts.len(), 7);
 }
 
-/// Codex lists threads by these columns. The moved session starts with a
-/// folder record, which must not show up as its first prompt.
-#[test]
-fn cli_resume_to_codex_lists_the_thread_by_its_first_prompt() {
-    let tmp = TempDir::new().unwrap();
-    let session_id = setup_cc_fixture(&tmp, "cc_harness_records");
+/// An empty thread index in the temp Codex home.
+fn codex_thread_index(tmp: &TempDir) -> rusqlite::Connection {
     let home = tmp.path().join("codex");
     fs::create_dir_all(&home).unwrap();
     let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
@@ -895,20 +891,75 @@ fn cli_resume_to_codex_lists_the_thread_by_its_first_prompt() {
          title TEXT NOT NULL, first_user_message TEXT NOT NULL, preview TEXT NOT NULL)",
     )
     .unwrap();
+    db
+}
+
+/// What Codex shows of the only thread in its list.
+fn codex_thread_labels(db: &rusqlite::Connection) -> [String; 3] {
+    db.query_row(
+        "SELECT title, first_user_message, preview FROM threads",
+        [],
+        |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]),
+    )
+    .unwrap()
+}
+
+/// The moved session starts with a folder record, which must not show up as
+/// its first prompt.
+#[test]
+fn cli_resume_to_codex_lists_the_thread_by_its_first_prompt() {
+    let tmp = TempDir::new().unwrap();
+    let session_id = setup_cc_fixture(&tmp, "cc_harness_records");
+    let db = codex_thread_index(&tmp);
 
     casr_cmd(&tmp)
         .args(["resume", "cod", &session_id])
         .assert()
         .success();
 
-    let row: [String; 3] = db
-        .query_row(
-            "SELECT title, first_user_message, preview FROM threads",
-            [],
-            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]),
-        )
-        .unwrap();
-    assert_eq!(row, ["Why did the hook block that command?"; 3]);
+    assert_eq!(
+        codex_thread_labels(&db),
+        ["Why did the hook block that command?"; 3]
+    );
+}
+
+/// A session that opens with a `!` command is titled by the first prompt, in
+/// casr's own output and in the tool it goes to.
+#[test]
+fn cli_claude_title_has_no_harness_markup() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("claude/projects/-w");
+    fs::create_dir_all(&project).unwrap();
+    let id = "5f0c8a52-0000-4000-8000-000000000001";
+    let records: Vec<String> = [
+        ("user", "<bash-input>git status</bash-input>"),
+        (
+            "user",
+            "<bash-stdout>On main</bash-stdout><bash-stderr></bash-stderr>",
+        ),
+        ("user", "Summarise the repo state"),
+        ("assistant", "Clean tree on main."),
+    ]
+    .iter()
+    .map(|(role, content)| {
+        json!({"type": role, "sessionId": id, "cwd": "/w",
+               "message": {"role": role, "content": content}})
+        .to_string()
+    })
+    .collect();
+    fs::write(project.join(format!("{id}.jsonl")), records.join("\n")).unwrap();
+    let db = codex_thread_index(&tmp);
+
+    let casr = |args: &[&str]| -> serde_json::Value {
+        let output = casr_cmd(&tmp).arg("--json").args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let title = "Summarise the repo state";
+    assert_eq!(casr(&["info", id])["title"], title);
+    assert_eq!(casr(&["list", "--all"])["items"][0]["title"], title);
+    casr(&["resume", "cod", id]);
+    assert_eq!(codex_thread_labels(&db), [title; 3]);
 }
 
 /// Codex names its files by the clock on the wall and lists threads by them.
