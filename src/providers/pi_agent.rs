@@ -1,7 +1,8 @@
 //! Pi-Agent provider — reads/writes JSONL sessions with typed entries and content blocks.
 //!
-//! Session files: `~/.pi/agent/sessions/<safe-path>/<timestamp>_<uuid>.jsonl`
-//! Override root: `PI_AGENT_HOME` env var
+//! Session files: `~/.pi/agent/sessions/<safe-path>/<timestamp>_<uuid>.jsonl`,
+//! or straight in the folder the user chose instead of `sessions`. See
+//! [`resolve_sessions_dir`] for everything that moves them.
 //!
 //! ## JSONL format
 //!
@@ -29,6 +30,7 @@
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use tracing::{debug, info, trace};
 
@@ -37,32 +39,101 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, normalize_role,
     parse_timestamp, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, WriteOptions, WrittenSession, env_path};
 
 /// Pi-Agent provider implementation.
 pub struct PiAgent;
 
-impl PiAgent {
-    /// Root directory for Pi-Agent session storage.
-    /// Respects `PI_AGENT_HOME` env var override.
-    fn home_dir() -> PathBuf {
-        if let Ok(home) = std::env::var("PI_AGENT_HOME") {
-            return PathBuf::from(home);
-        }
-        dirs::home_dir()
-            .unwrap_or_default()
-            .join(".pi")
-            .join("agent")
+/// The folder Pi keeps its sessions in, and the variable or setting that chose
+/// it. `None` stands for the default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionsDir {
+    dir: PathBuf,
+    chosen_by: Option<&'static str>,
+}
+
+/// Find the folder Pi keeps its sessions in.
+///
+/// `PI_AGENT_HOME` is casr's own override and wins. After it come Pi's own
+/// rules: `PI_CODING_AGENT_SESSION_DIR`, the `sessionDir` setting, and
+/// `sessions` in the agent folder, which `PI_CODING_AGENT_DIR` moves. A
+/// project's own `sessionDir` is left out, since Pi only follows it once the
+/// user trusts the project.
+///
+/// Pi takes relative paths from the folder it runs in, `working_dir`.
+fn resolve_sessions_dir(
+    variable: impl Fn(&str) -> Option<PathBuf>,
+    user_home: &Path,
+    working_dir: &Path,
+) -> SessionsDir {
+    if let Some(agent_dir) = variable("PI_AGENT_HOME") {
+        return SessionsDir {
+            dir: agent_dir.join("sessions"),
+            chosen_by: Some("PI_AGENT_HOME"),
+        };
     }
 
-    /// Sessions directory under the home dir.
-    fn sessions_dir(home: &Path) -> PathBuf {
-        let sessions = home.join("sessions");
-        if sessions.exists() {
-            sessions
-        } else {
-            home.to_path_buf()
+    // `join` keeps an absolute path as it is.
+    let place = |path: PathBuf| match path.strip_prefix("~") {
+        Ok(rest) => user_home.join(rest),
+        Err(_) => working_dir.join(path),
+    };
+    let relocated = variable("PI_CODING_AGENT_DIR").map(place);
+    let moved = relocated.is_some();
+    let agent_dir = relocated.unwrap_or_else(|| user_home.join(".pi").join("agent"));
+
+    if let Some(dir) = variable("PI_CODING_AGENT_SESSION_DIR") {
+        SessionsDir {
+            dir: place(dir),
+            chosen_by: Some("PI_CODING_AGENT_SESSION_DIR"),
         }
+    } else if let Some(dir) = session_dir_setting(&agent_dir) {
+        SessionsDir {
+            dir: place(dir),
+            chosen_by: Some("sessionDir in settings.json"),
+        }
+    } else {
+        SessionsDir {
+            dir: agent_dir.join("sessions"),
+            chosen_by: moved.then_some("PI_CODING_AGENT_DIR"),
+        }
+    }
+}
+
+/// `sessionDir` from the user's Pi settings.
+fn session_dir_setting(agent_dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(agent_dir.join("settings.json")).ok()?;
+    let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let dir = settings.get("sessionDir")?.as_str()?;
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+impl PiAgent {
+    /// Where a Pi started in `workspace` keeps its sessions; without one, a Pi
+    /// started in the current folder.
+    fn sessions_dir(workspace: Option<&Path>) -> SessionsDir {
+        static REPORT: Once = Once::new();
+
+        let working_dir = workspace
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let user_home = dirs::home_dir().unwrap_or_default();
+        let sessions = resolve_sessions_dir(env_path, &user_home, &working_dir);
+        REPORT.call_once(|| {
+            debug!(
+                dir = %sessions.dir.display(),
+                chosen_by = sessions.chosen_by.unwrap_or("default"),
+                "Pi sessions folder"
+            );
+        });
+        sessions
+    }
+
+    /// The command that opens a session file. Pi finds it by path wherever its
+    /// own sessions folder is.
+    fn open_command(path: &Path) -> String {
+        format!("pi --session {}", super::opencode::shell_word(path))
     }
 
     /// Flatten Pi-Agent message content to a string.
@@ -137,10 +208,10 @@ impl Provider for PiAgent {
     }
 
     fn detect(&self) -> DetectionResult {
-        let home = Self::home_dir();
-        let installed = home.join("sessions").is_dir();
+        let sessions = Self::sessions_dir(None).dir;
+        let installed = sessions.is_dir();
         let evidence = if installed {
-            vec![format!("sessions directory found: {}", home.display())]
+            vec![format!("sessions directory found: {}", sessions.display())]
         } else {
             vec![]
         };
@@ -153,8 +224,7 @@ impl Provider for PiAgent {
     }
 
     fn session_roots(&self) -> Vec<PathBuf> {
-        let home = Self::home_dir();
-        let sessions = home.join("sessions");
+        let sessions = Self::sessions_dir(None).dir;
         if sessions.is_dir() {
             vec![sessions]
         } else {
@@ -163,8 +233,14 @@ impl Provider for PiAgent {
     }
 
     fn owns_session(&self, session_id: &str) -> Option<PathBuf> {
-        let home = Self::home_dir();
-        let sessions = Self::sessions_dir(&home);
+        let SessionsDir {
+            dir: mut sessions,
+            chosen_by,
+        } = Self::sessions_dir(None);
+        // casr's variable may also name the folder with the sessions itself.
+        if !sessions.is_dir() && chosen_by == Some("PI_AGENT_HOME") {
+            sessions.pop();
+        }
         if !sessions.is_dir() {
             return None;
         }
@@ -389,8 +465,7 @@ impl Provider for PiAgent {
             uuid::Uuid::new_v4()
         );
 
-        let home = Self::home_dir();
-        let sessions_dir = home.join("sessions");
+        let sessions_dir = Self::sessions_dir(session.workspace.as_deref()).dir;
         let target_path = sessions_dir.join(format!("{session_id}.jsonl"));
 
         debug!(
@@ -505,19 +580,17 @@ impl Provider for PiAgent {
         );
 
         Ok(WrittenSession {
+            resume_command: Self::open_command(&outcome.target_path),
             paths: vec![outcome.target_path],
-            session_id: session_id.clone(),
-            resume_command: self.resume_command(&session_id),
+            session_id,
             backup_path: outcome.backup_path,
             warnings: Vec::new(),
         })
     }
 
     fn resume_command(&self, session_id: &str) -> String {
-        let home = Self::home_dir();
-        let sessions_dir = home.join("sessions");
-        let session_path = sessions_dir.join(format!("{session_id}.jsonl"));
-        format!("pi --session {}", session_path.display())
+        let sessions_dir = Self::sessions_dir(None).dir;
+        Self::open_command(&sessions_dir.join(format!("{session_id}.jsonl")))
     }
 }
 
@@ -562,6 +635,70 @@ fn pi_usage(raw: Option<&serde_json::Value>) -> serde_json::Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_sessions_folder_follows_casrs_variable_then_pis_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let agent_dir = home.join(".pi/agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let resolve = |set: &[(&str, &str)]| {
+            let variable = |name: &str| {
+                let (_, value) = set.iter().find(|(key, _)| *key == name)?;
+                Some(PathBuf::from(value))
+            };
+            let found = resolve_sessions_dir(variable, home, Path::new("/work"));
+            (found.dir, found.chosen_by)
+        };
+        let settings = |text: &str| std::fs::write(agent_dir.join("settings.json"), text).unwrap();
+        let casrs = ("PI_AGENT_HOME", "/casr");
+        let agent = ("PI_CODING_AGENT_DIR", "/agent");
+        let session = ("PI_CODING_AGENT_SESSION_DIR", "/chats");
+        let default = (agent_dir.join("sessions"), None);
+
+        assert_eq!(resolve(&[]), default);
+        let by_agent = Some("PI_CODING_AGENT_DIR");
+        assert_eq!(resolve(&[agent]), ("/agent/sessions".into(), by_agent));
+        for (value, expected) in [
+            ("~", home.join("sessions")),
+            ("~/x", home.join("x/sessions")),
+            ("x", "/work/x/sessions".into()),
+        ] {
+            let found = resolve(&[("PI_CODING_AGENT_DIR", value)]);
+            assert_eq!(found, (expected, by_agent), "{value}");
+        }
+
+        // Settings that name no folder change nothing.
+        for text in [
+            "{",
+            "[]",
+            "{}",
+            r#"{"sessionDir": ""}"#,
+            r#"{"sessionDir": 1}"#,
+        ] {
+            settings(text);
+            assert_eq!(resolve(&[]), default, "{text}");
+        }
+        let by_setting = Some("sessionDir in settings.json");
+        for (value, expected) in [
+            ("/set", PathBuf::from("/set")),
+            ("~/set", home.join("set")),
+            (".pi/set", "/work/.pi/set".into()),
+        ] {
+            settings(&json!({ "sessionDir": value }).to_string());
+            assert_eq!(resolve(&[]), (expected, by_setting), "{value}");
+        }
+
+        // The settings of another agent folder don't count.
+        assert_eq!(resolve(&[agent]), ("/agent/sessions".into(), by_agent));
+        let by_session = Some("PI_CODING_AGENT_SESSION_DIR");
+        assert_eq!(resolve(&[session]), ("/chats".into(), by_session));
+        assert_eq!(resolve(&[session, agent]), ("/chats".into(), by_session));
+        assert_eq!(
+            resolve(&[session, agent, casrs]),
+            ("/casr/sessions".into(), Some("PI_AGENT_HOME"))
+        );
+    }
 
     #[test]
     fn usage_is_complete_and_only_reused_in_pis_shape() {
@@ -1026,10 +1163,15 @@ mod tests {
 
     #[test]
     fn writer_resume_command() {
-        let provider = PiAgent;
-        let cmd = provider.resume_command("my-session");
-        assert!(cmd.starts_with("pi --session "), "got: {cmd}");
-        assert!(cmd.ends_with("/sessions/my-session.jsonl"), "got: {cmd}");
+        for (path, command) in [
+            (
+                "/pi/sessions/a_b.jsonl",
+                "pi --session /pi/sessions/a_b.jsonl",
+            ),
+            ("/my chats/a_b.jsonl", "pi --session '/my chats/a_b.jsonl'"),
+        ] {
+            assert_eq!(PiAgent::open_command(Path::new(path)), command);
+        }
     }
 
     /// Regression test for issue #9: Codex→Pi session resumption crashed Pi

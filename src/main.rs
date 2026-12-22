@@ -1123,11 +1123,7 @@ fn cmd_list(
                 Some(sessions)
             }
             "gemini" => {
-                let gemini_home = std::env::var("GEMINI_HOME")
-                    .ok()
-                    .map(PathBuf::from)
-                    .or_else(|| dirs::home_dir().map(|h| h.join(".gemini")))?;
-                let tmp_root = gemini_home.join("tmp");
+                let tmp_root = casr::providers::gemini::gemini_home()?.join("tmp");
                 // Collect the chats dir of every workspace spelling that has
                 // one; only when none exists do the legacy fallbacks apply.
                 let mut chats_dirs: Vec<PathBuf> = Vec::new();

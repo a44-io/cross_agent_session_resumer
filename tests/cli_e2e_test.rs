@@ -33,6 +33,7 @@ fn casr_cmd(tmp: &TempDir) -> Command {
         .env_remove("CLAUDE_CONFIG_DIR")
         .env("CODEX_HOME", tmp.path().join("codex"))
         .env("GEMINI_HOME", tmp.path().join("gemini"))
+        .env_remove("GEMINI_CLI_HOME")
         .env("CURSOR_HOME", tmp.path().join("cursor"))
         .env("CLINE_HOME", tmp.path().join("cline"))
         .env("AIDER_HOME", tmp.path().join("aider"))
@@ -44,6 +45,8 @@ fn casr_cmd(tmp: &TempDir) -> Command {
         .env("FACTORY_HOME", tmp.path().join("factory"))
         .env("OPENCLAW_HOME", tmp.path().join("openclaw"))
         .env("PI_AGENT_HOME", tmp.path().join("pi-agent"))
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
         .env("KIRO_HOME", tmp.path().join("kiro"))
         .env("GROK_HOME", tmp.path().join("grok"))
         .env("HOME", tmp.path().join("home"))
@@ -2607,6 +2610,89 @@ fn casr_json_with_config_dir(tmp: &TempDir, args: &[&str]) -> serde_json::Value 
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).expect("--json output should parse")
+}
+
+/// Gemini CLI's and Pi's own variables, without casr's. Each case converts
+/// into the tool, finds the session by workspace, and converts it back.
+#[test]
+fn cli_the_tools_own_variables_are_read_and_written() {
+    let tmp = TempDir::new().unwrap();
+    let source_id = setup_cc_fixture_in_workspace(&tmp, "cc_simple");
+    let workspace = tmp.path().join("work");
+    let workspace = workspace.to_str().unwrap();
+    let path = |relative: &str| tmp.path().join(relative).to_str().unwrap().to_string();
+    fs::create_dir_all(path("set")).unwrap();
+    fs::write(path("set/settings.json"), r#"{"sessionDir": "~/my chats"}"#).unwrap();
+
+    for (target, variables, folder) in [
+        ("gmi", vec![("GEMINI_CLI_HOME", path("g"))], "g/.gemini/tmp"),
+        ("pi", vec![("PI_CODING_AGENT_DIR", path("a"))], "a/sessions"),
+        (
+            "pi",
+            vec![("PI_CODING_AGENT_DIR", path("set"))],
+            "home/my chats",
+        ),
+        (
+            "pi",
+            vec![
+                ("PI_CODING_AGENT_DIR", path("set")),
+                ("PI_CODING_AGENT_SESSION_DIR", path("s")),
+            ],
+            "s",
+        ),
+    ] {
+        let casr = |args: &[&str]| -> serde_json::Value {
+            let output = casr_cmd(&tmp)
+                .env_remove("GEMINI_HOME")
+                .env_remove("PI_AGENT_HOME")
+                .envs(variables.clone())
+                .arg("--json")
+                .args(args)
+                .output()
+                .expect("casr should run");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{folder}: {args:?}: {stderr}");
+            serde_json::from_slice(&output.stdout).expect("--json output should parse")
+        };
+
+        let resumed = casr(&["resume", target, &source_id]);
+        let written = resumed["written_paths"][0].as_str().unwrap();
+        assert!(
+            Path::new(written).starts_with(tmp.path().join(folder)),
+            "{folder}: {written}"
+        );
+        if target == "pi" {
+            let word = if written.contains(' ') {
+                format!("'{written}'")
+            } else {
+                written.to_string()
+            };
+            assert_eq!(resumed["resume_command"], format!("pi --session {word}"));
+        }
+
+        let list = casr(&["list", "--workspace", workspace, "--provider", target]);
+        let id = resumed["target_session_id"].as_str().unwrap();
+        assert_eq!(list["items"].as_array().unwrap().len(), 1, "{folder}");
+        assert_eq!(list["items"][0]["session_id"], id, "{folder}");
+        casr(&["resume", "cc", id, "--source", target]);
+    }
+}
+
+/// Gemini CLI's variable moves its own sessions, not Antigravity's beside them.
+#[test]
+fn cli_gemini_cli_home_leaves_antigravity_where_it_is() {
+    const ID: &str = "7a910000-0000-4000-8000-000000000001";
+    let tmp = TempDir::new().unwrap();
+    setup_agy_fixtures(&tmp);
+    fs::create_dir_all(tmp.path().join("home")).unwrap();
+    fs::rename(tmp.path().join("gemini"), tmp.path().join("home/.gemini")).unwrap();
+
+    casr_cmd(&tmp)
+        .env_remove("GEMINI_HOME")
+        .env("GEMINI_CLI_HOME", tmp.path().join("elsewhere"))
+        .args(["info", ID, "--source", "agy"])
+        .assert()
+        .success();
 }
 
 #[test]

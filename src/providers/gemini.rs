@@ -20,6 +20,7 @@
 //! Note: Gemini may use `"gemini"` or `"model"` for assistant responses.
 
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use anyhow::Context;
 use tracing::{debug, info, trace};
@@ -30,7 +31,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
     normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, WriteOptions, WrittenSession, env_path};
 
 /// Gemini CLI provider implementation.
 pub struct Gemini;
@@ -61,19 +62,45 @@ pub fn session_filename(session_id: &str, now: &jiff::Timestamp) -> String {
     format!("session-{ts}-{prefix}.json")
 }
 
-impl Gemini {
-    /// Root directory for Gemini data.
-    /// Respects `GEMINI_HOME` env var override.
-    fn home_dir() -> Option<PathBuf> {
-        if let Ok(home) = std::env::var("GEMINI_HOME") {
-            return Some(PathBuf::from(home));
-        }
-        dirs::home_dir().map(|h| h.join(".gemini"))
-    }
+/// Find Gemini CLI's data folder.
+///
+/// `GEMINI_HOME` is casr's own override and wins. `GEMINI_CLI_HOME` is the one
+/// Gemini CLI reads. Without either it is `~/.gemini`.
+#[must_use]
+pub fn gemini_home() -> Option<PathBuf> {
+    static REPORT: Once = Once::new();
 
+    let (dir, variable) = resolve_gemini_home(env_path, dirs::home_dir())?;
+    REPORT.call_once(|| {
+        debug!(
+            dir = %dir.display(),
+            variable = variable.unwrap_or("none"),
+            "Gemini CLI folder"
+        );
+    });
+    Some(dir)
+}
+
+/// The folder, and the variable that chose it.
+fn resolve_gemini_home(
+    variable: impl Fn(&str) -> Option<PathBuf>,
+    user_home: Option<PathBuf>,
+) -> Option<(PathBuf, Option<&'static str>)> {
+    if let Some(dir) = variable("GEMINI_HOME") {
+        return Some((dir, Some("GEMINI_HOME")));
+    }
+    // This one stands in for the home folder, not for `.gemini`.
+    let (home, name) = match variable("GEMINI_CLI_HOME") {
+        Some(home) => (home, Some("GEMINI_CLI_HOME")),
+        None => (user_home?, None),
+    };
+    Some((home.join(".gemini"), name))
+}
+
+impl Gemini {
     /// Tmp directory where session hashes live.
     fn tmp_dir() -> Option<PathBuf> {
-        Self::home_dir().map(|h| h.join("tmp"))
+        gemini_home().map(|h| h.join("tmp"))
     }
 }
 
@@ -99,7 +126,7 @@ impl Provider for Gemini {
             installed = true;
         }
 
-        if let Some(home) = Self::home_dir()
+        if let Some(home) = gemini_home()
             && home.is_dir()
         {
             evidence.push(format!("{} exists", home.display()));
@@ -917,13 +944,37 @@ mod tests {
     use super::{
         Gemini, gemini_extract_tool_results, gemini_message_content, gemini_message_type,
         gemini_tool_calls, merge_gemini_extra_fields, normalize_workspace_candidate, project_hash,
-        session_filename,
+        resolve_gemini_home, session_filename,
     };
     use serde_json::json;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use crate::model::{CanonicalMessage, MessageRole, ToolCall, ToolResult};
     use crate::providers::Provider;
+
+    #[test]
+    fn the_data_folder_follows_casrs_variable_then_geminis() {
+        let resolve = |set: &[(&str, &str)]| {
+            let variable = |name: &str| {
+                let (_, value) = set.iter().find(|(key, _)| *key == name)?;
+                Some(PathBuf::from(value))
+            };
+            let (dir, chosen_by) = resolve_gemini_home(variable, Some("/home/me".into())).unwrap();
+            (dir.to_str().unwrap().to_string(), chosen_by)
+        };
+        let casrs = ("GEMINI_HOME", "/casr");
+        let geminis = ("GEMINI_CLI_HOME", "/cli");
+        assert_eq!(resolve(&[]), ("/home/me/.gemini".into(), None));
+        assert_eq!(
+            resolve(&[geminis]),
+            ("/cli/.gemini".into(), Some("GEMINI_CLI_HOME"))
+        );
+        assert_eq!(
+            resolve(&[geminis, casrs]),
+            ("/casr".into(), Some("GEMINI_HOME"))
+        );
+        assert_eq!(resolve_gemini_home(|_| None, None), None);
+    }
 
     #[test]
     fn project_hash_matches_observed_sha256_mapping() {

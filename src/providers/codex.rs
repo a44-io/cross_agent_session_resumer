@@ -377,10 +377,12 @@ impl Codex {
     ) -> Vec<String> {
         let Some(db_path) = Self::latest_state_db() else {
             debug!("no Codex state_*.sqlite found; skipping thread registration");
+            let index = Self::home_dir().unwrap_or_default().join("state_*.sqlite");
             return vec![format!(
-                "Codex thread index (~/.codex/state_*.sqlite) not found, so \
+                "Codex thread index ({}) not found, so \
                  `codex resume {session_id}` may not discover this session. \
                  The rollout file was written to {}.",
+                index.display(),
                 rollout_path.display()
             )];
         };

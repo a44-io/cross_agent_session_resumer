@@ -154,6 +154,10 @@ impl Antigravity {
     /// Root directory for the shared Gemini family data.
     /// Respects the `GEMINI_HOME` env var override (shared with the legacy
     /// Gemini CLI provider so a single override relocates both).
+    ///
+    /// Not `GEMINI_CLI_HOME`, which only Gemini CLI reads. agy has no variable
+    /// of its own to honour: 1.6.1 keeps its conversations in `~/.gemini`
+    /// whatever `ANTIGRAVITY_GEMINI_DIR` or `ANTIGRAVITY_APP_DATA_DIR` say.
     fn home_dir() -> Option<PathBuf> {
         if let Ok(home) = std::env::var("GEMINI_HOME") {
             return Some(PathBuf::from(home));

@@ -29,6 +29,13 @@ use crate::discovery::DetectionResult;
 use crate::error::CasrError;
 use crate::model::{CanonicalSession, HarnessContext};
 
+/// A path from an environment variable, unless it is unset or blank.
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
+    let value = std::env::var(name).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| PathBuf::from(value))
+}
+
 /// Options controlling how a session is written to disk.
 #[derive(Debug, Clone)]
 pub struct WriteOptions {

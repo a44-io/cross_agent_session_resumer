@@ -936,9 +936,10 @@ fn writer_codex_missing_state_db_warns_but_still_writes() {
         !written.warnings.is_empty(),
         "a missing state DB should surface a warning"
     );
+    let index = tmp.path().join("state_*.sqlite").display().to_string();
     assert!(
-        written.warnings.iter().any(|w| w.contains("state_")),
-        "warning should mention the missing state DB: {:?}",
+        written.warnings.iter().any(|w| w.contains(&index)),
+        "warning should name the folder casr looked in: {:?}",
         written.warnings
     );
 }

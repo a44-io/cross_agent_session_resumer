@@ -325,8 +325,8 @@ A provider counts as installed when its binary is on `PATH` or its data director
 |---|---|---|
 | Claude Code | `~/.claude/projects/<project-key>/<session-id>.jsonl`, where `<project-key>` is the workspace path with every non-alphanumeric character replaced by `-` | `CLAUDE_HOME`, then Claude Code's own `CLAUDE_CONFIG_DIR` (each replaces `~/.claude`) |
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (compressed `.jsonl.zst` and legacy `.json` also read), and the thread index `~/.codex/state_*.sqlite` | `CODEX_HOME` (replaces `~/.codex`) |
-| Gemini CLI | `~/.gemini/tmp/<sha256-of-workspace-path>/chats/session-*.json` | `GEMINI_HOME` (replaces `~/.gemini`) |
-| Antigravity CLI | `~/.gemini/antigravity-cli/conversations/<uuid>.db` plus `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `GEMINI_HOME` (shared with Gemini CLI) |
+| Gemini CLI | `~/.gemini/tmp/<sha256-of-workspace-path>/chats/session-*.json` | `GEMINI_HOME` (replaces `~/.gemini`), then Gemini CLI's own `GEMINI_CLI_HOME` (replaces the home folder, so sessions are in `$GEMINI_CLI_HOME/.gemini`) |
+| Antigravity CLI | `~/.gemini/antigravity-cli/conversations/<uuid>.db` plus `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `GEMINI_HOME` (shared with Gemini CLI). For casr only: `agy` has no variable that moves its conversations (checked with 1.6.1) |
 | Cursor | `~/.config/Cursor/User/globalStorage/state.vscdb`, or `~/Library/Application Support/Cursor/...` on macOS | `CURSOR_HOME` (the Cursor config directory) |
 | Cline | `<editor>/User/globalStorage/saoudrizwan.claude-dev/tasks/<task-id>/`, where `<editor>` is VS Code, VS Code Insiders, VSCodium or Cursor | `CLINE_HOME` (the `saoudrizwan.claude-dev` directory) |
 | Aider | `.aider.chat.history.md` in the current folder, under `AIDER_HOME`, or at `AIDER_CHAT_HISTORY_FILE`. One file can hold many sessions | `AIDER_HOME`, `AIDER_CHAT_HISTORY_FILE` |
@@ -337,7 +337,7 @@ A provider counts as installed when its binary is on `PATH` or its data director
 | Vibe | `~/.vibe/logs/session/<session-id>/messages.jsonl` | `VIBE_HOME` (replaces `~/.vibe/logs/session`) |
 | Factory | `~/.factory/sessions/<workspace-slug>/<uuid>.jsonl` | `FACTORY_HOME` (replaces `~/.factory/sessions`) |
 | OpenClaw | `~/.openclaw/agents/openclaw/sessions/*.jsonl` | `OPENCLAW_HOME` (replaces that sessions directory) |
-| Pi-Agent | `~/.pi/agent/sessions/<safe-path>/<timestamp>_<uuid>.jsonl` | `PI_AGENT_HOME` (replaces `~/.pi/agent`) |
+| Pi-Agent | `~/.pi/agent/sessions/<safe-path>/<timestamp>_<uuid>.jsonl` | `PI_AGENT_HOME` (replaces `~/.pi/agent`), then Pi's own `PI_CODING_AGENT_SESSION_DIR`, `sessionDir` in Pi's user settings (each replaces the `sessions` folder) and `PI_CODING_AGENT_DIR` (replaces `~/.pi/agent`). A `sessionDir` in a project's settings is not read |
 | Kiro CLI | `~/.kiro/sessions/cli/<id>.json`, `<id>.jsonl`, optional `<id>.history` | `KIRO_HOME` (replaces `~/.kiro`) |
 | Grok Build | `~/.grok/sessions/<percent-encoded-cwd>/<uuid>/updates.jsonl` and `summary.json` | `GROK_HOME` (replaces `~/.grok`) |
 
@@ -721,7 +721,8 @@ casr has no config file. It is configured with flags and environment variables.
 export CLAUDE_HOME="$HOME/.claude"            # wins over CLAUDE_CONFIG_DIR
 export CLAUDE_CONFIG_DIR="$HOME/.claude-work" # Claude Code's own variable, honoured too
 export CODEX_HOME="$HOME/.codex"
-export GEMINI_HOME="$HOME/.gemini"            # also Antigravity CLI
+export GEMINI_HOME="$HOME/.gemini"            # also Antigravity CLI; wins over GEMINI_CLI_HOME
+export GEMINI_CLI_HOME="$HOME/work"           # Gemini CLI's own variable, honoured too
 export CURSOR_HOME="$HOME/.config/Cursor"
 export CLINE_HOME="$HOME/.config/Code/User/globalStorage/saoudrizwan.claude-dev"
 export AIDER_HOME="$HOME/projects"            # searched for .aider.chat.history.md, 4 levels deep
@@ -735,7 +736,9 @@ export CLAWDBOT_HOME="$HOME/.clawdbot/sessions"
 export VIBE_HOME="$HOME/.vibe/logs/session"
 export FACTORY_HOME="$HOME/.factory/sessions"
 export OPENCLAW_HOME="$HOME/.openclaw/agents/openclaw/sessions"
-export PI_AGENT_HOME="$HOME/.pi/agent"
+export PI_AGENT_HOME="$HOME/.pi/agent"        # wins over Pi's own variables
+export PI_CODING_AGENT_DIR="$HOME/.pi-work"   # Pi's own variable, honoured too
+export PI_CODING_AGENT_SESSION_DIR="$HOME/pi-sessions" # likewise
 export KIRO_HOME="$HOME/.kiro"
 export GROK_HOME="$HOME/.grok"
 
@@ -1343,7 +1346,7 @@ The message lists every valid alias. For example, `codex` and `cod` both work, b
 
 ### Codex says "No saved session found with ID"
 
-casr couldn't register the session in Codex's thread index. Look for a warning like `Codex thread index (~/.codex/state_*.sqlite) not found` or `Could not register the session in the Codex thread index`. Run Codex once so it creates its state database, then convert again. Each conversion makes a new session, so this is safe to repeat.
+casr couldn't register the session in Codex's thread index. Look for a warning like `Codex thread index (<your Codex folder>/state_*.sqlite) not found` or `Could not register the session in the Codex thread index`. Run Codex once so it creates its state database, then convert again. Each conversion makes a new session, so this is safe to repeat.
 
 ### Codex can't rewind or edit a prompt: `thread/revert only supports paginated threads`
 

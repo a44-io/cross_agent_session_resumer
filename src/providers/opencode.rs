@@ -41,7 +41,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, effective_workspace,
     flatten_content, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{Provider, WriteOptions, WrittenSession, env_path};
 use import::{ImportDocument, OpenCodeCli};
 
 /// OpenCode provider implementation.
@@ -266,13 +266,6 @@ impl DbSearchRoots {
 
         dirs
     }
-}
-
-/// A path from an environment variable, unless it is unset or blank.
-fn env_path(name: &str) -> Option<PathBuf> {
-    let value = std::env::var(name).ok()?;
-    let value = value.trim();
-    (!value.is_empty()).then(|| PathBuf::from(value))
 }
 
 impl OpenCode {
@@ -1677,7 +1670,7 @@ fn dedup_existing_files(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// `path` as a word for a POSIX shell.
-fn shell_word(path: &Path) -> String {
+pub(super) fn shell_word(path: &Path) -> String {
     let text = path.display().to_string();
     let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c);
     if !text.is_empty() && text.chars().all(is_plain) {

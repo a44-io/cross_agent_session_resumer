@@ -304,7 +304,8 @@ cross_agent_session_resumer/
 - Provider home overrides:
   - `CLAUDE_HOME`, then `CLAUDE_CONFIG_DIR` (Claude Code's own variable); resolved in one place, `claude_home()` in `claude_code.rs`
   - `CODEX_HOME`
-  - `GEMINI_HOME`
+  - `GEMINI_HOME`, then `GEMINI_CLI_HOME` (Gemini CLI's own variable; the data is in `.gemini` inside it); resolved in one place, `gemini_home()` in `gemini.rs`. Antigravity follows `GEMINI_HOME` only, since `agy` reads no such variable
+  - `PI_AGENT_HOME`, then Pi's own `PI_CODING_AGENT_SESSION_DIR`, `sessionDir` setting and `PI_CODING_AGENT_DIR`; resolved in `resolve_sessions_dir` in `pi_agent.rs`
   - `OPENCODE_DB_PATH`, then `OPENCODE_HOME` (casr only), then `OPENCODE_DB` (OpenCode's own variable); resolved in `DbSearchRoots` in `opencode.rs`
 
 ### CLI Surface
