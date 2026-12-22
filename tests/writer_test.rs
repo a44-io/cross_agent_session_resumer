@@ -2107,9 +2107,9 @@ fn writer_factory_roundtrip() {
         written.paths[0].exists(),
         "Factory output file should exist"
     );
-    assert!(
-        written.resume_command.contains("factory"),
-        "Factory resume command should reference factory"
+    assert_eq!(
+        written.resume_command,
+        format!("droid --resume {}", written.session_id)
     );
 
     let readback = Factory

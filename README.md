@@ -310,7 +310,7 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 | ChatGPT (desktop) | `gpt` | `chatgpt` | Yes | Yes | `open "https://chatgpt.com/c/<session-id>"` |
 | ClawdBot | `cwb` | `clawdbot` | Yes | Yes | `clawdbot --resume <session-id>` |
 | Vibe | `vib` | `vibe` | Yes | Yes | `vibe --resume <session-id>` |
-| Factory | `fac` | `factory` | Yes | Yes | `factory --resume <session-id>` |
+| Factory | `fac` | `factory` | Yes | Yes | `droid --resume <session-id>` |
 | OpenClaw | `ocl` | `openclaw` | Yes | Yes | `openclaw --resume <session-id>` |
 | Pi-Agent | `pi` | `pi-agent` | Yes | Yes | `pi --session <path-to-session.jsonl>` |
 | Kiro CLI | `kr` | `kiro` | Yes | Yes | `kiro-cli --resume-id <session-id>` |

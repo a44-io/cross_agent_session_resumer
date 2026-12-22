@@ -243,13 +243,15 @@ impl Provider for Factory {
     }
 
     fn detect(&self) -> DetectionResult {
+        let mut evidence = Vec::new();
+        if which::which("droid").is_ok() {
+            evidence.push("droid binary found in PATH".to_string());
+        }
         let root = Self::home_dir();
-        let installed = root.is_dir();
-        let evidence = if installed {
-            vec![format!("sessions directory found: {}", root.display())]
-        } else {
-            vec![]
-        };
+        if root.is_dir() {
+            evidence.push(format!("sessions directory found: {}", root.display()));
+        }
+        let installed = !evidence.is_empty();
         trace!(provider = "factory", ?evidence, installed, "detection");
         DetectionResult {
             installed,
@@ -548,7 +550,8 @@ impl Provider for Factory {
     }
 
     fn resume_command(&self, session_id: &str) -> String {
-        format!("factory --resume {session_id}")
+        // Factory's command line tool is called Droid.
+        format!("droid --resume {session_id}")
     }
 }
 
@@ -929,7 +932,7 @@ mod tests {
         let provider = Factory;
         assert_eq!(
             provider.resume_command("my-session"),
-            "factory --resume my-session"
+            "droid --resume my-session"
         );
     }
 

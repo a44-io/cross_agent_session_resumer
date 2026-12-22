@@ -1806,6 +1806,35 @@ fn cli_resume_cc_to_factory_works_and_is_discoverable() {
     assert!(path.exists(), "Factory output file should exist on disk");
 }
 
+/// Factory's program is called `droid`. It counts without any session, too.
+#[cfg(unix)]
+#[test]
+fn cli_factory_is_detected_by_its_program() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let factory = || {
+        let output = casr_cmd(&tmp)
+            .env("PATH", &bin)
+            .args(["--json", "providers"])
+            .output()
+            .expect("providers should run");
+        let providers: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut providers = providers.as_array().unwrap().iter();
+        providers.find(|p| p["slug"] == "factory").unwrap().clone()
+    };
+    assert_eq!(factory()["installed"], false);
+
+    let droid = bin.join("droid");
+    fs::write(&droid, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&droid, fs::Permissions::from_mode(0o755)).unwrap();
+    let found = factory();
+    assert_eq!(found["installed"], true);
+    assert_eq!(found["evidence"], json!(["droid binary found in PATH"]));
+}
+
 #[test]
 fn cli_resume_factory_to_cc_works_with_source_hint() {
     let tmp = TempDir::new().unwrap();
