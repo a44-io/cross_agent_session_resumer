@@ -198,7 +198,7 @@ Coordinate with the `SendMessage` and `ListAgents` tools in multi-agent sessions
 
 ## Interactive Terminal
 
-If an interactive terminal is needed for sending keys, use the multiplexer `herdr`. Run `herdr --skill` for help.
+If an interactive terminal is needed for sending keys, use `hc`. Run `hc --skill` for help.
 
 ## Landing the Plane (Session Completion)
 
