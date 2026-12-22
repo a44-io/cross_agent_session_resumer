@@ -129,6 +129,10 @@ export CLINE_HOME="$TMPDIR_ROOT/cline"
 export AIDER_HOME="$TMPDIR_ROOT/aider"
 export AMP_HOME="$TMPDIR_ROOT/amp"
 export OPENCODE_HOME="$TMPDIR_ROOT/opencode"
+unset OPENCODE_DB OPENCODE_DB_PATH
+# OpenCode only takes sessions for folders that exist; the fixtures' don't.
+WORK_DIR="$TMPDIR_ROOT/work"
+mkdir -p "$WORK_DIR"
 export CHATGPT_HOME="$TMPDIR_ROOT/chatgpt"
 export CLAWDBOT_HOME="$TMPDIR_ROOT/clawdbot"
 export VIBE_HOME="$TMPDIR_ROOT/vibe"
@@ -487,6 +491,24 @@ if [[ ! -x "$CASR" ]]; then
     exit 1
 fi
 
+# casr adds sessions to OpenCode by running `opencode`. Put the tests' stand-in
+# ahead of any real one. It needs a test binary: see tests/fake_opencode/mod.rs.
+FAKE_OPENCODE_EXE=$(cd "$PROJECT_ROOT" \
+    && cargo test --quiet --no-run --test opencode_import_test --message-format=json \
+    | jq -r 'select(.reason == "compiler-artifact" and .target.name == "opencode_import_test")
+             | .executable // empty')
+if [[ ! -x "$FAKE_OPENCODE_EXE" ]]; then
+    echo "ERROR: could not build the stand-in for opencode"
+    exit 1
+fi
+export FAKE_OPENCODE_EXE
+export PATH="$PROJECT_ROOT/tests/fake_opencode:$PATH"
+
+# Providers without a variable above look here, and would find the developer's
+# own sessions. Only now, since cargo keeps its files in the real one.
+export HOME="$TMPDIR_ROOT/home"
+mkdir -p "$HOME"
+
 echo -e "${BOLD}casr e2e test suite${RESET}"
 echo "Binary: $CASR"
 echo "Fixtures: $FIXTURES_DIR"
@@ -774,7 +796,7 @@ assert_stdout_contains "aider→cc shows claude-code" "claude-code"
 log "TEST: Resume CC → OpenCode"
 reset_env
 cc_sid=$(setup_cc_fixture "cc_simple")
-run_casr "resume cc->opc" --json resume opc "$cc_sid"
+run_casr "resume cc->opc" --json resume opc "$cc_sid" --workspace "$WORK_DIR"
 assert_exit_ok "CC→OpenCode write succeeds"
 assert_valid_json "CC→OpenCode JSON is valid"
 opc_sid=$(echo "$LAST_STDOUT" | jq -r '.target_session_id // empty')
@@ -1297,7 +1319,7 @@ setup_source_session() {
             # Seed: set up CC fixture, convert CC→source, return target sid.
             local _cc_sid _json_out _target_sid
             _cc_sid=$(setup_cc_fixture "cc_simple")
-            _json_out=$("$CASR" --json resume "$source_alias" "$_cc_sid" 2>/dev/null) || true
+            _json_out=$("$CASR" --json resume "$source_alias" "$_cc_sid" --workspace "$WORK_DIR" 2>/dev/null) || true
             _target_sid=$(echo "$_json_out" | jq -r '.target_session_id // empty' 2>/dev/null)
             echo "$_target_sid"
             ;;
@@ -1326,7 +1348,8 @@ for source in "${ALL_ALIASES[@]}"; do
         MATRIX_PAIRS=$((MATRIX_PAIRS + 1))
         local_pair="${source}->${target}"
 
-        run_casr "matrix:${local_pair}" --json resume "$target" "$source_sid" --source "$source"
+        run_casr "matrix:${local_pair}" --json resume "$target" "$source_sid" --source "$source" \
+            --workspace "$WORK_DIR"
 
         if [[ "$LAST_EXIT" -eq 0 ]]; then
             ok_val=$(echo "$LAST_STDOUT" | jq -r '.ok // "false"' 2>/dev/null)

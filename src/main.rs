@@ -17,6 +17,7 @@ use tracing_subscriber::EnvFilter;
 
 use casr::discovery::ProviderRegistry;
 use casr::pipeline::{ConversionPipeline, ConvertOptions};
+use casr::providers::{Provider, opencode::OpenCode};
 use casr::responses::{
     self, ErrorEnvelope, InfoResponse, ListEnvelope, ListItem, ProviderInfo, ResumeSuccess,
 };
@@ -1104,6 +1105,19 @@ fn cmd_list(
                             continue;
                         };
                         sessions.push((stem.to_string(), path));
+                    }
+                }
+                Some(sessions)
+            }
+            "opencode" => {
+                // The usual search only finds a project's own database from
+                // inside that project.
+                let mut sessions = OpenCode.list_sessions().unwrap_or_default();
+                for spelling in workspace_spellings(ws.as_path()) {
+                    for (id, path) in OpenCode::list_project_sessions(&spelling) {
+                        if !sessions.iter().any(|(known, _)| *known == id) {
+                            sessions.push((id, path));
+                        }
                     }
                 }
                 Some(sessions)

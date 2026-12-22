@@ -7,6 +7,8 @@
 //!
 //! Bead: bd-24z.11
 
+mod fake_opencode;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -747,6 +749,37 @@ fn contract_resume_json_actual_write_cc_to_codex() {
         assert!(p.is_string(), "written_paths[{i}] should be a string");
     }
     assert!(parsed["resume_command"].is_string());
+}
+
+/// Tools run `resume_command` as it is, so it has to name the new session.
+#[test]
+fn contract_resume_json_actual_write_cc_to_opencode() {
+    let tmp = TempDir::new().unwrap();
+    let session_id = setup_cc_fixture(&tmp, "cc_simple");
+
+    let output = casr_cmd(&tmp)
+        // A database only casr knows would add a variable to the command.
+        .env_remove("OPENCODE_HOME")
+        .env_remove("OPENCODE_DB_PATH")
+        .env_remove("OPENCODE_DB")
+        .env("HOME", tmp.path().join("home"))
+        .envs(fake_opencode::env())
+        .args(["--json", "resume", "opc", &session_id, "--workspace"])
+        .arg(tmp.path())
+        .output()
+        .expect("resume should run");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "resume failed: {stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("Invalid JSON from resume: {e}\nOutput: {stdout}"));
+
+    assert_resume_success_object(&parsed);
+    assert_eq!(parsed["target_provider"].as_str().unwrap(), "opencode");
+    let id = parsed["target_session_id"].as_str().expect("target id");
+    assert!(id.starts_with("ses_"), "{id}");
+    assert_eq!(parsed["resume_command"], format!("opencode --session {id}"));
 }
 
 #[test]

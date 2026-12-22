@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, and changes 17 and 18 about tool calls and results in all others.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, changes 17 and 18 about tool calls and results in all others, and change 19 about OpenCode as a target.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -154,8 +154,9 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 14 | **Antigravity reader, tool calls** | Tool results were read as things the assistant said, and the calls had no IDs. Claude Code got calls without an answer, and messages from background tasks looked typed by the user. | Each result is paired with its call, and system steps go through harness record translation. For this, Cursor and Codex as targets now store tool results as the user's side. Cursor rejected such sessions before, and Codex got a role that OpenAI's API doesn't accept. The Codex reader keeps parallel results that have the same time. |
 | 15 | **Cline, Amp and OpenClaw, tool calls** | A session in which the assistant called a tool without writing any text always failed verification, which is nearly every session with tools. The call was stored as text and as a block. Cline's reader skipped messages with only tool results. A text the user added to a tool result was lost on the way to Claude Code. | All three store each call and result once, as native blocks, and read them back with their IDs. |
 | 16 | **Aider as a target** | Nearly every real session failed verification. Messages of the same role merged, a prompt with several lines was split up, and headings, quotes and code comments in an answer were lost or given to someone else. Aider would not have shown its model any tool output. `--enrich` also failed for ChatGPT, whose reader skips system messages. | casr writes what Aider's own parser reads back as the same conversation. ChatGPT files mark the system messages casr wrote, and only those are read. |
-| 17 | **Gemini, Grok and OpenCode as sources, tool results** | These tools keep a result with its call. casr wrote it into the assistant's message, where the Anthropic API accepts none, and Claude Code left all tool output out of the resumed session. The Grok reader also put what the agent said after a tool call in front of it. | A result goes into a message of its own right after the call. Gemini and Grok as targets still keep it with the call. Text that follows a tool call in Grok stays behind it. |
+| 17 | **Gemini, Grok and OpenCode as sources, tool results** | These tools keep a result with its call. casr wrote it into the assistant's message, where the Anthropic API accepts none, and Claude Code left all tool output out of the resumed session. The Grok reader also put what the agent said after a tool call in front of it. | A result goes into a message of its own right after the call. Gemini, Grok and OpenCode as targets keep it with the call. Text that follows a tool call in Grok stays behind it. |
 | 18 | **Tool calls in every other target** | Targets that store only text lost each call of a message that also had text, which is most of them, and never learned which file or command a call was about. Gemini, OpenCode, Kiro and Grok got calls twice, as text and natively, and Gemini and Grok got the results as things the user typed. The OpenCode reader repeated tool output as the assistant's words, uncut. | Text-only targets name every call and what it was about. The others get calls and results once, in their own form. |
+| 19 | **OpenCode as a target** | casr created `./.opencode/opencode.db` in your project, with the layout of the archived Go version. Current OpenCode never opens that file, so no converted session could be resumed, and casr still reported success. | casr hands the session to OpenCode 2's own `opencode session import` and prints `opencode --session <id>`. If OpenCode can't take the session, the conversion fails and says why. Details in [OpenCode](#opencode). |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -260,7 +261,7 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 3. **Verify before claiming success.** Every write is read back with the target's own reader. If the message count, role or text differs, casr rolls the write back and reports a `VerifyFailed` error instead of leaving a broken session behind.
 4. **Carry the conversation, not the harness.** Another agent can't use Claude's reminders, skill bodies or hidden reasoning. casr translates what the conversation depends on (commands the user ran, folder changes, notices) and drops the rest.
 5. **Warn when the result is still useful.** Missing timestamps, a missing workspace, trimmed history and an undetected target tool are warnings, not errors. Only sessions that can't be resumed at all (no messages, or no user or no assistant message) stop the conversion.
-6. **Never touch the source.** casr only reads the source session. Writes go to the target's storage. Session files go through atomic renames, with backups when `--force` replaces a file, and SQLite-backed targets (Cursor, OpenCode, the Codex thread index) get database inserts.
+6. **Never touch the source.** casr only reads the source session. Writes go to the target's storage. Session files go through atomic renames, with backups when `--force` replaces a file, and SQLite-backed targets (Cursor, the Codex thread index) get database inserts. OpenCode adds the session to its database itself.
 
 ---
 
@@ -304,7 +305,7 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 | Cline | `cln` | `cline` | Yes | Yes | `code .` |
 | Aider | `aid` | `aider` | Yes | Yes | `aider --restore-chat-history` |
 | Amp | `amp` | `amp` | Yes | Yes | `amp threads continue --execute "Continue from @<session-id>"` |
-| OpenCode | `opc` | `opencode` | Yes | Legacy DB layout only | `opencode` |
+| OpenCode | `opc` | `opencode` | Yes | Yes, needs OpenCode 2 | `opencode --session <session-id>` |
 | ChatGPT (desktop) | `gpt` | `chatgpt` | Yes | Yes | `open "https://chatgpt.com/c/<session-id>"` |
 | ClawdBot | `cwb` | `clawdbot` | Yes | Yes | `clawdbot --resume <session-id>` |
 | Vibe | `vib` | `vibe` | Yes | Yes | `vibe --resume <session-id>` |
@@ -330,7 +331,7 @@ A provider counts as installed when its binary is on `PATH` or its data director
 | Cline | `<editor>/User/globalStorage/saoudrizwan.claude-dev/tasks/<task-id>/`, where `<editor>` is VS Code, VS Code Insiders, VSCodium or Cursor | `CLINE_HOME` (the `saoudrizwan.claude-dev` directory) |
 | Aider | `.aider.chat.history.md` in the current folder, under `AIDER_HOME`, or at `AIDER_CHAT_HISTORY_FILE`. One file can hold many sessions | `AIDER_HOME`, `AIDER_CHAT_HISTORY_FILE` |
 | Amp | `~/.local/share/amp/threads/<thread-id>.json`, plus legacy editor storage `sourcegraph.amp/threads3/` | `AMP_HOME` (directory containing `threads/`), `AMP_DATA_HOME`, `XDG_DATA_HOME` |
-| OpenCode | `opencode.db` in `./.opencode/` (current folder and its parents), `~/.opencode/`, `$XDG_DATA_HOME/opencode/` (default `~/.local/share/opencode/`), or a `data.directory` set in OpenCode's config | `OPENCODE_DB_PATH` (a file), `OPENCODE_HOME` |
+| OpenCode | `opencode.db` (or a preview build's `opencode-<channel>.db`) in `$XDG_DATA_HOME/opencode/` (default `~/.local/share/opencode/`). Older versions: `opencode.db` in `./.opencode/` (current folder and its parents), `~/.opencode/`, or a `data.directory` set in OpenCode's config | OpenCode's own `OPENCODE_DB` (replaces the ones in the data folder). `OPENCODE_DB_PATH` (a file) or `OPENCODE_HOME` replace all of them, for casr only |
 | ChatGPT | `~/Library/Application Support/com.openai.chat/conversations-<uuid>/` (unencrypted v1 files), macOS only | `CHATGPT_HOME` |
 | ClawdBot | `~/.clawdbot/sessions/*.jsonl` | `CLAWDBOT_HOME` (replaces `~/.clawdbot/sessions`) |
 | Vibe | `~/.vibe/logs/session/<session-id>/messages.jsonl` | `VIBE_HOME` (replaces `~/.vibe/logs/session`) |
@@ -345,9 +346,9 @@ Overrides also let you test conversions safely. Point the provider homes at a te
 ### Provider notes
 
 - **Antigravity CLI (`agy`)** stores conversations as protobuf trajectories that the `agy` runtime owns. casr reads them (from the clean `transcript.jsonl`) but refuses to write one, because there is no supported way to create a resumable `agy` conversation. To use `agy` as a source, run `casr resume cc <agy-uuid> --source agy`.
-- **OpenCode** databases come in three layouts, detected from `sqlite_master`: the legacy plural tables (`sessions`/`messages`, read and write), OpenCode 1.x (`session`/`message`/`part`, read only) and OpenCode 2.x (`session_v2` plus the `session_message` entry log, read only). A database migrated from 1.x to 2.x still carries the old 1.x tables, so casr probes 2.x first. In 2.x, `user`/`assistant`/`system` entries map directly (assistant `tool` parts become tool calls plus results), `shell` and `synthetic` entries become tool-side turns, completed `compaction` checkpoints become system context, and model/agent/location switch records are skipped. casr never writes into 1.x or 2.x tables, which are projections of OpenCode's own event log. Convert out of OpenCode instead, or point `OPENCODE_DB_PATH` at a separate legacy-layout database.
+- **OpenCode** sessions of every version can be read. Converting into it needs OpenCode 2 on `PATH`, since OpenCode itself imports the session. See [OpenCode](#opencode).
 - **Grok Build** sessions are written as the native session folder (`updates.jsonl` plus `summary.json`) under `~/.grok/sessions/<percent-encoded-cwd>/<uuid>/`.
-- **Cursor, Cline, OpenCode** have no "resume this session ID" command, so casr prints a command that opens the tool. **Amp** is resumed by referencing the thread in a new prompt.
+- **Cursor, Cline** have no "resume this session ID" command, so casr prints a command that opens the tool. **Amp** is resumed by referencing the thread in a new prompt.
 
 ---
 
@@ -537,7 +538,7 @@ casr resume cc <session-id> --json
 | `--max-context-tokens <N>` | `200000` | Cap the transferred history at about N tokens (estimated at 4 characters per token). `0` means no cap |
 | `--max-tool-output <N>` | `4000` | Trim each tool result to about N characters, keeping the start and end. `0` means no trimming |
 | `--keep-reasoning` | off | Keep the source agent's reasoning traces (from Codex, Grok, Kiro and OpenCode sources). By default they are dropped, since another agent can't use them |
-| `--workspace <PATH>` | recorded, else current folder | Project folder to stamp into the target session. Relative paths are made absolute. casr warns, but continues, if the folder does not exist |
+| `--workspace <PATH>` | recorded, else current folder | Project folder to stamp into the target session. Relative paths are made absolute. casr warns, but continues, if the folder does not exist (OpenCode as the target needs one that does) |
 
 **Shorthand.** `-cc`, `-cod`, `-gmi` and `-agy` before the session ID expand to `resume <alias>`.
 
@@ -706,7 +707,7 @@ With `--dry-run`, `target_session_id`, `written_paths` and `resume_command` are 
 | `ValidationError` | The session has no messages, or lacks a user or an assistant message |
 | `VerifyFailed` | The written session read back differently, so casr rolled the write back. This is a casr bug |
 | `InternalError` | Anything else, such as asking to write an Antigravity session |
-| `ProviderUnavailable` | Defined in the error type but not currently raised |
+| `ProviderUnavailable` | The target tool has to be installed for this conversion and isn't. Only OpenCode needs that |
 
 ---
 
@@ -726,7 +727,8 @@ export CLINE_HOME="$HOME/.config/Code/User/globalStorage/saoudrizwan.claude-dev"
 export AIDER_HOME="$HOME/projects"            # searched for .aider.chat.history.md, 4 levels deep
 export AIDER_CHAT_HISTORY_FILE="$HOME/projects/myapp/.aider.chat.history.md"
 export AMP_HOME="$HOME/.local/share/amp"      # the folder that contains threads/
-export OPENCODE_DB_PATH="$HOME/.local/share/opencode/opencode.db"
+export OPENCODE_DB="work.db"                  # OpenCode's own variable, honoured too
+export OPENCODE_DB_PATH="$HOME/backup/opencode.db" # for casr only
 export OPENCODE_HOME="$HOME/.opencode"        # folder holding opencode.db, or a .db path
 export CHATGPT_HOME="$HOME/Library/Application Support/com.openai.chat"
 export CLAWDBOT_HOME="$HOME/.clawdbot/sessions"
@@ -736,6 +738,9 @@ export OPENCLAW_HOME="$HOME/.openclaw/agents/openclaw/sessions"
 export PI_AGENT_HOME="$HOME/.pi/agent"
 export KIRO_HOME="$HOME/.kiro"
 export GROK_HOME="$HOME/.grok"
+
+# Seconds to wait for `opencode` when converting into it (default: 120)
+export CASR_OPENCODE_TIMEOUT=300
 
 # Logging when --verbose/--trace are not given (default: warn)
 export RUST_LOG="casr=debug"
@@ -831,9 +836,9 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 8. **Dry run stops here** and reports the message count and warnings.
 9. **Same provider without `--enrich` stops here.** Nothing is written, and the original session's resume command is returned.
 10. **Apply the context budget.** Drop reasoning traces, trim tool output, drop the oldest turns if still over the cap, and repair tool call/result pairs. See [Context Budget](#context-budget).
-11. **Describe tools in the text.** Pi-Agent, ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider as targets store only text. Each call and result is added to the text of its message as `[Tool: name - what]`, `[Tool Output] …` or `[Tool Error] …`, where "what" is the command, path, search or similar the call was about. The other targets have a form of their own for calls and results (`Provider::stores_tool_blocks`) and skip this. Then fit each text to what the target can store (`Provider::storable_text`, only Aider needs it).
+11. **Describe tools in the text.** Pi-Agent, ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider as targets store only text. Each call and result is added to the text of its message as `[Tool: name - what]`, `[Tool Output] …` or `[Tool Error] …`, where "what" is the command, path, search or similar the call was about. The other targets have a form of their own for calls and results (`Provider::stores_tool_blocks`) and skip this. Then fit each text to what the target can store (`Provider::storable_text`, only Aider and OpenCode need it).
 12. **Write** with the target provider's writer, which mints a new session ID and writes atomically. Writer warnings (such as a failed Codex thread registration) are added to the output.
-13. **Verify** by reading the first written file back with the target's reader. On any mismatch casr deletes the written files, restores a `--force` backup if there was one, and fails with `VerifyFailed`.
+13. **Verify** by reading the first written file back with the target's reader. On any mismatch casr takes the write back (`target.rollback_write(&written)`), which deletes the written files and restores a `--force` backup if there was one, and fails with `VerifyFailed`.
 14. **Hand over** the verified session with `target.finish_write(&written)`, for what the target tool does to sessions it did not write itself. Only Codex implements this today (see [Paginated history](#paginated-history)). Problems become warnings, not errors.
 
 ---
@@ -1097,11 +1102,11 @@ After writing, casr reads the first written file with the target's own reader an
 - Each message's role bucket must match (`assistant`, or `user` for every other role, because formats like Claude Code JSONL only have user and assistant entries).
 - Each message's text must match exactly.
 
-On a mismatch or a read failure, casr removes the written files, restores the `--force` backup if there was one, and fails with `VerifyFailed` (for example `message count mismatch: wrote 12 messages, read back 11; rollback succeeded`).
+On a mismatch or a read failure, casr removes the written files, restores the `--force` backup if there was one, and fails with `VerifyFailed` (for example `message count mismatch: wrote 12 messages, read back 11; rollback succeeded`). From OpenCode it removes the session with `opencode session delete`.
 
 ### Atomic writes
 
-Every writer that produces session files goes through `pipeline::atomic_write` (Cursor and OpenCode insert into their SQLite databases instead). It takes four steps.
+Every writer that produces session files goes through `pipeline::atomic_write` (Cursor sessions are inserted into its SQLite database, and OpenCode imports its own). It takes four steps.
 
 1. Create parent folders.
 2. If the target exists, fail with `SessionConflict` unless `--force` is given. With `--force`, rename it to `<name>.bak`, or to `<name>.bak.1` … `<name>.bak.99` if that is taken.
@@ -1166,9 +1171,19 @@ See [How Sessions Are Written for Codex](#how-sessions-are-written-for-codex).
 - **Writing.** casr appends a new `# aider chat started at …` session to `.aider.chat.history.md` in `AIDER_HOME` if it is set, else in the workspace. The whole file is rewritten atomically and the previous version is kept as `.aider.chat.history.md.bak` (then `.bak.1`, …), whether or not you pass `--force`. If the existing file can't be read, the conversion stops.
 - **What Aider restores.** `aider --restore-chat-history` skips every line that starts with `#` and leaves out all `>` lines. casr therefore writes tool results and system messages as user messages, and indents a line of the assistant by one space if it starts with `# `, `>` or `#### `. Lines that start with `# casr:` are notes for casr's reader: where the session came from, and where one of two messages of the same role ends.
 
+### OpenCode
+
+- **Layouts.** A database has one of three layouts, detected from `sqlite_master`: OpenCode 2 (`session_v2` plus the `session_message` entry log), OpenCode 1.x (`session`/`message`/`part`) or the archived Go version (`sessions`/`messages`). A database that OpenCode 2 took over still has the old 1.x tables, so casr looks for the 2.x ones first.
+- **Reading.** In 2.x, `user`/`assistant`/`system` entries map directly, and an assistant's `tool` parts become tool calls plus results. `shell` and `synthetic` entries become tool-side turns, and a completed `compaction` becomes system context. Model, agent and location switches are skipped.
+- **Writing.** The rows are a projection of OpenCode's own event log, so casr never inserts any. It runs `opencode session import <file> --directory <workspace> --standalone` with the session in the format of `opencode session export`, then reads the new session back from OpenCode's database. The file is readable only by you and is deleted right after. `--standalone` gives the import a server of its own, which ends with it. OpenCode loads its config and plugins for this, but casr turns scheduled automations off.
+- **What you see.** Context that nobody typed, such as a change of folder, reaches the model but not the transcript. A call without a recorded result is shown as aborted.
+- **When it can't work.** The conversion fails, and leaves nothing behind, if `opencode` isn't on `PATH` or has no `session import`, if the workspace folder doesn't exist, or if the import takes longer than `CASR_OPENCODE_TIMEOUT` seconds. casr also stops if the database still has the 1.x layout, because the import would migrate all of it. Start OpenCode 2 once to do that yourself.
+- **Another database.** OpenCode doesn't know `OPENCODE_DB_PATH` and `OPENCODE_HOME`. If one of them names a database OpenCode wouldn't open, the resume command starts with `OPENCODE_DB=<path>`. If it names a database of the Go version, casr writes that layout itself and warns that current OpenCode doesn't read it.
+- **Old conversions.** Earlier versions of casr wrote to `<workspace>/.opencode/opencode.db`. `casr list --workspace <folder>` still shows those sessions. To convert one again, run casr in that folder.
+
 ### Others
 
-The remaining formats are Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`, and numeric IDs), OpenCode (see [Provider notes](#provider-notes)), ChatGPT (`mapping` tree JSON, unencrypted v1 only; casr reads the branch that ends in `current_node`, so replies to a prompt you later edited are left out), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (flexible field names), Factory (`session_start` header plus `message` entries), OpenClaw and Pi-Agent (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Factory and OpenClaw files written by casr name the session they came from in the header (`casr_source_provider`, `casr_source_session_id`). Each provider file in `src/providers/` opens with a description of its format.
+The remaining formats are Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`, and numeric IDs), ChatGPT (`mapping` tree JSON, unencrypted v1 only; casr reads the branch that ends in `current_node`, so replies to a prompt you later edited are left out), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (flexible field names), Factory (`session_start` header plus `message` entries), OpenClaw and Pi-Agent (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Factory and OpenClaw files written by casr name the session they came from in the header (`casr_source_provider`, `casr_source_session_id`). Each provider file in `src/providers/` opens with a description of its format.
 
 ---
 
@@ -1191,6 +1206,7 @@ Implement `Provider` (`src/providers/mod.rs`) in `src/providers/<name>.rs` and a
 | `stores_tool_blocks()` | No | Return `true` if the writer stores tool calls and results in a form of their own and the reader returns them apart from the text. Otherwise the pipeline describes them in the text (default) |
 | `keeps_results_with_calls()` | No | Return `true` if the tool stores a result in the assistant's message, with its call. Otherwise the pipeline moves results into a message of their own (default) |
 | `storable_text(text)` | No | Return the text as this provider can store it, if it can't store it as it is, such as other line endings. Applied before writing, so that read-back compares like with like |
+| `rollback_write(written)` | No | Take back a write that failed verification. Deletes the written files and restores the backup by default, so override it if sessions share a file or database |
 
 Follow these conventions.
 
@@ -1221,6 +1237,7 @@ cross_agent_session_resumer/
 │   ├── pipeline.rs         conversion pipeline, validation, context budget, atomic writes
 │   ├── responses.rs        typed JSON response structs (schema_version 2)
 │   ├── error.rs            CasrError variants
+│   ├── subprocess.rs       running a target's own CLI with a time limit
 │   └── providers/
 │       ├── mod.rs          Provider trait
 │       ├── claude_code.rs  Claude Code reader/writer and harness translation
@@ -1228,7 +1245,8 @@ cross_agent_session_resumer/
 │       ├── gemini.rs       Gemini CLI
 │       ├── antigravity.rs  Antigravity CLI (read only)
 │       └── aider.rs, amp.rs, chatgpt.rs, clawdbot.rs, cline.rs, cursor.rs, factory.rs,
-│           grok.rs, kiro.rs, openclaw.rs, opencode.rs, pi_agent.rs, vibe.rs
+│           grok.rs, kiro.rs, openclaw.rs, opencode.rs (and opencode/import.rs),
+│           pi_agent.rs, vibe.rs
 ├── tests/                  integration suites and fixtures (tests/fixtures/<provider>/)
 ├── scripts/                e2e_test.sh, real_e2e_test.sh, real_provider_smoke.sh
 └── docs/                   CASS porting notes and independence policy
@@ -1269,9 +1287,12 @@ The integration suites live in `tests/`.
 | `malformed_input_test.rs`, `corrupted_sqlite_test.rs` | Bad input and broken databases |
 | `fixtures_test.rs`, `cass_parity_test.rs` | The fixture corpus and parity with CASS readers |
 | `grok_test.rs`, `kiro_test.rs`, `opencode_v2_test.rs` | Provider-specific integration |
+| `opencode_import_test.rs` | Handing sessions to `opencode session import`, and what happens when that fails |
 | `antigravity_fixture_test.rs` | The generator of the Antigravity fixtures, and that the committed files match it |
 | `scalability_test.rs` | Large-session performance |
 | `trace_event_test.rs`, `verbose_trace_test.rs`, `pipeline_trace_test.rs` | Logging output |
+
+None of them runs an installed `opencode`. A stand-in from `tests/fake_opencode/` comes first on `PATH`.
 
 There are also three shell harnesses.
 
@@ -1363,7 +1384,7 @@ casr resume cod <id> --max-context-tokens 0 --max-tool-output 0
 
 ### `--workspace … does not exist`
 
-casr only warns about this and still writes the session with that folder. Create the folder before resuming, or Claude Code won't find the session.
+casr only warns about this and still writes the session with that folder. Create the folder before resuming, or Claude Code won't find the session. OpenCode takes no session for a missing folder, so there the conversion fails.
 
 ### Wrong source tool detected
 
@@ -1380,9 +1401,9 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 | Harness translation | Implemented for Claude Code and Antigravity sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
 | Tool calls in text-only targets | Pi-Agent, ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider get tool calls and results as text. Of a call's arguments, only the most telling one is kept |
 | Antigravity CLI | Read only, so it can't be a target |
-| OpenCode | Writes only into the legacy database layout. 1.x and 2.x databases are read only |
+| OpenCode | As a target it needs OpenCode 2 on `PATH` and a workspace folder that exists. The import command is marked experimental in OpenCode, and casr was tested with 2.6.6 |
 | ChatGPT | Only unencrypted v1 desktop conversations, and the default location is macOS only |
-| Resume commands | Cursor, Cline and OpenCode can only be opened, not resumed by ID. Amp is resumed by referencing the thread in a new prompt |
+| Resume commands | Cursor and Cline can only be opened, not resumed by ID. Amp is resumed by referencing the thread in a new prompt |
 | Codex thread index | Needs an existing `~/.codex/state_*.sqlite` with a schema casr can fill. Otherwise `codex resume <id>` may not find the session |
 | Claude Code output | Every written entry has `gitBranch: "main"` and `version: "casr"`, whatever the source recorded |
 | Tool side effects | Tool calls are history. The target does not re-run them and doesn't know their results beyond the recorded (possibly trimmed) output |

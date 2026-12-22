@@ -8,6 +8,7 @@
 //! `GEMINI_HOME`, `CLINE_HOME`, `AMP_HOME`, etc.) to determine the target
 //! directory and Rust 2024 makes env mutation `unsafe` under concurrency.
 
+mod fake_opencode;
 mod test_env;
 
 use std::path::PathBuf;
@@ -141,9 +142,15 @@ fn tool_call_session() -> CanonicalSession {
 // ===========================================================================
 
 /// Point every provider at a folder under `root`. `HOME` and the XDG folders
-/// cover locations that have no override of their own.
+/// cover locations that have no override of their own, and a stand-in takes the
+/// place of `opencode`.
 fn sandbox_all_providers(root: &std::path::Path) -> Vec<EnvGuard> {
-    [
+    let opencode = fake_opencode::env();
+    let mut guards: Vec<_> = opencode
+        .iter()
+        .map(|(key, value)| EnvGuard::set(key, std::path::Path::new(value)))
+        .collect();
+    let homes = [
         "HOME",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
@@ -163,10 +170,11 @@ fn sandbox_all_providers(root: &std::path::Path) -> Vec<EnvGuard> {
         "PI_AGENT_HOME",
         "KIRO_HOME",
         "GROK_HOME",
-    ]
-    .into_iter()
-    .map(|key| EnvGuard::set(key, &root.join(key.to_ascii_lowercase())))
-    .collect()
+    ];
+    for key in homes {
+        guards.push(EnvGuard::set(key, &root.join(key.to_ascii_lowercase())));
+    }
+    guards
 }
 
 #[test]
@@ -186,6 +194,7 @@ fn every_writer_mints_a_fresh_id() {
         for source_id in ["src-simple", "2026-01-01T00-00-00_src-simple"] {
             let mut session = simple_session();
             session.session_id = source_id.to_string();
+            session.workspace = Some(tmp.path().to_path_buf());
 
             let mut ids = Vec::new();
             for force in [false, true] {
@@ -240,6 +249,7 @@ fn every_writer_keeps_the_message_order() {
         for (shape, time) in shapes {
             // Long enough that a random order can't pass by luck.
             let mut session = simple_session();
+            session.workspace = Some(tmp.path().to_path_buf());
             session.messages = (0..20)
                 .map(|i: i64| {
                     let idx = usize::try_from(i).unwrap();
@@ -297,6 +307,7 @@ fn providers_that_store_tool_blocks_return_them_as_written() {
         msg
     };
     let mut session = simple_session();
+    session.workspace = Some(tmp.path().to_path_buf());
     session.messages = vec![
         message(MessageRole::User, "Compare.", &[], &[]),
         message(MessageRole::Assistant, "", &[call("a"), call("b")], &[]),

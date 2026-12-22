@@ -1,0 +1,55 @@
+#!/bin/sh
+# Stands in for `opencode` 2.x in tests. mod.rs beside this file explains how.
+
+if [ -n "$FAKE_OPENCODE_LOG" ]; then
+  {
+    printf 'args: %s\n' "$*"
+    printf 'OPENCODE_DB=%s\n' "$OPENCODE_DB"
+    printf 'XDG_DATA_HOME=%s\n' "$XDG_DATA_HOME"
+    printf 'OPENCODE_CONFIG_CONTENT=%s\n' "$OPENCODE_CONFIG_CONTENT"
+  } >>"$FAKE_OPENCODE_LOG"
+  if [ "$1 $2" = "session import" ]; then
+    cp "$3" "$FAKE_OPENCODE_LOG.document.json"
+  fi
+fi
+
+if [ "$1 $2" = "session import" ]; then
+  case "$FAKE_OPENCODE_MODE" in
+    conflict)
+      echo "Session already exists" >&2
+      exit 0
+      ;;
+    fail)
+      echo "Error: Failed to import session: Bad Request" >&2
+      echo "    at cli.session.import (chunk.js:7:24443)" >&2
+      exit 1
+      ;;
+    hang)
+      exec sleep 60
+      ;;
+    old)
+      printf '\nERROR\n  Unknown subcommand "import" for "opencode session"\n' >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if [ -z "$FAKE_OPENCODE_EXE" ]; then
+  echo "Error: this is a stand-in for tests, and FAKE_OPENCODE_EXE is not set" >&2
+  exit 1
+fi
+
+# The rest needs SQLite, which the test binary has. Its replies come through
+# file descriptor 3, apart from what the test harness prints.
+act() {
+  FAKE_OPENCODE_ARGS="$(printf '%s\n' "$@")" \
+    "$FAKE_OPENCODE_EXE" fake_opencode::acts_as_opencode --exact --nocapture 3>&1 >/dev/null
+}
+
+if [ "$FAKE_OPENCODE_MODE:$1 $2" = "late:session import" ]; then
+  # The session gets stored, but the command does not say so.
+  act "$@" >/dev/null
+  echo "Error: The server went away" >&2
+  exit 1
+fi
+act "$@" || exit 1

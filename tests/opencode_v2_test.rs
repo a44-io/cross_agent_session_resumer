@@ -8,6 +8,7 @@
 //! `EnvGuard`/`EnvLock` harness (see `tests/test_env.rs`) serializes
 //! process-global env mutation here, in a separate crate.
 
+mod fake_opencode;
 mod test_env;
 
 use std::path::Path;
@@ -283,27 +284,39 @@ fn roundtrip_2x_session_into_claude_code_keeps_transcript() {
     );
 }
 
-/// Writing back into the live 2.x DB through the env override is refused
-/// with the mechanism explained, and the file is untouched.
+/// 2.x → 2.x: casr adds the copy through OpenCode's own import. The text of
+/// every entry survives, and the session that was there stays as it was.
 #[test]
-fn writing_into_live_2x_db_via_env_override_is_refused() {
+fn a_live_2x_db_gets_a_copy_through_opencodes_import() {
     let _lock = ENV.lock().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let source = read_v2_fixture(tmp.path());
     let db_path = tmp.path().join("opencode.db");
-    let before = std::fs::read(&db_path).unwrap();
 
     let _env = EnvGuard::set("OPENCODE_DB_PATH", &db_path);
-    let err = OpenCode
+    let _fake: Vec<_> = fake_opencode::env()
+        .iter()
+        .map(|(key, value)| EnvGuard::set(key, Path::new(value)))
+        .collect();
+    let _home = EnvGuard::set("HOME", tmp.path());
+    let _data = EnvGuard::set("XDG_DATA_HOME", &tmp.path().join("data"));
+    let written = OpenCode
         .write_session(&source, &WriteOptions { force: true })
-        .expect_err("live 2.x DB must refuse writes");
-    let msg = format!("{err:#}");
-    assert!(msg.contains("2.x schema"), "got: {msg}");
-    assert!(msg.contains("session_v2/session_message"), "got: {msg}");
-    assert!(msg.contains("projection"), "got: {msg}");
-    assert_eq!(
-        std::fs::read(&db_path).unwrap(),
-        before,
-        "DB must be untouched"
-    );
+        .expect("Opc 2.x → Opc 2.x write");
+    assert_ne!(written.session_id, SESSION_ID);
+
+    let copy = OpenCode.read_session(&written.paths[0]).expect("read back");
+    let texts = |session: &CanonicalSession| -> Vec<(bool, String)> {
+        let messages = session.messages.iter();
+        messages
+            .map(|m| (m.role == MessageRole::Assistant, m.content.clone()))
+            .collect()
+    };
+    assert_eq!(texts(&copy), texts(&source));
+    assert_eq!(copy.workspace, source.workspace);
+    let results = |session: &CanonicalSession| session.messages[1].tool_results.clone();
+    assert_eq!(results(&copy), results(&source));
+
+    let again = OpenCode.read_session(&source.source_path).expect("source");
+    assert_eq!(texts(&again), texts(&source));
 }

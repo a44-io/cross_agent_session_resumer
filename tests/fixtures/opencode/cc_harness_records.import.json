@@ -1,0 +1,142 @@
+{
+  "info": {
+    "cost": 0,
+    "id": "<session>",
+    "location": {
+      "directory": "<workspace>"
+    },
+    "projectID": "global",
+    "time": {
+      "created": 1768899600000,
+      "updated": 1768899905000
+    },
+    "title": "Why did the hook block that command?",
+    "tokens": {
+      "cache": {
+        "read": 0,
+        "write": 0
+      },
+      "input": 0,
+      "output": 0,
+      "reasoning": 0
+    }
+  },
+  "messages": [
+    {
+      "id": "<message 0>",
+      "text": "Working directory: /data/projects/start",
+      "time": {
+        "created": 1768899600000
+      },
+      "type": "synthetic"
+    },
+    {
+      "id": "<message 1>",
+      "text": "Why did the hook block that command?",
+      "time": {
+        "created": 1768899600000
+      },
+      "type": "user"
+    },
+    {
+      "agent": "build",
+      "content": [
+        {
+          "text": "It matched a destructive-command pattern.",
+          "type": "text"
+        }
+      ],
+      "finish": "stop",
+      "id": "<message 2>",
+      "model": {
+        "id": "claude-opus-4-6",
+        "providerID": "anthropic"
+      },
+      "time": {
+        "completed": 1768899605000,
+        "created": 1768899605000
+      },
+      "type": "assistant"
+    },
+    {
+      "id": "<message 3>",
+      "text": "The user ran a shell command themselves (not a request):\n$ git clone https://example.com/tool.git\nCloning into 'tool'...\nwarning: redirecting to https://example.com/tool.git/",
+      "time": {
+        "created": 1768899661000
+      },
+      "type": "user"
+    },
+    {
+      "id": "<message 4>",
+      "text": "Working directory: /data/projects/start/tool",
+      "time": {
+        "created": 1768899780000
+      },
+      "type": "synthetic"
+    },
+    {
+      "id": "<message 5>",
+      "text": "/review the parser changes",
+      "time": {
+        "created": 1768899780000
+      },
+      "type": "user"
+    },
+    {
+      "agent": "build",
+      "content": [
+        {
+          "text": "Reviewing the parser changes now.",
+          "type": "text"
+        }
+      ],
+      "finish": "stop",
+      "id": "<message 6>",
+      "model": {
+        "id": "claude-opus-4-6",
+        "providerID": "anthropic"
+      },
+      "time": {
+        "completed": 1768899790000,
+        "created": 1768899790000
+      },
+      "type": "assistant"
+    },
+    {
+      "id": "<message 7>",
+      "text": "<task-notification>\n<task-id>bg-1</task-id>\n<status>completed</status>\n<summary>Background command \"cargo test\" completed (exit code 0)</summary>\n</task-notification>",
+      "time": {
+        "created": 1768899840000
+      },
+      "type": "user"
+    },
+    {
+      "id": "<message 8>",
+      "text": "Looks good. What should we rename?",
+      "time": {
+        "created": 1768899900000
+      },
+      "type": "user"
+    },
+    {
+      "agent": "build",
+      "content": [
+        {
+          "text": "Rename the tokenizer module.",
+          "type": "text"
+        }
+      ],
+      "finish": "stop",
+      "id": "<message 9>",
+      "model": {
+        "id": "claude-opus-4-6",
+        "providerID": "anthropic"
+      },
+      "time": {
+        "completed": 1768899905000,
+        "created": 1768899905000
+      },
+      "type": "assistant"
+    }
+  ]
+}

@@ -4,7 +4,10 @@
 //! All tests use temp directories with env overrides (`CLAUDE_HOME`,
 //! `CODEX_HOME`, `GEMINI_HOME`, `CURSOR_HOME`, `CLINE_HOME`, `AIDER_HOME`,
 //! `AMP_HOME`, `OPENCODE_HOME`, `CHATGPT_HOME`, `CLAWDBOT_HOME`, `VIBE_HOME`,
-//! `FACTORY_HOME`) so they never touch real provider data.
+//! `FACTORY_HOME`) so they never touch real provider data. A stand-in takes the
+//! place of `opencode`, which casr runs to add sessions.
+
+mod fake_opencode;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,11 +46,23 @@ fn casr_cmd(tmp: &TempDir) -> Command {
         .env("PI_AGENT_HOME", tmp.path().join("pi-agent"))
         .env("KIRO_HOME", tmp.path().join("kiro"))
         .env("GROK_HOME", tmp.path().join("grok"))
+        .env("HOME", tmp.path().join("home"))
         .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
         .env("XDG_DATA_HOME", tmp.path().join("xdg-data"))
+        .env_remove("OPENCODE_DB")
+        .env_remove("OPENCODE_DB_PATH")
+        .envs(fake_opencode::env())
         // Suppress colored output in tests.
         .env("NO_COLOR", "1");
     cmd
+}
+
+/// [`setup_cc_fixture`] for a folder that exists. OpenCode takes sessions for
+/// no others.
+fn setup_cc_fixture_in_workspace(tmp: &TempDir, fixture_name: &str) -> String {
+    let workspace = tmp.path().join("work");
+    fs::create_dir_all(&workspace).expect("create the workspace");
+    setup_cc_fixture_custom(tmp, fixture_name, workspace.to_str(), None)
 }
 
 /// Set up a Claude Code session fixture in the temp dir.
@@ -1530,7 +1545,7 @@ fn cli_resume_aider_to_cc_works_with_source_hint() {
 #[test]
 fn cli_resume_cc_to_opencode_works_and_is_discoverable() {
     let tmp = TempDir::new().unwrap();
-    let session_id = setup_cc_fixture(&tmp, "cc_simple");
+    let session_id = setup_cc_fixture_in_workspace(&tmp, "cc_simple");
 
     let output = casr_cmd(&tmp)
         .args(["--json", "resume", "opc", &session_id])
@@ -1569,7 +1584,7 @@ fn cli_resume_cc_to_opencode_works_and_is_discoverable() {
 #[test]
 fn cli_resume_opencode_to_cc_works_with_source_hint() {
     let tmp = TempDir::new().unwrap();
-    let source_id = setup_cc_fixture(&tmp, "cc_simple");
+    let source_id = setup_cc_fixture_in_workspace(&tmp, "cc_simple");
 
     let opencode_result = casr_cmd(&tmp)
         .args(["--json", "resume", "opc", &source_id])
@@ -1953,7 +1968,7 @@ fn casr_json(tmp: &TempDir, args: &[&str]) -> serde_json::Value {
 #[test]
 fn cli_converting_twice_mints_two_ids_and_keeps_the_source_id_unique() {
     let tmp = TempDir::new().unwrap();
-    let source_id = setup_cc_fixture(&tmp, "cc_simple");
+    let source_id = setup_cc_fixture_in_workspace(&tmp, "cc_simple");
 
     for target in WRITABLE_TARGETS.iter().filter(|t| **t != "cc") {
         // No --source: earlier conversions must not have made the id ambiguous.
@@ -2426,7 +2441,7 @@ fn cli_antigravity_converts_to_every_target() {
     for target in WRITABLE_TARGETS {
         let tmp = TempDir::new().unwrap();
         setup_agy_fixtures(&tmp);
-        // Aider and OpenCode write into the workspace.
+        // Aider writes into the workspace, and OpenCode needs one that exists.
         let workspace = tmp.path().join("work");
         fs::create_dir(&workspace).unwrap();
         let output = casr_cmd(&tmp)
@@ -2489,7 +2504,7 @@ fn cli_antigravity_notes_stay_out_of_the_codex_transcript() {
 #[test]
 fn cli_gemini_files_hold_nothing_from_the_sources_raw_records() {
     let tmp = TempDir::new().unwrap();
-    let cc_id = setup_cc_fixture(&tmp, "cc_simple");
+    let cc_id = setup_cc_fixture_in_workspace(&tmp, "cc_simple");
 
     for source in WRITABLE_TARGETS.iter().filter(|s| **s != "gmi") {
         let source_id = if *source == "cc" {
@@ -2520,7 +2535,7 @@ fn cli_gemini_files_hold_nothing_from_the_sources_raw_records() {
 #[test]
 fn cli_same_provider_enrich_force_leaves_the_source_session_alone() {
     let tmp = TempDir::new().unwrap();
-    let cc_id = setup_cc_fixture(&tmp, "cc_simple");
+    let cc_id = setup_cc_fixture_in_workspace(&tmp, "cc_simple");
 
     for target in WRITABLE_TARGETS {
         let source_id = if *target == "cc" {
@@ -2582,7 +2597,6 @@ fn casr_json_with_config_dir(tmp: &TempDir, args: &[&str]) -> serde_json::Value 
     let output = casr_cmd(tmp)
         .env_remove("CLAUDE_HOME")
         .env("CLAUDE_CONFIG_DIR", tmp.path().join("claude"))
-        .env("HOME", tmp.path().join("home"))
         .arg("--json")
         .args(args)
         .output()

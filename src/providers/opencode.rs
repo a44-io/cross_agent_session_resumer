@@ -1,17 +1,19 @@
-//! OpenCode provider — reads/writes sessions from SQLite `opencode.db`.
+//! OpenCode provider — reads sessions from SQLite `opencode.db`, and adds new
+//! ones through OpenCode's own `session import` (see `opencode/import.rs`).
 //!
 //! OpenCode stores session state in a SQLite database named `opencode.db`.
 //! Three on-disk schemas exist, and the reader detects which one a DB carries
 //! by introspecting `sqlite_master` (issues #26, #30):
 //!
 //! - **Legacy (plural)** — the Go-era layout: `sessions`, `messages` (with a
-//!   `parts` JSON column) and `files`. Read and written.
+//!   `parts` JSON column) and `files`. Current OpenCode doesn't read it. casr
+//!   inserts rows only when its own override names a DB that has it already.
 //! - **1.x (singular)** — the event-sourced layout: `session`, `message` and
-//!   `part`, where each message/part row carries a `data` JSON blob. Read
-//!   only; direct writes into a live 1.x DB are refused.
+//!   `part`, where each message/part row carries a `data` JSON blob. casr
+//!   never inserts rows, and doesn't start an import that would migrate it.
 //! - **2.x** — the OpenCode 2 layout: `session_v2` plus a per-entry
-//!   `session_message` log (`type`, app-owned `seq`, `data` JSON blob).
-//!   Read only; direct writes into a live 2.x DB are refused.
+//!   `session_message` log (`type`, app-owned `seq`, `data` JSON blob). casr
+//!   never inserts rows; OpenCode does, during the import.
 //!
 //! A DB migrated from 1.x to 2.x still carries the stale 1.x tables, so the
 //! 2.x layout is probed first; otherwise such a DB would read as 1.x and
@@ -24,7 +26,9 @@
 //! `<db-path>/<urlencoded-session-id>`
 //! This mirrors the approach used by Cursor and Aider providers.
 
-use std::collections::{BTreeSet, HashMap};
+mod import;
+
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -32,11 +36,13 @@ use rusqlite::{Connection, OpenFlags};
 use tracing::{debug, info, trace};
 
 use crate::discovery::DetectionResult;
+use crate::error::CasrError;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
-    normalize_role, parse_timestamp, reindex_messages, truncate_title,
+    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, effective_workspace,
+    flatten_content, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
+use import::{ImportDocument, OpenCodeCli};
 
 /// OpenCode provider implementation.
 pub struct OpenCode;
@@ -121,6 +127,9 @@ struct DbSearchRoots {
     /// The database named by `OPENCODE_DB_PATH` or `OPENCODE_HOME`. When it is
     /// set, no other place is searched.
     override_db: Option<PathBuf>,
+    /// `OPENCODE_DB`, OpenCode's own variable: a database to use in place of
+    /// the ones in its data folder. A relative path starts at that folder.
+    opencode_db: Option<PathBuf>,
     cwd: Option<PathBuf>,
     home: Option<PathBuf>,
     xdg_data_home: Option<PathBuf>,
@@ -130,12 +139,36 @@ struct DbSearchRoots {
 impl DbSearchRoots {
     fn from_env() -> Self {
         Self {
-            override_db: OpenCode::env_db_path(),
+            // Absolute, since it is handed on to OpenCode and to the user.
+            override_db: OpenCode::env_db_path().map(|db| std::path::absolute(&db).unwrap_or(db)),
+            opencode_db: env_path("OPENCODE_DB"),
             cwd: std::env::current_dir().ok(),
             home: dirs::home_dir(),
             xdg_data_home: env_path("XDG_DATA_HOME"),
             xdg_config_home: env_path("XDG_CONFIG_HOME"),
         }
+    }
+
+    /// The database the user's OpenCode opens. Builds from a preview channel
+    /// use `opencode-<channel>.db` instead, which casr can't tell from here.
+    fn opencodes_own_db(&self) -> Option<PathBuf> {
+        let data = self.xdg_data_home.clone().or_else(|| {
+            let home = self.home.as_ref()?;
+            Some(home.join(".local/share"))
+        })?;
+        let name = self.opencode_db.as_deref();
+        Some(
+            data.join("opencode")
+                .join(name.unwrap_or(Path::new(DB_FILENAME))),
+        )
+    }
+
+    /// The existing databases a session can be in after OpenCode imported it.
+    fn import_db_files(&self) -> Vec<PathBuf> {
+        dedup_existing_files(match &self.override_db {
+            Some(db) => vec![db.clone()],
+            None => self.xdg_data_db_candidates(),
+        })
     }
 
     /// Existing database files under these roots, without duplicates.
@@ -165,14 +198,33 @@ impl DbSearchRoots {
     /// (`$XDG_DATA_HOME/opencode/opencode.db`, defaulting to
     /// `~/.local/share/opencode/opencode.db`). Users who redirect
     /// `XDG_DATA_HOME` per project otherwise get no discovery hit at all
-    /// (issue #26).
+    /// (issue #26). Preview builds use `opencode-<channel>.db` beside it, and
+    /// `OPENCODE_DB` replaces all of them.
     fn xdg_data_db_candidates(&self) -> Vec<PathBuf> {
+        if self.opencode_db.is_some() {
+            return self.opencodes_own_db().into_iter().collect();
+        }
         let default = self.home.as_ref().map(|home| home.join(".local/share"));
-        self.xdg_data_home
-            .iter()
-            .chain(default.as_ref())
-            .map(|data| data.join("opencode").join(DB_FILENAME))
-            .collect()
+        let mut candidates = Vec::new();
+        for data in self.xdg_data_home.iter().chain(default.as_ref()) {
+            let dir = data.join("opencode");
+            candidates.push(dir.join(DB_FILENAME));
+            let mut channels: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("opencode-") && name.ends_with(".db"))
+                })
+                .map(|entry| entry.path())
+                .collect();
+            channels.sort();
+            candidates.extend(channels);
+        }
+        candidates
     }
 
     /// Candidate global config files that may contain `data.directory`.
@@ -242,30 +294,25 @@ impl OpenCode {
         DbSearchRoots::from_env().db_files()
     }
 
-    /// Resolve target DB path for writes.
-    fn choose_target_db_path(session: &CanonicalSession) -> anyhow::Result<PathBuf> {
-        if let Some(env_db) = Self::env_db_path() {
-            return Ok(env_db);
-        }
+    /// The legacy-layout database that casr's own override names. casr only
+    /// writes that layout when asked to, since no current OpenCode reads it.
+    /// Everything else goes through OpenCode's own import.
+    fn legacy_target() -> Option<PathBuf> {
+        let db_path = DbSearchRoots::from_env().override_db?;
+        let conn = Self::open_db(&db_path).ok()?;
+        let schema = Self::detect_schema(&conn, &db_path).ok()?;
+        (schema == DbSchema::Legacy).then_some(db_path)
+    }
 
-        if let Some(workspace) = &session.workspace {
-            // Discovery builds its candidates from `current_dir()`, which
-            // resolves symlinks (macOS spells `/var/...` cwds as
-            // `/private/var/...`). Canonicalize so the DB this write creates
-            // is the very path discovery will report; otherwise the same
-            // session round-trips under two spellings that compare unequal.
-            let workspace = workspace
-                .canonicalize()
-                .unwrap_or_else(|_| workspace.clone());
-            return Ok(workspace.join(DATA_DIRNAME).join(DB_FILENAME));
+    /// Sessions in the old per-project database of `workspace`. Discovery only
+    /// finds it from inside that folder. Like there, an override rules it out.
+    #[must_use]
+    pub fn list_project_sessions(workspace: &Path) -> Vec<(String, PathBuf)> {
+        if Self::env_db_path().is_some() {
+            return Vec::new();
         }
-
-        if let Some(existing) = Self::find_db_files().into_iter().next() {
-            return Ok(existing);
-        }
-
-        let cwd = std::env::current_dir().context("failed to determine current directory")?;
-        Ok(cwd.join(DATA_DIRNAME).join(DB_FILENAME))
+        let db = workspace.join(DATA_DIRNAME).join(DB_FILENAME);
+        Self::list_sessions_in(&dedup_existing_files(vec![db]))
     }
 
     /// Build virtual per-session path: `<db-path>/<urlencoded-session-id>`.
@@ -276,11 +323,9 @@ impl OpenCode {
 
     /// Parse virtual path back into `(db_path, session_id)`.
     fn parse_virtual_path(path: &Path) -> Option<(PathBuf, String)> {
+        // Any name: the user can choose one, and preview builds use their own.
         let parent = path.parent()?;
         if !parent.is_file() {
-            return None;
-        }
-        if parent.file_name().and_then(|n| n.to_str()) != Some(DB_FILENAME) {
             return None;
         }
 
@@ -1179,17 +1224,19 @@ CREATE INDEX IF NOT EXISTS idx_files_session_id ON files (session_id);
     }
 
     fn list_sessions_in(db_files: &[PathBuf]) -> Vec<(String, PathBuf)> {
-        Self::readable_dbs(db_files)
-            .flat_map(|(db_path, conn, schema)| {
-                Self::all_session_ids(&conn, schema)
-                    .into_iter()
-                    .map(|id| {
-                        let path = Self::virtual_session_path(db_path, &id);
-                        (id, path)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+        let mut sessions = Vec::new();
+        // A copy of a database has the same sessions. `owns_session_in` also
+        // takes the first one.
+        let mut seen: HashSet<String> = HashSet::new();
+        for (db_path, conn, schema) in Self::readable_dbs(db_files) {
+            for id in Self::all_session_ids(&conn, schema) {
+                if seen.insert(id.clone()) {
+                    let path = Self::virtual_session_path(db_path, &id);
+                    sessions.push((id, path));
+                }
+            }
+        }
+        sessions
     }
 
     fn detect_in(db_files: &[PathBuf]) -> DetectionResult {
@@ -1268,16 +1315,56 @@ impl Provider for OpenCode {
         session: &CanonicalSession,
         _opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        Self::write_legacy_session(&Self::choose_target_db_path(session)?, session)
+        let Some(db_path) = Self::legacy_target() else {
+            return Self::import_session(session);
+        };
+        let mut written = Self::write_legacy_session(&db_path, session)?;
+        written.warnings.push(format!(
+            "{} has the layout of the archived Go version of OpenCode. Current OpenCode does not \
+             read it, and the Go version cannot open a session by its ID. Unset OPENCODE_DB_PATH \
+             and OPENCODE_HOME to convert for current OpenCode.",
+            db_path.display()
+        ));
+        Ok(written)
     }
 
-    fn resume_command(&self, _session_id: &str) -> String {
-        // OpenCode has no session-id-specific resume flag.
-        "opencode".to_string()
+    fn resume_command(&self, session_id: &str) -> String {
+        // The legacy layout has other ids, and its program has no flag to open
+        // a session.
+        if !session_id.starts_with("ses") {
+            return "opencode".to_string();
+        }
+        let command = format!("opencode --session {session_id}");
+        // OpenCode doesn't know casr's override. In its usual database it would
+        // start a new session under this id.
+        match Self::db_only_casr_knows(&DbSearchRoots::from_env()) {
+            Some(db) => format!("OPENCODE_DB={} {command}", shell_word(&db)),
+            None => command,
+        }
     }
 
     fn stores_tool_blocks(&self) -> bool {
         true
+    }
+
+    fn keeps_results_with_calls(&self) -> bool {
+        Self::legacy_target().is_none()
+    }
+
+    fn storable_text(&self, text: &str) -> Option<String> {
+        // OpenCode leaves blank text out of what the model gets.
+        (!text.is_empty() && text.trim().is_empty()).then(String::new)
+    }
+
+    fn rollback_write(&self, written: &WrittenSession) -> Result<(), CasrError> {
+        let Some(path) = written.paths.first() else {
+            return Ok(());
+        };
+        Self::delete_session(path).map_err(|detail| CasrError::SessionWriteError {
+            path: path.clone(),
+            provider: "opencode".to_string(),
+            detail: format!("failed to remove the unverified session: {detail}"),
+        })
     }
 
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
@@ -1286,6 +1373,177 @@ impl Provider for OpenCode {
 }
 
 impl OpenCode {
+    /// The database casr's override names, unless the user's OpenCode opens the
+    /// same one anyway.
+    fn db_only_casr_knows(roots: &DbSearchRoots) -> Option<PathBuf> {
+        let db = roots.override_db.clone()?;
+        let own = roots.opencodes_own_db();
+        let is_same = own.is_some_and(|own| {
+            own == db || matches!((own.canonicalize(), db.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        });
+        (!is_same).then_some(db)
+    }
+
+    /// Hand a session to OpenCode's own import and find out where it went.
+    fn import_session(session: &CanonicalSession) -> anyhow::Result<WrittenSession> {
+        let roots = DbSearchRoots::from_env();
+        let override_db = roots.override_db.clone();
+        let Some(cli) = OpenCodeCli::find(override_db.clone()) else {
+            return Err(CasrError::ProviderUnavailable {
+                provider: "opencode".to_string(),
+                reason: "`opencode` is not on PATH. casr adds sessions through OpenCode's own \
+                         `opencode session import`, so OpenCode 2 has to be installed"
+                    .to_string(),
+                evidence: Vec::new(),
+            }
+            .into());
+        };
+        let target_db = override_db.clone().or_else(|| roots.opencodes_own_db());
+        let error = |detail: String| CasrError::SessionWriteError {
+            path: target_db.clone().unwrap_or_default(),
+            provider: "opencode".to_string(),
+            detail,
+        };
+
+        Self::check_import_target(&roots).map_err(error)?;
+        let workspace = effective_workspace(session);
+        let Ok(directory) = workspace.canonicalize() else {
+            return Err(error(format!(
+                "OpenCode only takes sessions for folders that exist, and {} does not. Create \
+                 it, or name another folder with --workspace",
+                workspace.display()
+            ))
+            .into());
+        };
+        // OpenCode creates the database, but not its folder.
+        if let Some(folder) = override_db.as_deref().and_then(Path::parent) {
+            std::fs::create_dir_all(folder)
+                .with_context(|| format!("failed to create directory: {}", folder.display()))?;
+        }
+
+        let now = jiff::Timestamp::now().as_millisecond();
+        let document = ImportDocument::new(session, &directory, now);
+        let session_id = match cli.import(&document, &directory) {
+            Ok(session_id) => session_id,
+            Err(problem) => {
+                // The import may have gone through before the command failed.
+                let left = Self::owns_session_in(&roots.import_db_files(), &document.session_id);
+                let cleanup = match left.map(|path| Self::delete_session(&path)) {
+                    None => String::new(),
+                    Some(Ok(())) => " The session was removed again.".to_string(),
+                    Some(Err(e)) => format!(
+                        " Session {} is still in OpenCode, since it could not be removed: {e}.",
+                        document.session_id
+                    ),
+                };
+                return Err(error(format!(
+                    "{problem}.{cleanup} casr needs OpenCode 2, where `opencode session import \
+                     --help` works"
+                ))
+                .into());
+            }
+        };
+
+        let Some(path) = Self::owns_session_in(&roots.import_db_files(), &session_id) else {
+            return Err(error(format!(
+                "OpenCode reports that it imported session {session_id}, but casr cannot find \
+                 the database it is in. If OpenCode uses one outside its data folder, set \
+                 OPENCODE_DB to it"
+            ))
+            .into());
+        };
+        info!(
+            session_id,
+            path = %path.display(),
+            messages = session.messages.len(),
+            "OpenCode imported the session"
+        );
+
+        let mut warnings = Vec::new();
+        if let Some(db) = Self::db_only_casr_knows(&roots) {
+            warnings.push(format!(
+                "The session is in {}, which OPENCODE_DB_PATH or OPENCODE_HOME names for casr. \
+                 OpenCode itself only opens that database when OPENCODE_DB is set to it.",
+                db.display()
+            ));
+        }
+        Ok(WrittenSession {
+            paths: vec![path],
+            resume_command: OpenCode.resume_command(&session_id),
+            session_id,
+            backup_path: None,
+            warnings,
+        })
+    }
+
+    /// Say why OpenCode should not be started on the database a session would
+    /// be imported into, if there is a reason.
+    fn check_import_target(roots: &DbSearchRoots) -> Result<(), String> {
+        let mut unmigrated = None;
+        for db_path in roots.import_db_files() {
+            let Ok(conn) = Self::open_db(&db_path) else {
+                continue;
+            };
+            match Self::detect_schema(&conn, &db_path) {
+                Ok(DbSchema::V2) => return Ok(()),
+                Ok(DbSchema::V1) => unmigrated = Some(db_path),
+                Ok(DbSchema::Legacy) => {}
+                // OpenCode would add its tables to somebody else's database.
+                Err(mismatch) if roots.override_db.is_some() && !Self::is_empty_db(&conn) => {
+                    return Err(mismatch.to_string());
+                }
+                Err(_) => {}
+            }
+        }
+        match unmigrated {
+            Some(db_path) => Err(format!(
+                "{} still has the layout of OpenCode 1.x, and an import would make OpenCode 2 \
+                 migrate all of it. Start OpenCode 2 once to do that, then convert again",
+                db_path.display()
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether this is a database without any tables, as opposed to one of
+    /// another program or a file that is no database.
+    fn is_empty_db(conn: &Connection) -> bool {
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .is_ok_and(|count| count == 0)
+    }
+
+    /// Remove a session casr added, given its virtual path.
+    fn delete_session(path: &Path) -> Result<(), String> {
+        let (db_path, session_id) = Self::parse_virtual_path(path)
+            .ok_or_else(|| format!("{} is not a session in a database", path.display()))?;
+        let schema = Self::open_db(&db_path)
+            .and_then(|conn| Self::detect_schema(&conn, &db_path))
+            .map_err(|e| format!("{e:#}"))?;
+        if !schema.writable() {
+            let cli = OpenCodeCli::find(Some(db_path)).ok_or("`opencode` is not on PATH")?;
+            return cli.delete(&session_id);
+        }
+        Self::delete_legacy_session(&db_path, &session_id).map_err(|e| format!("{e:#}"))
+    }
+
+    fn delete_legacy_session(db_path: &Path, session_id: &str) -> anyhow::Result<()> {
+        let mut conn = Self::open_db_rw(db_path)?;
+        let tx = conn.transaction()?;
+        for (table, column) in [
+            ("files", "session_id"),
+            ("messages", "session_id"),
+            ("sessions", "id"),
+        ] {
+            let sql = format!("DELETE FROM {table} WHERE {column} = ?1");
+            let rows = tx.execute(&sql, rusqlite::params![session_id])?;
+            debug!(session_id, table, rows, "removed OpenCode rows");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Add a session to a database with the legacy layout, creating the
     /// database if there is none.
     fn write_legacy_session(
@@ -1411,14 +1669,21 @@ impl OpenCode {
     }
 }
 
-fn dedup_existing_files(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    for path in paths {
-        if path.is_file() {
-            seen.insert(path);
-        }
+/// The paths that are files, once each and in the given order.
+fn dedup_existing_files(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    paths.retain(|path| path.is_file() && seen.insert(path.clone()));
+    paths
+}
+
+/// `path` as a word for a POSIX shell.
+fn shell_word(path: &Path) -> String {
+    let text = path.display().to_string();
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c);
+    if !text.is_empty() && text.chars().all(is_plain) {
+        return text;
     }
-    seen.into_iter().collect()
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 fn parse_tool_call_arguments(input: &str) -> serde_json::Value {
@@ -2021,7 +2286,8 @@ fn render_v2_tool_output(state: &serde_json::Value) -> String {
 }
 
 /// Human-readable text of a 2.x structured error (`{type, message, status?}`),
-/// tolerating a bare string.
+/// tolerating a bare string. `tool.execution` is what OpenCode calls any
+/// failure of a tool, so it adds nothing to the message.
 fn v2_error_text(error: Option<&serde_json::Value>) -> String {
     match error {
         Some(serde_json::Value::String(message)) => message.clone(),
@@ -2034,11 +2300,10 @@ fn v2_error_text(error: Option<&serde_json::Value>) -> String {
                 .get("type")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            match (kind.is_empty(), message.is_empty()) {
-                (false, false) => format!("{kind}: {message}"),
-                (true, false) => message.to_string(),
-                (false, true) => kind.to_string(),
-                (true, true) => String::new(),
+            match (kind, message) {
+                ("" | "tool.execution", message) if !message.is_empty() => message.to_string(),
+                (kind, "") => kind.to_string(),
+                (kind, message) => format!("{kind}: {message}"),
             }
         }
         _ => String::new(),
@@ -3246,16 +3511,17 @@ INSERT INTO session (id, title, time_created) VALUES ('ses_partial', 'partial', 
         let home = tmp.path().join("home");
         let cwd = home.join("project/src");
         let configured = tmp.path().join("configured");
-        let mut expected = vec![
+        let expected = [
             touch(cwd.join(".opencode/opencode.db")),
             touch(home.join("project/.opencode/opencode.db")),
             // Reached twice: as a parent of the current folder and as home.
             touch(home.join(".opencode/opencode.db")),
             // Reached twice: `XDG_DATA_HOME` names the default folder.
             touch(home.join(".local/share/opencode/opencode.db")),
+            touch(home.join(".local/share/opencode/opencode-local.db")),
             touch(configured.join("opencode.db")),
         ];
-        expected.sort();
+        touch(home.join(".local/share/opencode/opencode-local.db-wal"));
         touch(tmp.path().join("elsewhere/.opencode/opencode.db"));
         std::fs::create_dir_all(home.join(".config/opencode")).expect("config folder");
         std::fs::write(
@@ -3266,12 +3532,21 @@ INSERT INTO session (id, title, time_created) VALUES ('ses_partial', 'partial', 
 
         let mut roots = DbSearchRoots {
             override_db: None,
+            opencode_db: None,
             cwd: Some(cwd),
             home: Some(home.clone()),
             xdg_data_home: Some(home.join(".local/share")),
             xdg_config_home: Some(home.join(".config")),
         };
         assert_eq!(roots.db_files(), expected);
+        assert_eq!(roots.import_db_files(), expected[3..5]);
+        assert_eq!(roots.opencodes_own_db().as_ref(), Some(&expected[3]));
+
+        // `OPENCODE_DB` takes the place of the data folder's databases.
+        roots.opencode_db = Some(PathBuf::from("work.db"));
+        let work = touch(home.join(".local/share/opencode/work.db"));
+        assert_eq!(roots.import_db_files(), std::slice::from_ref(&work));
+        assert_eq!(roots.db_files()[3..], [work, expected[5].clone()]);
 
         let chosen = tmp.path().join("chosen.db");
         roots.override_db = Some(chosen.clone());
@@ -3281,6 +3556,105 @@ INSERT INTO session (id, title, time_created) VALUES ('ses_partial', 'partial', 
         );
         touch(chosen.clone());
         assert_eq!(roots.db_files(), [chosen], "an override rules out the rest");
+    }
+
+    #[test]
+    fn an_override_needs_naming_unless_opencode_opens_that_database_anyway() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let own = touch(tmp.path().join("data/opencode/opencode.db"));
+        let other = tmp.path().join("other.db");
+        let mut roots = DbSearchRoots {
+            xdg_data_home: Some(tmp.path().join("data")),
+            ..DbSearchRoots::default()
+        };
+        let mut known = |override_db: &Path, opencode_db: Option<&Path>| {
+            roots.override_db = Some(override_db.to_path_buf());
+            roots.opencode_db = opencode_db.map(Path::to_path_buf);
+            OpenCode::db_only_casr_knows(&roots)
+        };
+
+        assert_eq!(known(&own, None), None);
+        assert_eq!(known(&other, None), Some(other.clone()));
+        assert_eq!(known(&other, Some(&other)), None);
+        assert_eq!(known(&own, Some(&other)), Some(own.clone()));
+        // Another way to write the path of the same file.
+        let detour = tmp.path().join("data/../data/opencode/opencode.db");
+        assert_eq!(known(&detour, None), None);
+
+        roots.override_db = None;
+        assert_eq!(OpenCode::db_only_casr_knows(&roots), None);
+    }
+
+    #[test]
+    fn a_path_is_quoted_for_the_shell_when_it_has_to_be() {
+        for (path, word) in [
+            ("/home/me/open-code_2.db", "/home/me/open-code_2.db"),
+            ("/home/me/my data/x.db", "'/home/me/my data/x.db'"),
+            ("/it's/$HOME.db", r"'/it'\''s/$HOME.db'"),
+        ] {
+            assert_eq!(shell_word(Path::new(path)), word);
+        }
+    }
+
+    #[test]
+    fn only_a_current_id_can_be_resumed_by_id() {
+        // The Go version has no flag for it, and its ids are UUIDs.
+        let legacy = "0b4e3f0a-7a51-4d6e-9d57-6b0d3c1d2e4f";
+        assert_eq!(OpenCode.resume_command(legacy), "opencode");
+    }
+
+    #[test]
+    fn an_import_goes_ahead_only_where_opencode_changes_nothing_else() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let data = tmp.path().join("opencode");
+        std::fs::create_dir(&data).expect("data folder");
+        let create = |name: &str, tables: &[&str]| {
+            let conn = Connection::open(data.join(name)).expect("create db");
+            for table in tables {
+                conn.execute_batch(&format!("CREATE TABLE {table} (id TEXT)"))
+                    .expect("create table");
+            }
+        };
+        let mut roots = DbSearchRoots {
+            xdg_data_home: Some(tmp.path().to_path_buf()),
+            ..DbSearchRoots::default()
+        };
+        assert_eq!(OpenCode::check_import_target(&roots), Ok(()), "no database");
+
+        create("opencode.db", DbSchema::V1.required_tables());
+        let refusal = OpenCode::check_import_target(&roots).unwrap_err();
+        assert!(refusal.contains("OpenCode 1.x"), "{refusal}");
+        // A preview build has been moved to OpenCode 2 already.
+        create("opencode-next.db", DbSchema::V2.required_tables());
+        assert_eq!(OpenCode::check_import_target(&roots), Ok(()));
+
+        create("empty.db", &[]);
+        roots.override_db = Some(data.join("empty.db"));
+        assert_eq!(OpenCode::check_import_target(&roots), Ok(()), "empty");
+        create("notes.db", &["notes"]);
+        roots.override_db = Some(data.join("notes.db"));
+        let refusal = OpenCode::check_import_target(&roots).unwrap_err();
+        assert!(refusal.contains("tables present: notes"), "{refusal}");
+    }
+
+    #[test]
+    fn rolling_back_a_legacy_write_removes_only_that_session() {
+        let ws = TempWorkspace::new();
+        let kept = ws.write(&sample_session(&ws.dir));
+        let written = ws.write(&sample_session(&ws.dir));
+        let rows = |table: &str| -> i64 {
+            OpenCode::open_db(&ws.db)
+                .expect("open db")
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .expect("count")
+        };
+        assert_eq!((rows("sessions"), rows("messages")), (2, 4));
+
+        OpenCode.rollback_write(&written).expect("rollback");
+        assert_eq!((rows("sessions"), rows("messages")), (1, 2));
+        assert!(ws.owns(&written.session_id).is_none());
+        let left = OpenCode.read_session(&kept.paths[0]).expect("still there");
+        assert_eq!(left.messages.len(), 2);
     }
 
     #[test]
@@ -4211,6 +4585,12 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
         assert_eq!(
             v2_error_text(Some(&serde_json::json!({"message": "m"}))),
             "m"
+        );
+        assert_eq!(
+            v2_error_text(Some(
+                &serde_json::json!({"type": "tool.execution", "message": "no such file"})
+            )),
+            "no such file"
         );
         assert_eq!(v2_error_text(Some(&serde_json::json!({"type": "T"}))), "T");
         assert_eq!(v2_error_text(Some(&serde_json::json!({}))), "");

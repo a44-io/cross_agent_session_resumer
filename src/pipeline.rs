@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 use crate::discovery::{ProviderRegistry, SourceHint};
 use crate::error::CasrError;
 use crate::model::{CanonicalMessage, CanonicalSession, MessageRole, reindex_messages};
-use crate::providers::{WriteOptions, WrittenSession};
+use crate::providers::{Provider, WriteOptions, WrittenSession};
 
 /// Top-level orchestrator for session conversion.
 pub struct ConversionPipeline {
@@ -439,12 +439,17 @@ session unless your cwd matches the written workspace."
         // (Claude Code: `!` command caveats, `<system-reminder>`s, skill
         // bodies, slash-command echoes). Replayed verbatim, the target shows
         // them as things the user typed. Same-provider conversions keep them.
-        if resolved.provider.slug() != target_provider.slug() {
+        let same_provider = resolved.provider.slug() == target_provider.slug();
+        if !same_provider {
             resolved
                 .provider
                 .translate_harness_records(&mut canonical, target_provider);
+        }
 
-            // 3d. Give tool results the place the target expects them in.
+        // 3d. Give tool results the place the target expects them in. A
+        // provider can have several formats (OpenCode), so this also goes for
+        // an enriched copy within one.
+        if !same_provider || opts.enrich {
             if target_provider.keeps_results_with_calls() {
                 let joined = join_tool_results(&mut canonical);
                 debug!(joined, "moved tool results to their calls");
@@ -499,7 +504,7 @@ session unless your cwd matches the written workspace."
         }
 
         // 7. Same-provider short-circuit.
-        if !opts.enrich && resolved.provider.slug() == target_provider.slug() {
+        if !opts.enrich && same_provider {
             info!("source and target provider are the same — skipping write and verify");
             all_warnings.push(
                 "Source and target provider are the same. Skipping conversion write.".to_string(),
@@ -568,7 +573,7 @@ session unless your cwd matches the written workspace."
         // Every writer mints a fresh id. A reused one would make the source id
         // ambiguous and, within one provider, replace the source session.
         if written.session_id == canonical.session_id {
-            let rollback_detail = rollback_outcome(target_provider.slug(), &written);
+            let rollback_detail = rollback_outcome(target_provider, &written);
             anyhow::bail!(
                 "The {} writer reused the source session id '{}' instead of minting a new one. \
 This is a bug in casr; {rollback_detail}.",
@@ -592,7 +597,7 @@ This is a bug in casr; {rollback_detail}.",
                     );
                     if let Some(detail) = readback_mismatch_detail(&canonical, &readback) {
                         warn!(detail, "read-back verification failed");
-                        let rollback_detail = rollback_outcome(target_provider.slug(), &written);
+                        let rollback_detail = rollback_outcome(target_provider, &written);
                         return Err(CasrError::VerifyFailed {
                             provider: target_provider.slug().to_string(),
                             written_paths: written.paths.clone(),
@@ -603,7 +608,7 @@ This is a bug in casr; {rollback_detail}.",
                 }
                 Err(e) => {
                     warn!(error = %e, "read-back verification failed");
-                    let rollback_detail = rollback_outcome(target_provider.slug(), &written);
+                    let rollback_detail = rollback_outcome(target_provider, &written);
                     return Err(CasrError::VerifyFailed {
                         provider: target_provider.slug().to_string(),
                         written_paths: written.paths.clone(),
@@ -774,7 +779,7 @@ fn repair_tool_pairing(session: &mut CanonicalSession) {
 
 /// True for messages casr synthesized as context rather than conversation:
 /// `--enrich` notices and translated harness records.
-fn is_synthetic_context(msg: &CanonicalMessage) -> bool {
+pub(crate) fn is_synthetic_context(msg: &CanonicalMessage) -> bool {
     msg.extra
         .get("synthetic")
         .and_then(serde_json::Value::as_bool)
@@ -934,14 +939,24 @@ fn readback_mismatch_detail(
 }
 
 /// Roll back a written session and say how that went, for an error message.
-fn rollback_outcome(provider_slug: &str, written: &WrittenSession) -> String {
-    match rollback_written_session(provider_slug, written) {
-        Ok(()) => "rollback succeeded".to_string(),
+fn rollback_outcome(target: &dyn Provider, written: &WrittenSession) -> String {
+    match target.rollback_write(written) {
+        Ok(()) => {
+            debug!(
+                target = target.name(),
+                session_id = written.session_id,
+                paths = ?written.paths,
+                "rolled back the written session"
+            );
+            "rollback succeeded".to_string()
+        }
         Err(error) => format!("rollback failed: {error}"),
     }
 }
 
-fn rollback_written_session(
+/// Delete the files of a written session and put its backup, if any, back in
+/// place. The default for [`Provider::rollback_write`].
+pub(crate) fn rollback_written_files(
     provider_slug: &str,
     written: &WrittenSession,
 ) -> Result<(), CasrError> {

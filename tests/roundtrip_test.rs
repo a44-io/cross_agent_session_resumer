@@ -20,6 +20,7 @@
 //! | token_usage     | LOST when leaving Codex                            |
 //! | citations       | LOST when leaving Gemini                           |
 
+mod fake_opencode;
 mod test_env;
 
 use std::path::{Path, PathBuf};
@@ -84,6 +85,25 @@ impl Drop for EnvGuard {
             None => unsafe { std::env::remove_var(self.key) },
         }
     }
+}
+
+/// An OpenCode of its own under `root`: a stand-in for the program, and data
+/// folders away from the developer's.
+fn sandbox_opencode(root: &Path) -> Vec<EnvGuard> {
+    let mut guards: Vec<_> = ["OPENCODE_HOME", "HOME", "XDG_DATA_HOME"]
+        .into_iter()
+        .map(|key| EnvGuard::set(key, &root.join(key.to_ascii_lowercase())))
+        .collect();
+    for (key, value) in fake_opencode::env() {
+        guards.push(EnvGuard::set(key, Path::new(&value)));
+    }
+    guards
+}
+
+/// The session, moved to a folder that exists. OpenCode takes no others.
+fn in_folder(mut session: CanonicalSession, folder: &Path) -> CanonicalSession {
+    session.workspace = Some(folder.to_path_buf());
+    session
 }
 
 // ---------------------------------------------------------------------------
@@ -302,9 +322,9 @@ fn roundtrip_cursor_to_cc() {
 fn roundtrip_cc_to_opencode() {
     let _lock = OPENCODE_ENV.lock().unwrap();
     let tmp = tempfile::TempDir::new().unwrap();
-    let _env = EnvGuard::set("OPENCODE_HOME", tmp.path());
+    let _env = sandbox_opencode(tmp.path());
 
-    let original = read_cc_fixture("cc_simple");
+    let original = in_folder(read_cc_fixture("cc_simple"), tmp.path());
     let written = OpenCode
         .write_session(&original, &WriteOptions { force: false })
         .expect("CC→Opc: write should succeed");
@@ -326,9 +346,9 @@ fn roundtrip_opencode_to_cc() {
     let opencode_canonical = {
         let _opencode_lock = OPENCODE_ENV.lock().unwrap();
         let opencode_tmp = tempfile::TempDir::new().unwrap();
-        let _opencode_env = EnvGuard::set("OPENCODE_HOME", opencode_tmp.path());
+        let _opencode_env = sandbox_opencode(opencode_tmp.path());
 
-        let seed = read_cc_fixture("cc_simple");
+        let seed = in_folder(read_cc_fixture("cc_simple"), opencode_tmp.path());
         let written_opencode = OpenCode
             .write_session(&seed, &WriteOptions { force: false })
             .expect("seed CC→Opc write should succeed");
@@ -1206,9 +1226,9 @@ fn roundtrip_opencode_to_codex() {
     let opencode_session = {
         let _lock = OPENCODE_ENV.lock().unwrap();
         let tmp = tempfile::TempDir::new().unwrap();
-        let _env = EnvGuard::set("OPENCODE_HOME", tmp.path());
+        let _env = sandbox_opencode(tmp.path());
 
-        let seed = read_cc_fixture("cc_simple");
+        let seed = in_folder(read_cc_fixture("cc_simple"), tmp.path());
         let written = OpenCode
             .write_session(&seed, &WriteOptions { force: false })
             .expect("seed CC→OpenCode");
@@ -1493,9 +1513,9 @@ fn roundtrip_codex_to_amp() {
 fn roundtrip_codex_to_opencode() {
     let _lock = OPENCODE_ENV.lock().unwrap();
     let tmp = tempfile::TempDir::new().unwrap();
-    let _env = EnvGuard::set("OPENCODE_HOME", tmp.path());
+    let _env = sandbox_opencode(tmp.path());
 
-    let original = read_codex_fixture("codex_modern", "jsonl");
+    let original = in_folder(read_codex_fixture("codex_modern", "jsonl"), tmp.path());
     let written = OpenCode
         .write_session(&original, &WriteOptions { force: false })
         .expect("Cod→OpenCode: write should succeed");
@@ -1773,9 +1793,9 @@ fn roundtrip_gemini_to_amp() {
 fn roundtrip_gemini_to_opencode() {
     let _lock = OPENCODE_ENV.lock().unwrap();
     let tmp = tempfile::TempDir::new().unwrap();
-    let _env = EnvGuard::set("OPENCODE_HOME", tmp.path());
+    let _env = sandbox_opencode(tmp.path());
 
-    let original = read_gemini_fixture("gmi_simple");
+    let original = in_folder(read_gemini_fixture("gmi_simple"), tmp.path());
     let written = OpenCode
         .write_session(&original, &WriteOptions { force: false })
         .expect("Gmi→OpenCode: write should succeed");
@@ -1916,13 +1936,16 @@ fn cross_provider_roundtrip(
     target_lock: &'static test_env::EnvLock,
     label: &str,
 ) {
+    let workspace = tempfile::TempDir::new().unwrap();
+
     // Step 1: Create source session (seed from CC fixture → write to source → read back).
     let source_session = {
         let _lock = source_lock.lock().unwrap();
         let tmp = tempfile::TempDir::new().unwrap();
+        let _opencode = sandbox_opencode(tmp.path());
         let _env = EnvGuard::set(source_env_key, tmp.path());
 
-        let seed = read_cc_fixture("cc_simple");
+        let seed = in_folder(read_cc_fixture("cc_simple"), workspace.path());
         let written = source
             .write_session(&seed, &WriteOptions { force: false })
             .unwrap_or_else(|e| panic!("[{label}] seed write failed: {e}"));
@@ -1934,7 +1957,10 @@ fn cross_provider_roundtrip(
     // Step 2: Write source session to target, read back, compare.
     let _lock = target_lock.lock().unwrap();
     let tmp = tempfile::TempDir::new().unwrap();
+    let _opencode = sandbox_opencode(tmp.path());
     let _env = EnvGuard::set(target_env_key, tmp.path());
+    // Some sources keep no folder.
+    let source_session = in_folder(source_session, workspace.path());
 
     let written = target
         .write_session(&source_session, &WriteOptions { force: false })

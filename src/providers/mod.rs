@@ -26,6 +26,7 @@ pub mod vibe;
 use std::path::{Path, PathBuf};
 
 use crate::discovery::DetectionResult;
+use crate::error::CasrError;
 use crate::model::{CanonicalSession, HarnessContext};
 
 /// Options controlling how a session is written to disk.
@@ -132,6 +133,14 @@ pub trait Provider: Send + Sync {
     /// text.
     fn render_harness_context(&self, context: &HarnessContext) -> String {
         context.plain_text()
+    }
+
+    /// Undo [`Provider::write_session`] for a session that failed read-back
+    /// verification. The default deletes the written files and puts a backup
+    /// back in place. Providers that add to a database have to remove what
+    /// they added.
+    fn rollback_write(&self, written: &WrittenSession) -> Result<(), CasrError> {
+        crate::pipeline::rollback_written_files(self.slug(), written)
     }
 
     /// Hand a written session over to the tool, once read-back verification

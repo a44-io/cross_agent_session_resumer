@@ -36,8 +36,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::Context;
 use rusqlite::types::Value;
@@ -52,6 +52,7 @@ use crate::model::{
     truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::subprocess;
 
 /// Codex provider implementation.
 pub struct Codex;
@@ -488,56 +489,28 @@ fn keeps_paginated_history(home: &Path) -> bool {
 
 /// Run `codex migrate-rollouts` for one thread and return its JSON report.
 fn run_migrate_rollouts(codex: &Path, home: &Path, thread_id: &str) -> Result<String, String> {
-    let mut child = Command::new(codex)
-        .args([
-            "migrate-rollouts",
-            "--thread",
-            thread_id,
-            "--apply",
-            "--json",
-        ])
-        // The home casr wrote to, whichever account `codex` would pick.
-        .env("CODEX_HOME", home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run {}: {e}", codex.display()))?;
-
-    let started = Instant::now();
-    while child
-        .try_wait()
-        .map_err(|e| format!("lost track of `codex migrate-rollouts`: {e}"))?
-        .is_none()
-    {
-        if started.elapsed() > MIGRATE_TIMEOUT {
-            // Best effort: the thread stays legacy either way.
-            child.kill().ok();
-            child.wait().ok();
-            return Err(format!(
-                "`codex migrate-rollouts` did not finish within {} seconds",
-                MIGRATE_TIMEOUT.as_secs()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("could not read `codex migrate-rollouts` output: {e}"))?;
+    let label = "`codex migrate-rollouts`";
+    let output = subprocess::run(
+        Command::new(codex)
+            .args([
+                "migrate-rollouts",
+                "--thread",
+                thread_id,
+                "--apply",
+                "--json",
+            ])
+            // The home casr wrote to, whichever account `codex` would pick.
+            .env("CODEX_HOME", home),
+        label,
+        MIGRATE_TIMEOUT,
+    )?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
-    let reason = lines
-        .clone()
-        .find(|l| l.to_ascii_lowercase().starts_with("error"))
-        .or_else(|| lines.next_back())
-        .unwrap_or("no error output");
     Err(format!(
-        "`codex migrate-rollouts` failed ({}): {reason}",
-        output.status
+        "{label} failed ({}): {}",
+        output.status,
+        subprocess::failure_reason(&output)
     ))
 }
 

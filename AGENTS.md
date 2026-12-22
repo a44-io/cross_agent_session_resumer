@@ -249,6 +249,7 @@ cross_agent_session_resumer/
 │   ├── pipeline.rs                   # Detect->read->translate->validate->write->verify orchestration
 │   ├── error.rs                      # Actionable typed errors (thiserror)
 │   ├── responses.rs                  # Typed structs for every `--json` output
+│   ├── subprocess.rs                 # Runs a target's own CLI with a time limit (Codex, OpenCode)
 │   └── providers/
 │       ├── mod.rs                    # Provider trait + provider wiring
 │       ├── claude_code.rs            # Claude Code reader/writer + harness record translation
@@ -261,6 +262,7 @@ cross_agent_session_resumer/
 │       ├── cline.rs                  # Cline reader/writer
 │       ├── cursor.rs                 # Cursor reader/writer
 │       ├── opencode.rs               # OpenCode reader/writer
+│       ├── opencode/import.rs        # Hands sessions to `opencode session import`
 │       ├── clawdbot.rs               # Clawdbot reader/writer
 │       ├── factory.rs                # Factory reader/writer
 │       ├── openclaw.rs               # OpenClaw reader/writer
@@ -292,7 +294,7 @@ cross_agent_session_resumer/
 
 ### Provider System
 
-- casr is built around a `Provider` trait (`detect`, `session_roots`, `owns_session`, `read_session`, `write_session`, `resume_command`), plus hooks with defaults: `list_sessions`, `translate_harness_records` (source side), `render_harness_context`, `stores_tool_blocks`, `keeps_results_with_calls` and `storable_text` (target side) and `finish_write` (target side, after read-back verification; Codex runs `codex migrate-rollouts` there).
+- casr is built around a `Provider` trait (`detect`, `session_roots`, `owns_session`, `read_session`, `write_session`, `resume_command`), plus hooks with defaults: `list_sessions`, `translate_harness_records` (source side), `render_harness_context`, `stores_tool_blocks`, `keeps_results_with_calls` and `storable_text` (target side), `rollback_write` (target side, when read-back verification fails; deletes the written files by default, so targets that share a file or database override it) and `finish_write` (target side, after read-back verification; Codex runs `codex migrate-rollouts` there).
 - Core aliases:
   - `cc` -> Claude Code
   - `cod` -> Codex
@@ -303,6 +305,7 @@ cross_agent_session_resumer/
   - `CLAUDE_HOME`, then `CLAUDE_CONFIG_DIR` (Claude Code's own variable); resolved in one place, `claude_home()` in `claude_code.rs`
   - `CODEX_HOME`
   - `GEMINI_HOME`
+  - `OPENCODE_DB_PATH`, then `OPENCODE_HOME` (casr only), then `OPENCODE_DB` (OpenCode's own variable); resolved in `DbSearchRoots` in `opencode.rs`
 
 ### CLI Surface
 
@@ -453,9 +456,12 @@ Unit tests live inline in `src/` (`cargo test --lib`). Integration suites in `te
 | `trace_event_test.rs`, `verbose_trace_test.rs` | Trace events and `--verbose`/`--trace` output |
 | `pipeline_trace_test.rs` | Trace events of a conversion, captured in process. One test only: see the note in the file |
 | `grok_test.rs`, `kiro_test.rs`, `opencode_v2_test.rs` | Provider-specific integration |
+| `opencode_import_test.rs` | Handing sessions to `opencode session import`: success, every failure, and the documents (golden files in `tests/fixtures/opencode/`) |
 | `antigravity_fixture_test.rs` | Generates the synthetic Antigravity conversations and checks the committed files against it. How to regenerate: see the top of the file |
 
 `test_env.rs` is a helper that serializes access to process-global environment variables, not a suite.
+
+`fake_opencode/` is a stand-in for `opencode`. A test that converts into OpenCode must put it on `PATH` (`fake_opencode::env()`) and use a workspace folder that exists. Otherwise it runs the developer's own OpenCode.
 
 ### Test Fixtures
 
