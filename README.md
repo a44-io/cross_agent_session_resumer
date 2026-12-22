@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, and change 15 about tool calls in Cline, Amp and OpenClaw.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, and change 16 about Aider as a target.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -153,6 +153,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 13 | **Antigravity reader, workspace and list** | casr never knew the folder of an Antigravity conversation. `casr list` showed none of them for any project, and conversions landed in the current folder. `casr list --all` was full of untitled subagents and empty conversations. | casr reads the folder from Antigravity's database, and lists only conversations the user started. |
 | 14 | **Antigravity reader, tool calls** | Tool results were read as things the assistant said, and the calls had no IDs. Claude Code got calls without an answer, and messages from background tasks looked typed by the user. | Each result is paired with its call, and system steps go through harness record translation. For this, Cursor and Codex as targets now store tool results as the user's side. Cursor rejected such sessions before, and Codex got a role that OpenAI's API doesn't accept. The Codex reader keeps parallel results that have the same time. |
 | 15 | **Cline, Amp and OpenClaw, tool calls** | A session in which the assistant called a tool without writing any text always failed verification, which is nearly every session with tools. The call was stored as text and as a block. Cline's reader skipped messages with only tool results. A text the user added to a tool result was lost on the way to Claude Code. | All three store each call and result once, as native blocks, and read them back with their IDs. |
+| 16 | **Aider as a target** | Nearly every real session failed verification. Messages of the same role merged, a prompt with several lines was split up, and headings, quotes and code comments in an answer were lost or given to someone else. Aider would not have shown its model any tool output. `--enrich` also failed for ChatGPT, whose reader skips system messages. | casr writes what Aider's own parser reads back as the same conversation. ChatGPT files mark the system messages casr wrote, and only those are read. |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -822,13 +823,13 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 2. **Resolve the source.** Find the provider and file that own the session ID (see [Session Resolution](#session-resolution)).
 3. **Read** the source file into a `CanonicalSession`.
 4. **Settle the workspace.** `--workspace` wins and is made absolute (warning if the folder doesn't exist). Otherwise the recorded workspace is kept. If the source recorded none, casr uses the current folder and warns that cwd-keyed tools such as Claude Code must then be resumed from that folder.
-5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Only Claude Code implements this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation).
+5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Claude Code and Antigravity implement this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation).
 6. **Validate.** Errors stop the conversion with `ValidationError`, warnings are collected, and info notes are logged at debug level. See [Validation Rules](#validation-rules).
 7. **Enrich.** With `--enrich`, prepend a conversion notice and a recent-conversation snapshot as synthetic system messages.
 8. **Dry run stops here** and reports the message count and warnings.
 9. **Same provider without `--enrich` stops here.** Nothing is written, and the original session's resume command is returned.
 10. **Apply the context budget.** Drop reasoning traces, trim tool output, drop the oldest turns if still over the cap, and repair tool call/result pairs. See [Context Budget](#context-budget).
-11. **Synthesize tool text.** A message with empty text but tool calls or results gets `[Tool: name]`, `[Tool Output] …` or `[Tool Error] …` lines, so targets that store tools as text read back the same content. Claude Code, Codex, Cline, Amp and OpenClaw have a form of their own for calls and results (`Provider::stores_tool_blocks`) and skip this.
+11. **Synthesize tool text.** A message with empty text but tool calls or results gets `[Tool: name]`, `[Tool Output] …` or `[Tool Error] …` lines, so targets that store tools as text read back the same content. Claude Code, Codex, Cline, Amp and OpenClaw have a form of their own for calls and results (`Provider::stores_tool_blocks`) and skip this. Then fit each text to what the target can store (`Provider::storable_text`, only Aider needs it).
 12. **Write** with the target provider's writer, which mints a new session ID and writes atomically. Writer warnings (such as a failed Codex thread registration) are added to the output.
 13. **Verify** by reading the first written file back with the target's reader. On any mismatch casr deletes the written files, restores a `--force` backup if there was one, and fails with `VerifyFailed`.
 14. **Hand over** the verified session with `target.finish_write(&written)`, for what the target tool does to sessions it did not write itself. Only Codex implements this today (see [Paginated history](#paginated-history)). Problems become warnings, not errors.
@@ -1160,7 +1161,8 @@ See [How Sessions Are Written for Codex](#how-sessions-are-written-for-codex).
 
 - **File.** Sessions live in `.aider.chat.history.md`, an append-only Markdown log holding many sessions. `# aider chat started at …` starts a session, `####` lines are user messages, `>` lines are tool output, other text is the assistant.
 - **IDs.** Aider has none, so casr derives one from the session's start time (`YYYY-MM-DDThh-mm-ss`) and addresses it as `<history-file>/<id>`. If the history already has a session from that second, casr stamps the new one with the next free second.
-- **Writing.** casr appends a new `# aider chat started at …` session to `.aider.chat.history.md` in `AIDER_HOME` if it is set, else in the workspace. The whole file is rewritten atomically and the previous version is kept as `.aider.chat.history.md.bak` (then `.bak.1`, …), whether or not you pass `--force`.
+- **Writing.** casr appends a new `# aider chat started at …` session to `.aider.chat.history.md` in `AIDER_HOME` if it is set, else in the workspace. The whole file is rewritten atomically and the previous version is kept as `.aider.chat.history.md.bak` (then `.bak.1`, …), whether or not you pass `--force`. If the existing file can't be read, the conversion stops.
+- **What Aider restores.** `aider --restore-chat-history` skips every line that starts with `#` and leaves out all `>` lines. casr therefore writes tool results and system messages as user messages, and indents a line of the assistant by one space if it starts with `# `, `>` or `#### `. Lines that start with `# casr:` are notes for casr's reader: where the session came from, and where one of two messages of the same role ends.
 
 ### Others
 
@@ -1185,6 +1187,7 @@ Implement `Provider` (`src/providers/mod.rs`) in `src/providers/<name>.rs` and a
 | `translate_harness_records(session, target)` | No | Rewrite this tool's own harness records for another tool (no change by default) |
 | `render_harness_context(context)` | No | Render another tool's `HarnessContext` natively (plain text by default) |
 | `stores_tool_blocks()` | No | Return `true` if the writer stores tool calls and results in a form of their own and the reader returns them apart from the text. Otherwise the pipeline describes them in the text (default) |
+| `storable_text(text)` | No | Return the text as this provider can store it, if it can't store it as it is, such as other line endings. Applied before writing, so that read-back compares like with like |
 
 Follow these conventions.
 
@@ -1373,7 +1376,6 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 | Thinking and reasoning | Claude Code thinking blocks are not read. Reasoning traces from Codex, Grok, Kiro and OpenCode are dropped unless `--keep-reasoning` |
 | Harness translation | Implemented for Claude Code and Antigravity sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
 | Tool calls in text-only targets | Pi-Agent, ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider get tool calls and results as text. A call in a message that also has text is left out |
-| Aider as a target | Messages that follow each other can be merged in Aider's file. The conversion then fails verification, which affects most long sessions |
 | Antigravity CLI | Read only, so it can't be a target |
 | OpenCode | Writes only into the legacy database layout. 1.x and 2.x databases are read only |
 | ChatGPT | Only unencrypted v1 desktop conversations, and the default location is macOS only |

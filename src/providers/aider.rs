@@ -178,89 +178,26 @@ impl Aider {
         session: &ParsedSession,
     ) -> anyhow::Result<CanonicalSession> {
         let mut messages: Vec<CanonicalMessage> = Vec::new();
-        let mut user_lines: Vec<String> = Vec::new();
-        let mut assistant_lines: Vec<String> = Vec::new();
-        let mut tool_lines: Vec<String> = Vec::new();
+        let mut block = Block::default();
         let mut model_name: Option<String> = None;
         let mut workspace: Option<PathBuf> = None;
-
-        // Flush accumulated lines into a message.
-        let flush_user = |lines: &mut Vec<String>, msgs: &mut Vec<CanonicalMessage>| {
-            if lines.is_empty() {
-                return;
-            }
-            let content = lines.join("\n").trim().to_string();
-            lines.clear();
-            if content.is_empty() || content == "<blank>" {
-                return;
-            }
-            msgs.push(CanonicalMessage {
-                idx: 0,
-                role: MessageRole::User,
-                content,
-                timestamp: None,
-                author: None,
-                tool_calls: vec![],
-                tool_results: vec![],
-                extra: serde_json::Value::Null,
-            });
-        };
-
-        let flush_assistant = |lines: &mut Vec<String>, msgs: &mut Vec<CanonicalMessage>| {
-            if lines.is_empty() {
-                return;
-            }
-            let content = lines.join("\n").trim().to_string();
-            lines.clear();
-            if content.is_empty() {
-                return;
-            }
-            msgs.push(CanonicalMessage {
-                idx: 0,
-                role: MessageRole::Assistant,
-                content,
-                timestamp: None,
-                author: None,
-                tool_calls: vec![],
-                tool_results: vec![],
-                extra: serde_json::Value::Null,
-            });
-        };
-
-        let flush_tool = |lines: &mut Vec<String>, msgs: &mut Vec<CanonicalMessage>| {
-            if lines.is_empty() {
-                return;
-            }
-            let content = lines.join("\n").trim().to_string();
-            lines.clear();
-            if content.is_empty() {
-                return;
-            }
-            msgs.push(CanonicalMessage {
-                idx: 0,
-                role: MessageRole::Tool,
-                content,
-                timestamp: None,
-                author: None,
-                tool_calls: vec![],
-                tool_results: vec![],
-                extra: serde_json::Value::Null,
-            });
-        };
+        let from_casr = session
+            .text
+            .lines()
+            .any(|line| line.starts_with(CASR_ORIGIN));
 
         for line in session.text.lines() {
-            // Skip the session header.
-            if line.starts_with("# ") {
+            if parse_session_header(line).is_some() {
+                continue;
+            }
+            if from_casr && line.starts_with(CASR_LINE) {
+                block.flush(&mut messages);
                 continue;
             }
 
             // Tool/system output: lines starting with "> ".
             if let Some(rest) = line.strip_prefix("> ") {
-                // Flush other accumulators first.
-                flush_assistant(&mut assistant_lines, &mut messages);
-                flush_user(&mut user_lines, &mut messages);
-
-                let stripped = rest.trim_end().trim_end_matches("  ");
+                let stripped = rest.strip_suffix(LINE_BREAK).unwrap_or(rest);
                 let parsed_model = extract_model_from_tool_line(stripped);
                 let parsed_workspace = extract_workspace_from_tool_line(stripped);
                 let is_metadata_only_line = parsed_model.is_some() || parsed_workspace.is_some();
@@ -277,7 +214,9 @@ impl Aider {
                     workspace = Some(ws);
                 }
                 if !is_metadata_only_line {
-                    tool_lines.push(stripped.to_string());
+                    block.push(MessageRole::Tool, stripped, &mut messages);
+                } else if block.role != Some(MessageRole::Tool) {
+                    block.flush(&mut messages);
                 }
 
                 continue;
@@ -285,25 +224,16 @@ impl Aider {
 
             // User message: lines starting with "#### ".
             if let Some(rest) = line.strip_prefix("#### ") {
-                flush_assistant(&mut assistant_lines, &mut messages);
-                flush_tool(&mut tool_lines, &mut messages);
-
-                let stripped = rest.trim_end().trim_end_matches("  ");
-                user_lines.push(stripped.to_string());
+                let stripped = rest.strip_suffix(LINE_BREAK).unwrap_or(rest);
+                block.push(MessageRole::User, stripped, &mut messages);
                 continue;
             }
 
             // Everything else is assistant text.
-            flush_user(&mut user_lines, &mut messages);
-            flush_tool(&mut tool_lines, &mut messages);
-
-            assistant_lines.push(line.to_string());
+            let line = if from_casr { unescape(line) } else { line };
+            block.push(MessageRole::Assistant, line, &mut messages);
         }
-
-        // Flush remaining lines.
-        flush_user(&mut user_lines, &mut messages);
-        flush_assistant(&mut assistant_lines, &mut messages);
-        flush_tool(&mut tool_lines, &mut messages);
+        block.flush(&mut messages);
 
         reindex_messages(&mut messages);
 
@@ -498,10 +428,11 @@ impl Provider for Aider {
         // Build the Aider Markdown content.
         let mut output = String::new();
 
-        // If the file exists, preserve its contents.
-        if target_path.exists()
-            && let Ok(existing_content) = std::fs::read_to_string(&target_path)
-        {
+        // If the file exists, preserve its contents. One that can't be read must
+        // not be replaced by a file with this session alone.
+        if target_path.exists() {
+            let existing_content = std::fs::read_to_string(&target_path)
+                .with_context(|| format!("failed to read {}", target_path.display()))?;
             output.push_str(&existing_content);
             if !output.ends_with('\n') {
                 output.push('\n');
@@ -532,33 +463,58 @@ impl Provider for Aider {
         );
 
         output.push_str(&format!("\n# aider chat started at {now_str}\n\n"));
+        output.push_str(&format!(
+            "{CASR_ORIGIN}{} {}\n",
+            session.provider_slug, session.session_id
+        ));
 
         // Add model info as tool output if available.
         if let Some(ref model) = session.model_name {
-            output.push_str(&format!("> Model: {model}  \n"));
+            output.push_str(&format!("> Model: {model}{LINE_BREAK}\n"));
         }
 
         // Write messages.
+        let mut previous = None;
         for msg in &session.messages {
-            match msg.role {
-                MessageRole::User => {
-                    // Multi-line user messages: each line gets #### prefix.
-                    for line in msg.content.lines() {
-                        output.push_str(&format!("\n#### {line}  \n"));
-                    }
-                }
+            let text = storable_text(&msg.content);
+            if text.is_empty() {
+                continue;
+            }
+            // Aider leaves blockquotes out when it restores a chat. That suits
+            // its own output, but what another tool's model was told has to
+            // reach Aider's model too.
+            let role = match msg.role {
+                MessageRole::Assistant => MessageRole::Assistant,
+                MessageRole::Tool if msg.tool_results.is_empty() => MessageRole::Tool,
+                _ => MessageRole::User,
+            };
+            if previous.as_ref() == Some(&role) {
+                output.push_str(CASR_BREAK);
+                output.push('\n');
+            }
+            match role {
                 MessageRole::Assistant => {
                     output.push('\n');
-                    output.push_str(msg.content.trim());
-                    output.push_str("\n\n");
+                    for line in text.lines() {
+                        output.push_str(&escape(line));
+                        output.push('\n');
+                    }
+                    output.push('\n');
                 }
-                MessageRole::Tool | MessageRole::System | MessageRole::Other(_) => {
-                    // Tool/system output as blockquotes.
-                    for line in msg.content.lines() {
-                        output.push_str(&format!("> {line}  \n"));
+                MessageRole::Tool => {
+                    for line in text.lines() {
+                        output.push_str(&format!("> {line}{LINE_BREAK}\n"));
+                    }
+                }
+                _ => {
+                    // No blank line in between: it would end the message.
+                    output.push('\n');
+                    for line in text.lines() {
+                        output.push_str(&format!("#### {line}{LINE_BREAK}\n"));
                     }
                 }
             }
+            previous = Some(role);
         }
 
         let content_bytes = output.into_bytes();
@@ -590,6 +546,10 @@ impl Provider for Aider {
         "aider --restore-chat-history".to_string()
     }
 
+    fn storable_text(&self, text: &str) -> Option<String> {
+        Some(storable_text(text))
+    }
+
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
         let history_files = Self::find_history_files();
         if history_files.is_empty() {
@@ -619,14 +579,107 @@ impl Provider for Aider {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The lines of the message being read.
+#[derive(Default)]
+struct Block {
+    role: Option<MessageRole>,
+    lines: Vec<String>,
+}
+
+impl Block {
+    /// Add a line. One of another role ends the message before it.
+    fn push(&mut self, role: MessageRole, line: &str, messages: &mut Vec<CanonicalMessage>) {
+        if self.role.as_ref() != Some(&role) {
+            self.flush(messages);
+            self.role = Some(role);
+        }
+        self.lines.push(line.to_string());
+    }
+
+    fn flush(&mut self, messages: &mut Vec<CanonicalMessage>) {
+        let content = std::mem::take(&mut self.lines)
+            .join("\n")
+            .trim()
+            .to_string();
+        let Some(role) = self.role.take() else {
+            return;
+        };
+        if content.is_empty() || (role == MessageRole::User && content == "<blank>") {
+            return;
+        }
+        messages.push(CanonicalMessage {
+            idx: 0,
+            role,
+            content,
+            timestamp: None,
+            author: None,
+            tool_calls: vec![],
+            tool_results: vec![],
+            extra: serde_json::Value::Null,
+        });
+    }
+}
+
+/// Aider ends its own lines with this, a line break in Markdown.
+const LINE_BREAK: &str = "  ";
+
+/// Lines with a note from casr start with this. Aider skips every line that
+/// starts with `# ` when it restores a chat.
+const CASR_LINE: &str = "# casr: ";
+/// Heads a session casr wrote, followed by the source and its session id.
+const CASR_ORIGIN: &str = "# casr: converted from ";
+/// Stands between two messages of the same role. Aider reads them as one.
+const CASR_BREAK: &str = "# casr: next message";
+
+/// Whether Aider takes a line for something else than the assistant's text.
+/// Leading spaces count too, so that [`unescape`] can tell what to undo.
+fn needs_escape(line: &str) -> bool {
+    let text = line.trim_start_matches(' ');
+    ["# ", "> ", "#### "]
+        .iter()
+        .any(|mark| text.starts_with(mark))
+}
+
+/// Indent a line of the assistant that Aider would skip or give to someone
+/// else. Up to three spaces don't change what it means in Markdown.
+fn escape(line: &str) -> String {
+    if needs_escape(line) {
+        format!(" {line}")
+    } else {
+        line.to_string()
+    }
+}
+
+/// Undo [`escape`]. Only for sessions casr wrote: in others, an indented
+/// comment in a code block looks the same.
+fn unescape(line: &str) -> &str {
+    match line.strip_prefix(' ') {
+        Some(original) if needs_escape(original) => original,
+        _ => line,
+    }
+}
+
+/// `text` as it survives Aider's file. Aider ends lines wherever Python does,
+/// and neither Aider nor casr keep space around a message.
+fn storable_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace(
+            [
+                '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+                '\u{2029}',
+            ],
+            "\n",
+        )
+        .trim()
+        .to_string()
+}
+
 /// Parse a session header line and extract the timestamp.
 ///
-/// Expected format: `# aider chat started at YYYY-MM-DD HH:MM:SS`
-/// Returns the timestamp portion (e.g. `"2024-08-05 19:33:02"`).
+/// Expected format: `# aider chat started at YYYY-MM-DD HH:MM:SS`, at the start
+/// of the line. Returns the timestamp portion (e.g. `"2024-08-05 19:33:02"`).
 fn parse_session_header(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    trimmed
-        .strip_prefix("# aider chat started at ")
+    line.strip_prefix("# aider chat started at ")
         .map(|ts| ts.trim().to_string())
 }
 
@@ -712,10 +765,13 @@ mod tests {
 
     #[test]
     fn parse_session_header_with_whitespace() {
+        let header = "# aider chat started at 2024-08-05 19:33:02";
         assert_eq!(
-            parse_session_header("  # aider chat started at 2024-08-05 19:33:02  "),
+            parse_session_header(&format!("{header}  ")),
             Some("2024-08-05 19:33:02".to_string())
         );
+        // Aider never indents it. This is someone quoting a header.
+        assert_eq!(parse_session_header(&format!(" {header}")), None);
     }
 
     #[test]
@@ -1171,6 +1227,187 @@ Response three
         assert_eq!(sessions[0].session_id, "2024-08-05T19-33-02");
         assert_eq!(sessions[1].session_id, "2024-08-05T20-45-10");
         assert_eq!(sessions[2].session_id, "2024-08-06T10-00-00");
+    }
+
+    fn message(role: MessageRole, content: &str) -> CanonicalMessage {
+        CanonicalMessage {
+            idx: 0,
+            role,
+            content: content.to_string(),
+            timestamp: None,
+            author: None,
+            tool_calls: vec![],
+            tool_results: vec![],
+            extra: serde_json::Value::Null,
+        }
+    }
+
+    /// Write messages to a new history file. Returns the file's text and the
+    /// session read back from it.
+    fn write_messages(messages: Vec<CanonicalMessage>) -> (String, CanonicalSession) {
+        let dir = tempfile::tempdir().unwrap();
+        let session = CanonicalSession {
+            session_id: "source-1".to_string(),
+            provider_slug: "claude-code".to_string(),
+            workspace: Some(dir.path().to_path_buf()),
+            title: None,
+            started_at: None,
+            ended_at: None,
+            messages,
+            metadata: json!({}),
+            source_path: PathBuf::from("/tmp/test.jsonl"),
+            model_name: Some("model-1".to_string()),
+        };
+        let written = Aider
+            .write_session(&session, &WriteOptions { force: false })
+            .expect("write should succeed");
+        let text = std::fs::read_to_string(dir.path().join(".aider.chat.history.md")).unwrap();
+        let readback = Aider.read_session(&written.paths[0]).expect("read back");
+        (text, readback)
+    }
+
+    /// What Aider's model gets when Aider restores the chat: a port of
+    /// `split_chat_history_markdown` in `aider/utils.py`.
+    fn restored_by_aider(text: &str) -> Vec<(&'static str, String)> {
+        let mut messages: Vec<(&str, String)> = Vec::new();
+        for line in text.split_inclusive('\n') {
+            if line.starts_with("# ") {
+                continue;
+            }
+            let (role, rest) = if let Some(rest) = line.strip_prefix("> ") {
+                ("tool", rest)
+            } else if let Some(rest) = line.strip_prefix("#### ") {
+                ("user", rest)
+            } else {
+                ("assistant", line)
+            };
+            match messages.last_mut() {
+                Some((last, content)) if *last == role => content.push_str(rest),
+                _ => messages.push((role, rest.to_string())),
+            }
+        }
+        messages.retain(|(role, content)| *role != "tool" && !content.trim().is_empty());
+        messages
+    }
+
+    #[test]
+    fn writer_keeps_messages_of_the_same_role_apart() {
+        let roles = [
+            MessageRole::System,
+            MessageRole::System,
+            MessageRole::User,
+            MessageRole::User,
+            MessageRole::Assistant,
+            MessageRole::Assistant,
+            MessageRole::Tool,
+            MessageRole::Tool,
+            MessageRole::Assistant,
+        ];
+        let messages: Vec<_> = roles
+            .iter()
+            .enumerate()
+            .map(|(n, role)| message(role.clone(), &format!("message {n}\n\nsecond part")))
+            .collect();
+        let texts = |messages: &[CanonicalMessage]| -> Vec<String> {
+            messages.iter().map(|m| m.content.clone()).collect()
+        };
+        let expected = texts(&messages);
+        let (_, readback) = write_messages(messages);
+        assert_eq!(texts(&readback.messages), expected);
+        assert_eq!(readback.messages[4].role, MessageRole::Assistant);
+        assert_eq!(readback.messages[6].role, MessageRole::Tool);
+        assert_eq!(readback.model_name.as_deref(), Some("model-1"));
+    }
+
+    #[test]
+    fn writer_escapes_what_aider_would_skip_or_misread() {
+        let answer = "# Plan\n> quoted\n#### Step\n```python\n# comment\n    # indented\n```\n # one space\n# aider chat started at 2024-08-05 19:33:02\n# casr: next message\n#no-heading";
+        let (text, readback) = write_messages(vec![
+            message(MessageRole::User, "# Not a header\n> not a quote"),
+            message(MessageRole::Assistant, answer),
+        ]);
+        assert_eq!(readback.messages.len(), 2);
+        assert_eq!(
+            readback.messages[0].content,
+            "# Not a header\n> not a quote"
+        );
+        assert_eq!(readback.messages[1].content, answer);
+
+        let restored = restored_by_aider(&text);
+        let roles: Vec<_> = restored.iter().map(|(role, _)| *role).collect();
+        assert_eq!(roles, ["user", "assistant"], "{restored:?}");
+        for line in answer.lines() {
+            assert!(restored[1].1.contains(line), "Aider loses {line:?}");
+        }
+    }
+
+    #[test]
+    fn writer_makes_tool_results_and_notices_visible_to_aiders_model() {
+        let mut result = message(MessageRole::Tool, "[Tool Output] 42");
+        result.tool_results.push(crate::model::ToolResult {
+            call_id: Some("t1".to_string()),
+            content: "42".to_string(),
+            is_error: false,
+        });
+        let (text, _) = write_messages(vec![
+            message(MessageRole::System, "A converted session."),
+            message(MessageRole::User, "Count.\n\nThen stop."),
+            message(MessageRole::Assistant, "[Tool: Count]"),
+            result,
+            message(MessageRole::Tool, "Added file.rs to the chat"),
+        ]);
+        let restored = format!("{:?}", restored_by_aider(&text));
+        assert!(restored.contains("A converted session."), "{restored}");
+        assert!(restored.contains("[Tool Output] 42"), "{restored}");
+        // One prompt, with its empty line.
+        assert!(
+            restored.contains("Count.  \\n  \\nThen stop."),
+            "{restored}"
+        );
+        // What an Aider session itself has as tool output stays that.
+        assert!(!restored.contains("Added file.rs"), "{restored}");
+    }
+
+    #[test]
+    fn storable_text_has_only_the_line_ends_aider_knows() {
+        let text = "\n 10%\r 50%\r\nnext\u{c}page\u{2028}end \n\n";
+        assert_eq!(
+            Aider.storable_text(text).unwrap(),
+            "10%\n 50%\nnext\npage\nend"
+        );
+    }
+
+    #[test]
+    fn writer_refuses_to_replace_a_history_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".aider.chat.history.md");
+        std::fs::write(&path, b"#### caf\xe9\n").unwrap();
+        let mut session = read_aider_session("#### hi\n\nhello\n");
+        session.workspace = Some(dir.path().to_path_buf());
+        Aider
+            .write_session(&session, &WriteOptions { force: true })
+            .expect_err("the old history would be lost");
+        assert_eq!(std::fs::read(&path).unwrap(), b"#### caf\xe9\n");
+    }
+
+    #[test]
+    fn reader_keeps_headings_and_indentation_of_native_sessions() {
+        let session = read_aider_session(
+            "# aider chat started at 2024-08-05 19:33:02\n\n> Aider v0.50  \n> Model: gpt-4o  \n> Repo-map: on  \n\n#### one  \n#### two  \n\n# Plan\n    # indented comment\n",
+        );
+        let contents: Vec<_> = session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                "Aider v0.50\nRepo-map: on",
+                "one\ntwo",
+                "# Plan\n    # indented comment"
+            ]
+        );
     }
 
     #[test]

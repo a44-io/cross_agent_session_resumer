@@ -552,6 +552,13 @@ session unless your cwd matches the written workspace."
             }
         }
 
+        // 7c. Fit the text to what the target can store.
+        for msg in &mut canonical.messages {
+            if let Some(text) = target_provider.storable_text(&msg.content) {
+                msg.content = text;
+            }
+        }
+
         // 8. Write to target provider.
         let write_opts = WriteOptions { force: opts.force };
         let written = target_provider.write_session(&canonical, &write_opts)?;

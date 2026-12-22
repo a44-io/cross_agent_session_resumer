@@ -36,6 +36,9 @@ use crate::model::{
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
+/// Marks a system message that casr wrote, in the `metadata` of the message.
+const CASR_FIELD: &str = "casr";
+
 /// ChatGPT desktop app provider implementation.
 pub struct ChatGpt;
 
@@ -260,8 +263,8 @@ impl Provider for ChatGpt {
                     .and_then(|v| v.as_str())
                     .unwrap_or("assistant");
 
-                // Skip system messages.
-                if role_str == "system" {
+                // Skip ChatGPT's own system messages. They are hidden there too.
+                if role_str == "system" && msg["metadata"][CASR_FIELD] != true {
                     continue;
                 }
 
@@ -457,6 +460,10 @@ impl Provider for ChatGpt {
 
             if let Some(ts) = msg_ts {
                 message_obj["create_time"] = serde_json::Value::from(ts);
+            }
+
+            if msg.role == MessageRole::System {
+                message_obj["metadata"] = serde_json::json!({ CASR_FIELD: true });
             }
 
             // Add model info for assistant messages.
@@ -659,7 +666,7 @@ mod tests {
         assert_eq!(read_tree(&circle, Some("b")), ["root", "a", "b"]);
     }
 
-    use super::ChatGpt;
+    use super::{CASR_FIELD, ChatGpt};
     use serde_json::json;
     use std::io::Write as _;
 
@@ -823,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn reader_mapping_skips_system_messages() {
+    fn reader_mapping_skips_system_messages_except_from_casr() {
         let session = read_chatgpt_json(
             &json!({
                 "mapping": {
@@ -831,7 +838,16 @@ mod tests {
                         "message": {
                             "author": {"role": "system"},
                             "content": {"parts": ["You are helpful."]},
-                            "create_time": 1700000000.0
+                            "create_time": 1700000000.0,
+                            "metadata": {"is_visually_hidden_from_conversation": true}
+                        }
+                    },
+                    "casr": {
+                        "message": {
+                            "author": {"role": "system"},
+                            "content": {"parts": ["Converted."]},
+                            "create_time": 1700000000.5,
+                            "metadata": {CASR_FIELD: true}
                         }
                     },
                     "user": {
@@ -846,8 +862,10 @@ mod tests {
             .to_string(),
         );
 
-        assert_eq!(session.messages.len(), 1);
-        assert_eq!(session.messages[0].role, MessageRole::User);
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0].role, MessageRole::System);
+        assert_eq!(session.messages[0].content, "Converted.");
+        assert_eq!(session.messages[1].role, MessageRole::User);
     }
 
     #[test]

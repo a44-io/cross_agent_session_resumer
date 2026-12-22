@@ -95,6 +95,13 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// The text of a message as this provider can store it, or `None` if it can
+    /// store `text` as it is, which is the default. The pipeline applies this
+    /// before writing, so that read-back compares what was meant to be stored.
+    fn storable_text(&self, _text: &str) -> Option<String> {
+        None
+    }
+
     /// Enumerate all discoverable sessions for this provider.
     ///
     /// Returns `Some(vec)` of `(session_id, path)` pairs when the provider

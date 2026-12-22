@@ -2276,8 +2276,7 @@ fn cli_antigravity_converts_to_every_target() {
             failed.push(*target);
         }
     }
-    // Aider merges results that follow each other (bd-izq5).
-    assert_eq!(failed, ["aid"]);
+    assert!(failed.is_empty(), "{failed:?}");
 }
 
 #[test]
@@ -2378,17 +2377,20 @@ fn cli_same_provider_enrich_force_leaves_the_source_session_alone() {
         let enrich = [
             "resume", target, &source_id, "--source", target, "--enrich", "--force",
         ];
-        if ["aid", "gpt"].contains(target) {
-            // These don't read the synthetic system messages back (bd-izq5).
-            // The source has to survive the failed conversion too.
-            casr_cmd(&tmp).args(enrich).assert().failure();
-        } else {
-            assert_ne!(
-                casr_json(&tmp, &enrich)["target_session_id"].as_str(),
-                Some(source_id.as_str()),
-                "{target}: the enriched copy must be a new session"
-            );
-        }
+        let copy_id = casr_json(&tmp, &enrich)["target_session_id"]
+            .as_str()
+            .expect("copy id")
+            .to_string();
+        assert_ne!(
+            copy_id, source_id,
+            "{target}: the enriched copy must be a new session"
+        );
+        let copy = casr_json(&tmp, &["info", &copy_id, "--source", target]);
+        assert_eq!(
+            copy["messages"].as_u64(),
+            source["messages"].as_u64().map(|count| count + 2),
+            "{target}: the copy must hold the two notices"
+        );
 
         let after = casr_json(&tmp, &["info", &source_id, "--source", target]);
         assert_eq!(
