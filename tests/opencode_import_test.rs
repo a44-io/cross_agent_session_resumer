@@ -70,7 +70,10 @@ impl Sandbox {
     fn casr(&self, args: &[&str]) -> Run {
         #[allow(deprecated)]
         let mut cmd = Command::cargo_bin("casr").expect("casr binary should be built");
+        // Under `cargo llvm-cov`, casr would leave its profile in the sandbox.
+        let profile = std::env::var_os("LLVM_PROFILE_FILE");
         cmd.env_clear()
+            .envs(profile.map(|file| ("LLVM_PROFILE_FILE", file)))
             .envs(fake_opencode::env())
             .env("FAKE_OPENCODE_LOG", self.path("opencode.log"))
             .env("HOME", self.path("home"))
