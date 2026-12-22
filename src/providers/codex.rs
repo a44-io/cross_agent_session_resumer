@@ -51,6 +51,7 @@ use crate::model::{
     flatten_content, most_used_model, normalize_role, parse_timestamp, reindex_messages,
     truncate_title,
 };
+use crate::providers::claude_code::typed_title;
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 use crate::subprocess;
 
@@ -816,6 +817,26 @@ fn is_codex_context_text(text: &str) -> bool {
         .any(|opener| text.starts_with(opener))
 }
 
+/// Openers of the other user messages that Codex writes itself.
+const CODEX_RECORD_OPENERS: [&str; 5] = [
+    "<recommended_plugins>",
+    "<external_codex_apps_",
+    "<skill>",
+    "<turn_aborted>",
+    "<subagent_notification>",
+];
+
+/// Whether Codex wrote a user message itself: context, one of its other
+/// records, or the project instructions.
+fn is_codex_record(text: &str) -> bool {
+    let text = text.trim_start();
+    is_codex_context_text(text)
+        || CODEX_RECORD_OPENERS
+            .iter()
+            .any(|opener| text.starts_with(opener))
+        || (text.starts_with("# AGENTS.md instructions") && text.contains("<INSTRUCTIONS>"))
+}
+
 /// Whether a message is something the user said. A user message can also be
 /// context, or carry the results of the assistant turn before it.
 fn is_prompt(msg: &CanonicalMessage) -> bool {
@@ -828,7 +849,7 @@ fn is_prompt(msg: &CanonicalMessage) -> bool {
 /// The title and the first prompt of a session, for Codex's thread list. Codex
 /// leaves out a thread without a first prompt, so the title stands in for it.
 fn thread_labels(session: &CanonicalSession) -> (String, String) {
-    let is_label = |text: &&str| !text.trim().is_empty() && !is_codex_context_text(text);
+    let is_label = |text: &&str| !text.trim().is_empty() && !is_codex_record(text);
     let prompt = session
         .messages
         .iter()
@@ -1598,10 +1619,7 @@ impl Codex {
                 .to_string()
         });
 
-        let title = messages
-            .iter()
-            .find(|m| m.role == MessageRole::User)
-            .map(|m| truncate_title(&m.content, 100));
+        let title = typed_title(&messages, is_codex_record);
 
         let mut metadata = serde_json::Map::new();
         metadata.insert(
@@ -2656,6 +2674,66 @@ mod tests {
                 "{now}"
             );
         }
+    }
+
+    #[test]
+    fn reader_title_is_what_the_user_typed() {
+        let title = |texts: &[&str]| {
+            let lines: Vec<String> = texts
+                .iter()
+                .map(|text| {
+                    json!({"type": "response_item", "payload": {
+                        "type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": text}]}})
+                    .to_string()
+                })
+                .collect();
+            let session = Codex
+                .read_jsonl(Path::new("/tmp/rollout-test.jsonl"), &lines.join("\n"))
+                .expect("rollout should parse");
+            assert_eq!(session.messages.len(), texts.len(), "all are messages");
+            session.title
+        };
+
+        let [shell, folder, notice] =
+            harness_contexts().map(|context| Codex.render_harness_context(&context));
+        let not_typed = [
+            shell.as_str(),
+            &folder,
+            &notice,
+            "# AGENTS.md instructions for /w\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>",
+            "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>",
+            "<recommended_plugins>\nx\n</recommended_plugins>",
+            "<external_codex_apps_open_page url=\"x\">x</external_codex_apps_open_page>",
+            "<skill>\n<name>x</name>\n</skill>",
+            "<turn_aborted>\nx\n</turn_aborted>",
+            "<subagent_notification>\nx\n</subagent_notification>",
+            // From sessions of Claude Code that Codex imported.
+            "<local-command-caveat>x</local-command-caveat>",
+            "<bash-stdout>x</bash-stdout><bash-stderr></bash-stderr>",
+            "<task-notification>x</task-notification>",
+            "[Request interrupted by user]",
+        ];
+        for text in not_typed {
+            assert_eq!(
+                title(&[text, "Fix the parser"]).as_deref(),
+                Some("Fix the parser"),
+                "after {text}"
+            );
+        }
+        // The same words in a prompt are no record.
+        for prompt in [
+            "# AGENTS.md instructions are ignored, why?",
+            "<skills> is empty",
+        ] {
+            assert_eq!(title(&[prompt]).as_deref(), Some(prompt));
+        }
+
+        // Without a prompt, the first command. Without one, nothing.
+        assert_eq!(title(&not_typed).as_deref(), Some("! ls"));
+        let imported = "<command-name>/review</command-name>\n<command-args>it</command-args>";
+        assert_eq!(title(&[&folder, imported]).as_deref(), Some("/review it"));
+        assert_eq!(title(&not_typed[1..]), None);
     }
 
     #[test]

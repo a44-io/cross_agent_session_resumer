@@ -923,6 +923,50 @@ fn cli_resume_to_codex_lists_the_thread_by_its_first_prompt() {
     );
 }
 
+/// Codex puts the project instructions ahead of the first prompt.
+#[test]
+fn cli_codex_title_is_the_first_prompt() {
+    let tmp = TempDir::new().unwrap();
+    let id = "01a2a022-715c-7e70-a3a8-6b9a8357e054";
+    let folder = tmp.path().join("codex/sessions/2026/12/22");
+    fs::create_dir_all(&folder).unwrap();
+    let message = |role: &str, text: &str| {
+        json!({"type": "response_item", "timestamp": "2026-12-22T23:42:21Z", "payload": {
+            "type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}})
+    };
+    let rollout = [
+        json!({"type": "session_meta", "timestamp": "2026-12-22T23:42:21Z",
+               "payload": {"id": id, "cwd": "/w"}}),
+        message(
+            "user",
+            "# AGENTS.md instructions for /w\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>",
+        ),
+        message("user", "Fix the parser"),
+        message("assistant", "Done."),
+    ]
+    .map(|line| line.to_string());
+    let name = format!("rollout-2026-12-22T17-42-21-{id}.jsonl");
+    fs::write(folder.join(name), rollout.join("\n")).unwrap();
+
+    let casr = |args: &[&str]| -> serde_json::Value {
+        let output = casr_cmd(&tmp)
+            .env("GROK_HOME", tmp.path().join("grok"))
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    assert_eq!(casr(&["info", id])["title"], "Fix the parser");
+    let listed = casr(&["list", "--all"]);
+    assert_eq!(listed["items"][0]["title"], "Fix the parser");
+    // Grok stores the title.
+    let written = casr(&["resume", "grk", id]);
+    let new_id = written["target_session_id"].as_str().unwrap();
+    assert_eq!(casr(&["info", new_id])["title"], "Fix the parser");
+}
+
 /// Claude Code warns on resume about a model it doesn't know. Its own models
 /// survive a trip through Codex.
 #[test]

@@ -464,7 +464,7 @@ impl Provider for ClaudeCode {
             .as_deref()
             .map(|s| truncate_title(s, 100))
             .filter(|s| !s.is_empty())
-            .or_else(|| typed_title(&messages));
+            .or_else(|| typed_title(&messages, |_| false));
 
         let model_name = main_model(&messages);
 
@@ -865,10 +865,16 @@ const PASTE_TAGS: [&str; 2] = ["<pasted_content ", "</pasted_content "];
 
 /// A title from what the person typed: the first prompt, or else the first
 /// command, the way Claude Code shows it. Never the markup around it.
-fn typed_title(messages: &[CanonicalMessage]) -> Option<String> {
+///
+/// Codex sessions have such records, too, since Codex imports sessions of
+/// Claude Code. `is_context` is for what the provider itself writes.
+pub(crate) fn typed_title(
+    messages: &[CanonicalMessage],
+    is_context: impl Fn(&str) -> bool,
+) -> Option<String> {
     let prompts = messages
         .iter()
-        .filter(|msg| is_typed_prompt(msg))
+        .filter(|msg| is_typed_prompt(msg) && !is_context(&msg.content))
         .map(|msg| {
             let text = strip_system_reminders(&msg.content);
             let is_paste_tag = |line: &&str| PASTE_TAGS.iter().any(|tag| line.starts_with(tag));
@@ -890,10 +896,13 @@ fn typed_title(messages: &[CanonicalMessage]) -> Option<String> {
         })
 }
 
-/// The line the person typed for a `!` command or a slash command.
+/// The line the person typed for a `!` command, as Claude Code or Codex
+/// records it, or for a slash command.
 fn typed_command(text: &str) -> Option<String> {
     if text.starts_with("<bash-input>") {
         Some(format!("! {}", tag_body(text, "bash-input")?.trim()))
+    } else if text.starts_with("<user_shell_command>") {
+        Some(format!("! {}", tag_body(text, "command")?.trim()))
     } else if text.starts_with("<command-") {
         Some(slash_command_line(text))
     } else {

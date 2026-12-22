@@ -1164,7 +1164,8 @@ Every writer mints a new session ID for every conversion, so conflicts are rare 
 
 ### Codex
 
-See [How Sessions Are Written for Codex](#how-sessions-are-written-for-codex).
+- **Title.** The first prompt you typed. Codex also records project instructions, folders and notices as user messages, and casr skips those. A session with commands only is titled by the first one, as `! git status`.
+- **Writing.** See [How Sessions Are Written for Codex](#how-sessions-are-written-for-codex).
 
 ### Gemini CLI
 
