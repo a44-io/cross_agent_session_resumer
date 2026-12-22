@@ -547,6 +547,7 @@ We only use **Cargo** in this project, NEVER any other package manager.
 | `tracing` + `tracing-subscriber` | Structured debug/trace logging |
 | `rich_rust` | Terminal table for `list` output |
 | `rayon` | Parallel session scanning |
+| `zstd` | Reading Codex's compressed rollouts (`.jsonl.zst`) |
 | `vergen-gitcl` | Build metadata embedding (build.rs) |
 
 ### Release Profile

@@ -146,7 +146,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 6 | **Claude Code reader, rewinds and forks** | Every entry was read in file order. Rewinding to an earlier message, or resuming one with `claude --fork-session`, leaves the abandoned branch in the file, so a question asked again appeared twice, each copy followed by its own answer. | The reader follows the `parentUuid` tree and keeps the live branch. Details in [Claude Code](#claude-code) under Provider Format Notes. |
 | 7 | **Codex, paginated history** | The thread was left in Codex's legacy history format. Codex resumed it, but rewinding or editing a prompt failed with `thread/revert only supports paginated threads`. | Once the conversion verifies, casr runs Codex's own `codex migrate-rollouts --thread <id> --apply`, which moves the thread to paginated history and keeps the model-visible history byte for byte. Details in [Paginated history](#paginated-history). |
 | 8 | **Session IDs, other writers** | ClawdBot, Vibe, Factory, OpenClaw, OpenCode and Pi-Agent sessions kept the source session's ID. Converting a session again failed with `SessionConflict`, the source ID then matched several providers, and `--enrich --force` within one provider replaced the source session. | Every writer mints a new ID, and the pipeline rejects a writer that returns the source's. |
-| 9 | **Codex reader, rewinds and lookup** | Codex continues a rewound thread in a second rollout file. casr read only the first one, so it converted the abandoned turns and none of the new ones. Any ending of an ID also matched, so `casr resume cc 41` converted some session whose ID ends in `41`. | casr takes the thread's newest file and reads the earlier files it continues, up to where each one was left. Only whole IDs match. Details in [Reading Codex sessions](#reading-codex-sessions). |
+| 9 | **Codex reader, rewinds and lookup** | Codex continues a rewound thread in a second rollout file. casr read only the first one, so it converted the abandoned turns and none of the new ones. Any ending of an ID also matched, so `casr resume cc 41` converted some session whose ID ends in `41`. | casr takes the thread's newest file and reads the earlier files it continues, up to where each one was left. Rollouts that Codex has compressed (`.jsonl.zst`), which casr used to skip, are read too. Only whole IDs match. Details in [Reading Codex sessions](#reading-codex-sessions). |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -314,7 +314,7 @@ A provider counts as installed when its binary is on `PATH` or its data director
 | Provider | Default location (Linux unless noted) | Override |
 |---|---|---|
 | Claude Code | `~/.claude/projects/<project-key>/<session-id>.jsonl`, where `<project-key>` is the workspace path with every non-alphanumeric character replaced by `-` | `CLAUDE_HOME` (replaces `~/.claude`) |
-| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (legacy `.json` also read), and the thread index `~/.codex/state_*.sqlite` | `CODEX_HOME` (replaces `~/.codex`) |
+| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (compressed `.jsonl.zst` and legacy `.json` also read), and the thread index `~/.codex/state_*.sqlite` | `CODEX_HOME` (replaces `~/.codex`) |
 | Gemini CLI | `~/.gemini/tmp/<sha256-of-workspace-path>/chats/session-*.json` | `GEMINI_HOME` (replaces `~/.gemini`) |
 | Antigravity CLI | `~/.gemini/antigravity-cli/conversations/<uuid>.db` plus `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `GEMINI_HOME` (shared with Gemini CLI) |
 | Cursor | `~/.config/Cursor/User/globalStorage/state.vscdb`, or `~/Library/Application Support/Cursor/...` on macOS | `CURSOR_HOME` (the Cursor config directory) |
@@ -958,6 +958,8 @@ When Codex is the source, `session_meta` gives the ID and workspace, and `respon
 
 **Rewound and forked threads.** When you rewind a paginated thread, Codex leaves its rollout alone and continues in a new file, `rollout-<time>-<thread>_<segment>.jsonl`. The `history_base` in that file's `session_meta` names the segment it continues (the first file's segment ID is the thread ID) and the first `ordinal` that no longer counts. casr picks the file with the newest `session_meta` timestamp, puts the earlier files' records up to that ordinal in front of it, and leaves the abandoned turns out. A fork points at another thread in the same way and keeps its own ID and folder. Bases are looked up in `sessions/` and `archived_sessions/`. If one can't be read, casr converts the rest and warns that the start is missing.
 
+**Compressed rollouts.** Codex compresses older rollouts in place to `.jsonl.zst`. casr finds and reads them like plain ones and never rewrites them. If both forms of a rollout exist, casr reads the plain one.
+
 ---
 
 ## Context Budget
@@ -1343,7 +1345,6 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 | OpenCode | Writes only into the legacy database layout. 1.x and 2.x databases are read only |
 | ChatGPT | Only unencrypted v1 desktop conversations, and the default location is macOS only |
 | Resume commands | Cursor, Cline and OpenCode can only be opened, not resumed by ID. Amp is resumed by referencing the thread in a new prompt |
-| Compressed Codex rollouts | Codex compresses older rollouts to `.jsonl.zst`. casr can't read those yet, so it doesn't list or find these sessions |
 | Codex thread index | Needs an existing `~/.codex/state_*.sqlite` with a schema casr can fill. Otherwise `codex resume <id>` may not find the session |
 | Claude Code output | Every written entry has `gitBranch: "main"` and `version: "casr"`, whatever the source recorded |
 | Tool side effects | Tool calls are history. The target does not re-run them and doesn't know their results beyond the recorded (possibly trimmed) output |

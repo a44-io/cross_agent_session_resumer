@@ -34,7 +34,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -150,8 +150,8 @@ impl Provider for Codex {
         debug!(path = %path.display(), "reading Codex session");
 
         // Try JSONL first, fall back to legacy JSON.
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        let content =
+            read_rollout(path).with_context(|| format!("failed to read {}", path.display()))?;
 
         // Detect format: try parsing the first line first (fast O(1) path for
         // JSONL and compact legacy JSON). If the first line is not a complete
@@ -1487,8 +1487,8 @@ impl Codex {
             warn!(path = %path.display(), segment, "start of the Codex session not found");
             session.metadata[READ_WARNINGS_META_KEY] = serde_json::json!([format!(
                 "The start of this Codex session is missing. It continues an earlier \
-                 rollout ({segment}) that casr could not read. It may have been deleted or \
-                 compressed (.jsonl.zst). Only the later part was converted."
+                 rollout ({segment}) that casr could not find or read. Only the later part \
+                 was converted."
             )]);
         }
         Ok(session)
@@ -1581,6 +1581,8 @@ impl Codex {
     ) -> anyhow::Result<CanonicalSession> {
         // Derive session ID from relative path if not in content.
         let session_id = session_id.unwrap_or_else(|| {
+            let plain = is_compressed(path).then(|| other_name(path));
+            let path = plain.as_deref().unwrap_or(path);
             if let Some(sessions_dir) = Self::sessions_dir()
                 && let Ok(rel) = path.strip_prefix(&sessions_dir)
             {
@@ -1881,24 +1883,79 @@ impl<'a> RolloutName<'a> {
     }
 
     fn of(path: &'a Path) -> Option<Self> {
-        Self::parse(path.file_stem()?.to_str()?)
+        Self::parse(rollout_stem(path)?)
     }
 }
 
-/// Every rollout file in a Codex sessions folder.
+/// How rollout file names end. Codex compresses older rollouts in place, from
+/// `.jsonl` to `.jsonl.zst`. `.json` is the legacy format.
+const ROLLOUT_ENDINGS: [&str; 3] = [".jsonl", ".jsonl.zst", ".json"];
+
+/// The name of a rollout file without its ending.
+fn rollout_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    if !name.starts_with("rollout-") {
+        return None;
+    }
+    ROLLOUT_ENDINGS
+        .iter()
+        .find_map(|ending| name.strip_suffix(ending))
+}
+
+fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "zst")
+}
+
+/// The name a rollout has after Codex compresses it, or had before.
+fn other_name(path: &Path) -> PathBuf {
+    if is_compressed(path) {
+        return path.with_extension("");
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".zst");
+    PathBuf::from(name)
+}
+
+/// Open a rollout, decompressing it on the way if needed.
+///
+/// Codex can compress a file after casr found it, so a path that is gone is
+/// tried once under its other name.
+fn open_rollout(path: &Path) -> std::io::Result<Box<dyn BufRead>> {
+    let (file, compressed) = match std::fs::File::open(path) {
+        Ok(file) => (file, is_compressed(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::File::open(other_name(path)) {
+                Ok(file) => (file, !is_compressed(path)),
+                Err(_) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    if compressed {
+        trace!(path = %path.display(), "reading a compressed Codex rollout");
+        let decoder = zstd::stream::read::Decoder::new(file)?;
+        return Ok(Box::new(BufReader::new(decoder)));
+    }
+    Ok(Box::new(BufReader::new(file)))
+}
+
+/// Read a whole rollout, decompressed.
+fn read_rollout(path: &Path) -> std::io::Result<String> {
+    let mut content = String::new();
+    open_rollout(path)?.read_to_string(&mut content)?;
+    Ok(content)
+}
+
+/// Every rollout file in a Codex sessions folder. A rollout that is there both
+/// plain and compressed is returned once, plain.
 fn rollout_files(dir: &Path, max_depth: usize) -> impl Iterator<Item = PathBuf> + use<> {
     WalkDir::new(dir)
         .max_depth(max_depth)
         .into_iter()
         .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.file_name().to_str().is_some_and(|name| {
-                name.starts_with("rollout-")
-                    && (name.ends_with(".jsonl") || name.ends_with(".json"))
-            })
-        })
         .map(walkdir::DirEntry::into_path)
-        .filter(|path| path.is_file())
+        .filter(|path| rollout_stem(path).is_some() && path.is_file())
+        .filter(|path| !(is_compressed(path) && other_name(path).is_file()))
 }
 
 /// Folder depth of `sessions/YYYY/MM/DD/<rollout>`, with one level to spare.
@@ -1919,7 +1976,7 @@ fn find_rollout(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
         return None;
     }
 
-    for ext in ["", ".jsonl", ".json"] {
+    for ext in ["", ".jsonl", ".jsonl.zst", ".zst", ".json"] {
         let candidate = sessions_dir.join(format!("{session_id}{ext}"));
         if candidate.is_file() {
             debug!(path = %candidate.display(), rule = "relative path", "found Codex session");
@@ -1932,9 +1989,10 @@ fn find_rollout(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
     let mut found: Vec<PathBuf> = files
         .iter()
         .filter(|path| {
-            let is = |name: Option<&std::ffi::OsStr>| name.is_some_and(|name| name == session_id);
-            is(path.file_stem())
-                || is(path.file_name())
+            let named = |path: &Path| path.file_name().is_some_and(|name| name == session_id);
+            rollout_stem(path) == Some(session_id)
+                || named(path)
+                || named(&other_name(path))
                 || RolloutName::of(path)
                     .is_some_and(|name| name.thread.eq_ignore_ascii_case(session_id))
         })
@@ -1984,8 +2042,8 @@ fn list_threads(sessions_dir: &Path) -> Vec<(String, PathBuf)> {
     for path in rollout_files(sessions_dir, SESSIONS_DEPTH) {
         let meta = session_meta(&path);
         let Some(id) = meta.as_ref().and_then(meta_id) else {
-            if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
-                unnamed.push((stem.to_string(), path));
+            if let Some(stem) = rollout_stem(&path).map(String::from) {
+                unnamed.push((stem, path));
             }
             continue;
         };
@@ -2009,10 +2067,10 @@ fn list_threads(sessions_dir: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// The `session_meta` record near the start of a rollout file.
+/// The `session_meta` record near the start of a rollout file. Only the start
+/// is read and decompressed.
 fn session_meta(path: &Path) -> Option<serde_json::Value> {
-    let file = std::fs::File::open(path).ok()?;
-    find_session_meta(BufReader::new(file).lines().map_while(Result::ok))
+    find_session_meta(open_rollout(path).ok()?.lines().map_while(Result::ok))
 }
 
 fn find_session_meta(lines: impl Iterator<Item = impl AsRef<str>>) -> Option<serde_json::Value> {
@@ -2072,7 +2130,7 @@ fn base_segments(path: &Path, meta: &serde_json::Value) -> (Vec<BaseSegment>, Op
             })
             .max()
             .filter(|file| file.as_path() != path && seen.insert(segment.clone()))
-            .and_then(|file| std::fs::read_to_string(file).ok());
+            .and_then(|file| read_rollout(file).ok());
         let Some(content) = content else {
             missing = Some(segment);
             break;
@@ -2439,6 +2497,115 @@ mod tests {
         assert_eq!(texts(&path), ["first-0", "first-1", "second-2"]);
         let session = Codex.read_session(&path).expect("read");
         assert_eq!(read_warnings_from_metadata(&session.metadata).len(), 1);
+    }
+
+    /// Replace a rollout by its compressed form, as Codex does.
+    fn compress(path: &Path) -> std::path::PathBuf {
+        let compressed = super::other_name(path);
+        let content = std::fs::read(path).expect("read rollout");
+        let bytes = zstd::encode_all(content.as_slice(), 3).expect("compress");
+        std::fs::write(&compressed, bytes).expect("write compressed");
+        std::fs::remove_file(path).expect("remove plain");
+        compressed
+    }
+
+    #[test]
+    fn compressed_rollout_is_found_and_read_like_the_plain_one() {
+        let home = Home::new();
+        let plain = home.rollout(DAY, THREAD_A, 1, None, 0..3, "a");
+        let before = Codex.read_session(&plain).expect("read plain");
+        let stem = super::rollout_stem(&plain).expect("stem").to_string();
+        let compressed = compress(&plain);
+
+        for id in [
+            THREAD_A.to_string(),
+            stem.clone(),
+            format!("{stem}.jsonl"),
+            format!("{stem}.jsonl.zst"),
+            format!("2026/12/07/{stem}"),
+            format!("2026/12/07/{stem}.jsonl"),
+        ] {
+            assert_eq!(
+                super::find_rollout(&home.sessions(), &id).as_ref(),
+                Some(&compressed),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            super::list_threads(&home.sessions()),
+            vec![(THREAD_A.to_string(), compressed.clone())]
+        );
+
+        let after = Codex.read_session(&compressed).expect("read compressed");
+        assert_eq!(after.session_id, before.session_id);
+        assert_eq!(after.workspace, before.workspace);
+        assert_eq!(after.started_at, before.started_at);
+        assert_eq!(
+            after
+                .messages
+                .iter()
+                .map(|m| &m.content)
+                .collect::<Vec<_>>(),
+            before
+                .messages
+                .iter()
+                .map(|m| &m.content)
+                .collect::<Vec<_>>()
+        );
+        // Found just before Codex compressed it.
+        assert_eq!(texts(&plain).len(), 3);
+    }
+
+    #[test]
+    fn plain_rollout_wins_over_its_compressed_copy() {
+        let home = Home::new();
+        let plain = home.rollout(DAY, THREAD_A, 1, None, 0..3, "a");
+        let content = std::fs::read(&plain).expect("read");
+        compress(&plain);
+        std::fs::write(&plain, content).expect("restore plain");
+        assert_eq!(
+            super::list_threads(&home.sessions()),
+            vec![(THREAD_A.to_string(), plain.clone())]
+        );
+        assert_eq!(super::find_rollout(&home.sessions(), THREAD_A), Some(plain));
+    }
+
+    #[test]
+    fn compressed_base_is_followed() {
+        let home = Home::new();
+        let first = home.rollout(DAY, THREAD_A, 1, None, 0..5, "first");
+        let last = home.rollout(
+            DAY,
+            &format!("{THREAD_A}_{SEGMENT_1}"),
+            2,
+            Some((THREAD_A, 2)),
+            2..3,
+            "second",
+        );
+        compress(&first);
+        assert_eq!(texts(&last), ["first-0", "first-1", "second-2"]);
+        assert_eq!(texts(&compress(&last)), ["first-0", "first-1", "second-2"]);
+    }
+
+    #[test]
+    fn damaged_compressed_rollout_is_an_error_not_a_short_session() {
+        let home = Home::new();
+        let compressed = compress(&home.rollout(DAY, THREAD_A, 1, None, 0..200, "a"));
+        let bytes = std::fs::read(&compressed).expect("read");
+        for damaged in [&bytes[..bytes.len() / 2], b"not zstd".as_slice()] {
+            std::fs::write(&compressed, damaged).expect("write damaged");
+            let error = Codex.read_session(&compressed).expect_err("damaged file");
+            assert!(format!("{error:#}").contains("failed to read"), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn other_compressed_files_are_ignored() {
+        let home = Home::new();
+        let plain = home.rollout(DAY, THREAD_A, 1, None, 0..1, "a");
+        std::fs::write(plain.with_file_name("notes.jsonl.zst"), "x").expect("write");
+        std::fs::write(plain.with_file_name("rollout-1.txt.zst"), "x").expect("write");
+        assert_eq!(super::rollout_files(&home.sessions(), 5).count(), 1);
     }
 
     #[test]

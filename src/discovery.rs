@@ -499,6 +499,8 @@ impl ProviderRegistry {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
             "vscdb" => return self.find_by_slug("cursor"),
+            // Only Codex compresses its session files.
+            "zst" => return self.find_by_slug("codex"),
             "jsonl" => {
                 let file = std::fs::File::open(path).ok()?;
                 let reader = std::io::BufReader::new(file);

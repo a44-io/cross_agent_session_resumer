@@ -2160,6 +2160,57 @@ fn cli_rewound_codex_thread_converts_as_the_live_conversation() {
 }
 
 #[test]
+fn cli_compressed_codex_rollout_gives_the_same_session() {
+    let tmp = TempDir::new().unwrap();
+    let source_id = setup_codex_fixture(&tmp, "codex_modern", "jsonl");
+    let views = |tmp: &TempDir| {
+        let mut info = casr_json(tmp, &["info", &source_id]);
+        let mut list = casr_json(tmp, &["list", "--all", "--provider", "codex"]);
+        // What compression changes: the file's name and size.
+        for view in [&mut info, &mut list["items"][0]] {
+            let view = view.as_object_mut().expect("object");
+            for key in [
+                "source_path",
+                "path",
+                "file_size_bytes",
+                "file_size_kb",
+                "last_active_at",
+            ] {
+                view.remove(key);
+            }
+        }
+        let plan = casr_json(tmp, &["resume", "cc", &source_id, "--dry-run"]);
+        (info, list["items"].clone(), plan["warnings"].clone())
+    };
+    let before = views(&tmp);
+
+    let plain = tmp.path().join(format!(
+        "codex/sessions/2026/01/01/rollout-2026-01-01T00-00-00-{source_id}.jsonl"
+    ));
+    let content = fs::read(&plain).expect("read rollout");
+    let compressed = PathBuf::from(format!("{}.zst", plain.display()));
+    let bytes = zstd::encode_all(content.as_slice(), 3).expect("compress");
+    fs::write(&compressed, &bytes).expect("write compressed");
+    fs::remove_file(&plain).expect("remove plain");
+    assert_eq!(views(&tmp), before);
+
+    let by_path = compressed.to_str().expect("utf-8 path");
+    let info = casr_json(&tmp, &["info", &source_id, "--source", by_path]);
+    assert_eq!(info["session_id"].as_str(), Some(source_id.as_str()));
+
+    casr_json(&tmp, &["resume", "cc", &source_id]);
+    assert!(!plain.exists(), "the source must stay compressed");
+    assert!(
+        fs::read(&compressed).expect("read") == bytes,
+        "source changed"
+    );
+
+    // A damaged file costs its own session, not the whole list.
+    fs::write(&compressed, &bytes[..bytes.len() / 2]).expect("truncate");
+    casr_json(&tmp, &["list", "--all", "--provider", "codex"]);
+}
+
+#[test]
 fn cli_codex_thread_without_its_first_file_warns() {
     let tmp = TempDir::new().unwrap();
     let (first, _) = setup_rewound_codex_thread(&tmp);
