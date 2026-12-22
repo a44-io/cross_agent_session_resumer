@@ -25,8 +25,10 @@
 //!
 //! ## Session ID scheme
 //!
-//! Sessions are identified by the filename stem (e.g. `2025-12-01T10-00-00_uuid1`).
-//! Files must contain an underscore to be recognized as session files.
+//! A session is identified by the `id` in its header, which Pi also puts at the
+//! end of the file name. The whole filename stem (e.g.
+//! `2025-12-01T10-00-00_uuid1`) is accepted too, and is the ID of a file without
+//! a header. Files must contain an underscore to be recognized as session files.
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -106,6 +108,79 @@ fn session_dir_setting(agent_dir: &Path) -> Option<PathBuf> {
     let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
     let dir = settings.get("sessionDir")?.as_str()?;
     (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+/// Pi's session files in a folder and the folders below it, the newest first.
+/// Pi keeps other files there too, such as an index of the sessions.
+fn session_files(sessions: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = walkdir::WalkDir::new(sessions)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .filter(|entry| {
+            let name = entry.file_name().to_str().unwrap_or("");
+            name.ends_with(".jsonl") && name.contains('_')
+        })
+        .map(walkdir::DirEntry::into_path)
+        .collect();
+    // Names start with the time.
+    files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    files
+}
+
+fn file_stem(path: &Path) -> Option<&str> {
+    path.file_stem().and_then(|stem| stem.to_str())
+}
+
+/// The ID in a session file's header. Only the start of the file is read.
+fn header_id(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .take(8)
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .find(|entry| entry.get("type").and_then(|v| v.as_str()) == Some("session"))?
+        .get("id")?
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(String::from)
+}
+
+/// Find the file of a session by its name without the extension, or by the ID
+/// in its header.
+fn find_session(sessions: &Path, session_id: &str) -> Option<PathBuf> {
+    let files = session_files(sessions);
+    let by_name = files
+        .iter()
+        .find(|path| file_stem(path) == Some(session_id));
+    if let Some(path) = by_name {
+        debug!(path = %path.display(), session_id, rule = "file name", "found Pi session");
+        return Some(path.clone());
+    }
+
+    // Pi ends the name with the ID, so look into those files first.
+    let ending = format!("_{}", session_id.to_ascii_lowercase());
+    let (likely, others): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|path| {
+        file_stem(path).is_some_and(|stem| stem.to_ascii_lowercase().ends_with(&ending))
+    });
+    let path = likely
+        .into_iter()
+        .chain(others)
+        .find(|path| header_id(path).is_some_and(|id| id.eq_ignore_ascii_case(session_id)))?;
+    debug!(path = %path.display(), session_id, rule = "header", "found Pi session");
+    Some(path)
+}
+
+/// Every session with the ID [`PiAgent::read_session`] gives it.
+fn list_sessions_in(sessions: &Path) -> Vec<(String, PathBuf)> {
+    session_files(sessions)
+        .into_iter()
+        .filter_map(|path| {
+            let id = header_id(&path).or_else(|| file_stem(&path).map(String::from))?;
+            Some((id, path))
+        })
+        .collect()
 }
 
 impl PiAgent {
@@ -241,38 +316,11 @@ impl Provider for PiAgent {
         if !sessions.is_dir() && chosen_by == Some("PI_AGENT_HOME") {
             sessions.pop();
         }
-        if !sessions.is_dir() {
-            return None;
-        }
-        // Walk to find a JSONL file whose stem matches the session_id.
-        for entry in walkdir::WalkDir::new(&sessions)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_str().unwrap_or("");
-            // Pi-Agent files must be JSONL with an underscore.
-            if !name.ends_with(".jsonl") || !name.contains('_') {
-                continue;
-            }
-            if entry
-                .path()
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s == session_id)
-            {
-                debug!(
-                    provider = "pi-agent",
-                    path = %entry.path().display(),
-                    session_id,
-                    "owns session"
-                );
-                return Some(entry.path().to_path_buf());
-            }
-        }
-        None
+        find_session(&sessions, session_id)
+    }
+
+    fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
+        Some(list_sessions_in(&Self::sessions_dir(None).dir))
     }
 
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
@@ -589,8 +637,11 @@ impl Provider for PiAgent {
     }
 
     fn resume_command(&self, session_id: &str) -> String {
-        let sessions_dir = Self::sessions_dir(None).dir;
-        Self::open_command(&sessions_dir.join(format!("{session_id}.jsonl")))
+        let path = self.owns_session(session_id).unwrap_or_else(|| {
+            let sessions_dir = Self::sessions_dir(None).dir;
+            sessions_dir.join(format!("{session_id}.jsonl"))
+        });
+        Self::open_command(&path)
     }
 }
 
@@ -741,6 +792,63 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, lines.join("\n")).unwrap();
         path
+    }
+
+    // -----------------------------------------------------------------------
+    // Lookup
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sessions_are_found_by_the_ids_they_are_listed_under() {
+        const ID: &str = "019b0c4e-0000-7000-8000-00000000000a";
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("--data-project--");
+        std::fs::create_dir(&project).unwrap();
+        let header = |id: &str| format!(r#"{{"type":"session","version":3,"id":"{id}"}}"#);
+        let message = r#"{"type":"message","message":{"role":"user","content":"Hi"}}"#;
+
+        let native = format!("2026-12-01T10-00-00-000Z_{ID}");
+        let native_path = write_jsonl(
+            &project,
+            &format!("{native}.jsonl"),
+            &[&header(ID), message],
+        );
+        let renamed_path = write_jsonl(
+            &project,
+            "2026-12-02T10-00-00-000Z_59b8cf37.jsonl",
+            &[&header("other-id"), message],
+        );
+        let bare_path = write_jsonl(tmp.path(), "2026-12-03T10-00-00_bare.jsonl", &[message]);
+        // Not sessions.
+        write_jsonl(tmp.path(), "session-index.sqlite", &[&header("index")]);
+        write_jsonl(&project, "notes.jsonl", &[&header("notes")]);
+
+        let listed = list_sessions_in(tmp.path());
+        assert_eq!(
+            listed,
+            [
+                ("2026-12-03T10-00-00_bare".to_string(), bare_path),
+                ("other-id".to_string(), renamed_path),
+                (ID.to_string(), native_path.clone()),
+            ]
+        );
+        for (id, path) in &listed {
+            assert_eq!(find_session(tmp.path(), id).as_ref(), Some(path), "{id}");
+            let session = PiAgent.read_session(path).unwrap();
+            assert_eq!(&session.session_id, id);
+        }
+
+        for id in [native.as_str(), &ID.to_uppercase()] {
+            assert_eq!(
+                find_session(tmp.path(), id).as_ref(),
+                Some(&native_path),
+                "{id}"
+            );
+        }
+        for id in ["", "00000000000a", &ID[..8], "index", "notes", "missing"] {
+            assert_eq!(find_session(tmp.path(), id), None, "{id:?}");
+        }
+        assert_eq!(find_session(&tmp.path().join("missing"), ID), None);
     }
 
     fn read_piagent(lines: &[&str]) -> CanonicalSession {

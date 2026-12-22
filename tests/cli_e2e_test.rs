@@ -1943,6 +1943,41 @@ fn cli_resume_piagent_to_cc_works_with_source_hint() {
         .stdout(predicate::str::contains("claude-code"));
 }
 
+/// Pi names a file after the time and the id, and keeps an index next to them.
+#[test]
+fn cli_listed_piagent_ids_open_their_sessions() {
+    const ID: &str = "019b0c4e-0000-7000-8000-00000000000a";
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("pi-agent/sessions/--data-project--");
+    fs::create_dir_all(&project).unwrap();
+    let file = project.join(format!("2026-12-01T10-00-00-000Z_{ID}.jsonl"));
+    let entries = [
+        json!({"type": "session", "version": 3, "id": ID, "cwd": "/data/project"}),
+        json!({"type": "message", "message": {"role": "user", "content": "Hi"}}),
+        json!({"type": "message", "message": {"role": "assistant", "content": "Hello"}}),
+    ];
+    fs::write(&file, entries.map(|entry| entry.to_string()).join("\n")).unwrap();
+    fs::write(
+        tmp.path().join("pi-agent/sessions/session-index.sqlite"),
+        "",
+    )
+    .unwrap();
+
+    let list = casr_json(&tmp, &["list", "--all", "--provider", "pi"]);
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{list:#}");
+    assert_eq!(items[0]["session_id"], ID);
+
+    let info = casr_json(&tmp, &["info", ID]);
+    assert_eq!(info["source_path"], file.to_str().unwrap());
+    casr_json(&tmp, &["resume", "cc", ID]);
+    let same = casr_json(&tmp, &["resume", "pi", ID]);
+    assert_eq!(
+        same["resume_command"],
+        format!("pi --session {}", file.display())
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Fresh target ids: a conversion never lands on an existing session
 // ---------------------------------------------------------------------------
