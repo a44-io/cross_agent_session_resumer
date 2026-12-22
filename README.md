@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, and change 9 about Codex as the source.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -146,6 +146,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 6 | **Claude Code reader, rewinds and forks** | Every entry was read in file order. Rewinding to an earlier message, or resuming one with `claude --fork-session`, leaves the abandoned branch in the file, so a question asked again appeared twice, each copy followed by its own answer. | The reader follows the `parentUuid` tree and keeps the live branch. Details in [Claude Code](#claude-code) under Provider Format Notes. |
 | 7 | **Codex, paginated history** | The thread was left in Codex's legacy history format. Codex resumed it, but rewinding or editing a prompt failed with `thread/revert only supports paginated threads`. | Once the conversion verifies, casr runs Codex's own `codex migrate-rollouts --thread <id> --apply`, which moves the thread to paginated history and keeps the model-visible history byte for byte. Details in [Paginated history](#paginated-history). |
 | 8 | **Session IDs, other writers** | ClawdBot, Vibe, Factory, OpenClaw, OpenCode and Pi-Agent sessions kept the source session's ID. Converting a session again failed with `SessionConflict`, the source ID then matched several providers, and `--enrich --force` within one provider replaced the source session. | Every writer mints a new ID, and the pipeline rejects a writer that returns the source's. |
+| 9 | **Codex reader, rewinds and lookup** | Codex continues a rewound thread in a second rollout file. casr read only the first one, so it converted the abandoned turns and none of the new ones. Any ending of an ID also matched, so `casr resume cc 41` converted some session whose ID ends in `41`. | casr takes the thread's newest file and reads the earlier files it continues, up to where each one was left. Only whole IDs match. Details in [Reading Codex sessions](#reading-codex-sessions). |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -951,7 +952,11 @@ The migration keeps every `response_item` byte for byte, so the model sees the s
 
 If `codex` isn't on PATH, the command fails, Codex doesn't report the thread as `migrated` or `already_paginated`, or it takes more than 60 seconds, the conversion still succeeds. You get a warning with the command to run yourself.
 
-**Reading Codex sessions.** When Codex is the source, `session_meta` gives the ID and workspace, and `response_item` lines become messages (`function_call_output`/`custom_tool_call_output` become tool-role messages). `event_msg/user_message` lines are de-duplicated against the mirrored `response_item`, `agent_message` lines are skipped, and `agent_reasoning` becomes an assistant message authored `reasoning`. A `compacted` line replaces everything read so far with its `replacement_history`, so the converted session holds what Codex actually had in context, not the full archive.
+### Reading Codex sessions
+
+When Codex is the source, `session_meta` gives the ID and workspace, and `response_item` lines become messages (`function_call_output`/`custom_tool_call_output` become tool-role messages). `event_msg/user_message` lines are de-duplicated against the mirrored `response_item`, `agent_message` lines are skipped, and `agent_reasoning` becomes an assistant message authored `reasoning`. A `compacted` line replaces everything read so far with its `replacement_history`, so the converted session holds what Codex actually had in context, not the full archive.
+
+**Rewound and forked threads.** When you rewind a paginated thread, Codex leaves its rollout alone and continues in a new file, `rollout-<time>-<thread>_<segment>.jsonl`. The `history_base` in that file's `session_meta` names the segment it continues (the first file's segment ID is the thread ID) and the first `ordinal` that no longer counts. casr picks the file with the newest `session_meta` timestamp, puts the earlier files' records up to that ordinal in front of it, and leaves the abandoned turns out. A fork points at another thread in the same way and keeps its own ID and folder. Bases are looked up in `sessions/` and `archived_sessions/`. If one can't be read, casr converts the rest and warns that the start is missing.
 
 ---
 
@@ -1029,7 +1034,9 @@ The readers share these helpers.
 3. **No `--source`.** Every installed provider is asked whether it owns the ID, and all of them are asked (there is no early exit), so a collision is caught.
 4. **The result.** With no match, casr fails with `SessionNotFound` and lists the providers it checked. With one match, it uses that one. With several, it fails with `AmbiguousSessionId` and lists each provider and path.
 
-Each provider recognizes its IDs in its own way. Claude Code looks for `<id>.jsonl` in each project folder. Codex accepts a path relative to `sessions/`, a rollout file name ending in the ID, or a matching `session_meta.payload.id`. Database-backed providers look the ID up in their database.
+Each provider recognizes its IDs in its own way. Claude Code looks for `<id>.jsonl` in each project folder. Codex accepts a whole thread ID, a rollout file name, or a path relative to `sessions/`. If several rollouts have the same thread ID, the one started last wins, with a warning if they are copies and not a rewound thread. Database-backed providers look the ID up in their database.
+
+An absolute path or one with `..` is never an ID. To convert a specific file, pass it with `--source <path>`.
 
 ---
 
@@ -1336,6 +1343,7 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 | OpenCode | Writes only into the legacy database layout. 1.x and 2.x databases are read only |
 | ChatGPT | Only unencrypted v1 desktop conversations, and the default location is macOS only |
 | Resume commands | Cursor, Cline and OpenCode can only be opened, not resumed by ID. Amp is resumed by referencing the thread in a new prompt |
+| Compressed Codex rollouts | Codex compresses older rollouts to `.jsonl.zst`. casr can't read those yet, so it doesn't list or find these sessions |
 | Codex thread index | Needs an existing `~/.codex/state_*.sqlite` with a schema casr can fill. Otherwise `codex resume <id>` may not find the session |
 | Claude Code output | Every written entry has `gitBranch: "main"` and `version: "casr"`, whatever the source recorded |
 | Tool side effects | Tool calls are history. The target does not re-run them and doesn't know their results beyond the recorded (possibly trimmed) output |

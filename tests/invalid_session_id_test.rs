@@ -8,10 +8,11 @@
 
 mod test_env;
 
-use casr::discovery::ProviderRegistry;
+use casr::discovery::{ProviderRegistry, SourceHint};
 use casr::error::CasrError;
 use casr::providers::Provider;
 use casr::providers::claude_code::ClaudeCode;
+use casr::providers::clawdbot::ClawdBot;
 use casr::providers::codex::Codex;
 
 static CC_ENV: test_env::EnvLock = test_env::EnvLock;
@@ -236,6 +237,40 @@ fn codex_owns_session_traversal_returns_none() {
         "Codex owns_session should return None for path traversal; got: {:?}",
         result
     );
+}
+
+/// An id that leads to an existing file outside the provider's folders. Every
+/// provider joins ids onto its session folder, so none may be asked for it.
+#[test]
+fn path_ids_never_reach_a_provider() {
+    let _lock = CODEX_ENV.lock().unwrap();
+    let tmp = tempfile::TempDir::new().expect("tmpdir");
+    let clawdbot = tmp.path().join("clawdbot");
+    std::fs::create_dir_all(&clawdbot).expect("create ClawdBot dir");
+    std::fs::write(
+        tmp.path().join("outside.jsonl"),
+        "{\"role\":\"user\",\"content\":\"hi\"}\n",
+    )
+    .expect("write file");
+    let _env = EnvGuard::set("CLAWDBOT_HOME", &clawdbot);
+
+    let absolute = tmp.path().join("outside");
+    let absolute = absolute.to_str().expect("utf-8 path");
+    let registry = ProviderRegistry::new(vec![Box::new(ClawdBot)]);
+    let by_alias = SourceHint::Alias("cwb".to_string());
+    for id in [absolute, "../outside"] {
+        // The provider itself would accept it.
+        assert!(ClawdBot.owns_session(id).is_some(), "{id}");
+        for hint in [None, Some(&by_alias)] {
+            assert!(
+                matches!(
+                    registry.resolve_session(id, hint),
+                    Err(CasrError::SessionNotFound { .. })
+                ),
+                "'{id}' resolved with hint {hint:?}"
+            );
+        }
+    }
 }
 
 #[test]

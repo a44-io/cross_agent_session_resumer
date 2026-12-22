@@ -384,6 +384,9 @@ but resume may fail until the CLI is installed.",
             session_id = canonical.session_id,
             "source session read"
         );
+        all_warnings.extend(crate::model::read_warnings_from_metadata(
+            &canonical.metadata,
+        ));
 
         // 3b. Resolve the target workspace BEFORE validation/write.
         //

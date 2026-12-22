@@ -11,7 +11,7 @@
 //! 2. If `--source <alias>` → only search that provider.
 //! 3. Otherwise → search all installed providers, detect ambiguity.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use tracing::{debug, info, trace, warn};
 
@@ -331,7 +331,7 @@ impl ProviderRegistry {
                     known_aliases: self.known_aliases(),
                 })?;
 
-        match provider.owns_session(session_id) {
+        match find_in_provider(provider, session_id) {
             Some(path) => {
                 info!(
                     provider = provider.name(),
@@ -380,7 +380,7 @@ impl ProviderRegistry {
             providers_checked.push(provider.name().to_string());
             trace!(provider = provider.name(), session_id, "searching");
 
-            if let Some(path) = provider.owns_session(session_id) {
+            if let Some(path) = find_in_provider(provider.as_ref(), session_id) {
                 debug!(
                     provider = provider.name(),
                     path = %path.display(),
@@ -442,6 +442,28 @@ impl ProviderRegistry {
             .map(|p| format!("{} ({})", p.cli_alias(), p.name()))
             .collect()
     }
+}
+
+/// Ask a provider for a session, unless the id would lead out of its folders.
+///
+/// Providers join ids onto their session folder. An absolute id replaces that
+/// folder and `..` leaves it, so either would match any file on the machine.
+/// `--source <path>` is the way to name a file.
+fn find_in_provider(provider: &dyn Provider, session_id: &str) -> Option<PathBuf> {
+    let leaves_folder = Path::new(session_id).components().any(|part| {
+        matches!(
+            part,
+            Component::RootDir | Component::Prefix(_) | Component::ParentDir
+        )
+    });
+    if leaves_folder {
+        debug!(
+            provider = provider.name(),
+            session_id, "session id is a path outside the provider's folders; not searching"
+        );
+        return None;
+    }
+    provider.owns_session(session_id)
 }
 
 fn normalize_provider_token(token: &str) -> String {

@@ -342,6 +342,24 @@ pub fn native_name_from_metadata(metadata: &serde_json::Value) -> Option<String>
         .map(str::to_string)
 }
 
+/// Metadata key for problems a reader found that the user should know about,
+/// as an array of strings.
+pub const READ_WARNINGS_META_KEY: &str = "casr_read_warnings";
+
+/// The warnings a reader left in session metadata. The pipeline reports them
+/// with the conversion's own.
+#[must_use]
+pub fn read_warnings_from_metadata(metadata: &serde_json::Value) -> Vec<String> {
+    metadata
+        .get(READ_WARNINGS_META_KEY)
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
 /// A compact, human-readable snapshot of one conversation turn.
 ///
 /// Used by `casr info --peek` to show the tail of a transcript so a human can

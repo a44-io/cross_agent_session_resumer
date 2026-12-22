@@ -1,6 +1,8 @@
 //! Codex provider — reads/writes JSONL sessions under `~/.codex/sessions/`.
 //!
-//! Session files: `YYYY/MM/DD/rollout-N.jsonl`
+//! Session files: `YYYY/MM/DD/rollout-<time>-<thread>.jsonl`, plus one
+//! `rollout-<time>-<thread>_<segment>.jsonl` for each time the user rewound the
+//! thread. The newest file continues the older ones (see `base_segments`).
 //! Resume command: `codex resume <session-id>`
 //!
 //! ## JSONL format (modern envelope)
@@ -30,9 +32,10 @@
 //!
 //! Single object: `{ "session": { "id", "cwd" }, "items": [ {role, content, timestamp} ] }`
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -44,8 +47,9 @@ use walkdir::WalkDir;
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
-    flatten_content, normalize_role, parse_timestamp, reindex_messages, truncate_title,
+    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, READ_WARNINGS_META_KEY,
+    ToolCall, ToolResult, flatten_content, normalize_role, parse_timestamp, reindex_messages,
+    truncate_title,
 };
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
@@ -130,37 +134,7 @@ impl Provider for Codex {
             return Some(vec![]);
         }
 
-        let mut sessions: Vec<(String, PathBuf)> = Vec::new();
-        for entry in WalkDir::new(&sessions_dir)
-            .max_depth(5)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !(name.starts_with("rollout-")
-                && (name.ends_with(".jsonl") || name.ends_with(".json")))
-            {
-                continue;
-            }
-
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-
-            // Prefer authoritative ID from session_meta payload; otherwise
-            // retain filename stem for best-effort diagnostics.
-            let session_id = session_meta_id(path).unwrap_or_else(|| stem.to_string());
-            sessions.push((session_id, path.to_path_buf()));
-        }
-
-        Some(sessions)
+        Some(list_threads(&sessions_dir))
     }
 
     fn owns_session(&self, session_id: &str) -> Option<PathBuf> {
@@ -169,67 +143,7 @@ impl Provider for Codex {
             return None;
         }
 
-        // Codex session IDs can be:
-        // 1. A UUID embedded in the file content
-        // 2. A relative path like "2026/02/06/rollout-1"
-        //
-        // Strategy: check if session_id is a relative path first,
-        // then scan files for matching UUIDs.
-
-        // Try as relative path (with or without extension).
-        let as_path = sessions_dir.join(session_id);
-        for ext in ["", ".jsonl", ".json"] {
-            let candidate = if ext.is_empty() {
-                as_path.clone()
-            } else {
-                as_path.with_extension(&ext[1..])
-            };
-            if candidate.is_file() {
-                debug!(path = %candidate.display(), "found Codex session by path");
-                return Some(candidate);
-            }
-        }
-
-        // Scan rollout files recursively.
-        for entry in WalkDir::new(&sessions_dir)
-            .max_depth(5)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && (name.starts_with("rollout-")
-                    && (name.ends_with(".jsonl") || name.ends_with(".json")))
-                && path.is_file()
-            {
-                // Check if the relative path (minus extension) matches session_id.
-                if let Ok(rel) = path.strip_prefix(&sessions_dir) {
-                    let rel_str = rel.with_extension("").to_string_lossy().to_string();
-                    if rel_str == session_id {
-                        debug!(path = %path.display(), "found Codex session");
-                        return Some(path.to_path_buf());
-                    }
-                }
-
-                // Match by UUID suffix embedded in rollout filename:
-                // rollout-YYYY-MM-DDThh-mm-ss-<session-id>.jsonl
-                let name_no_ext = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default();
-                if name_no_ext.ends_with(session_id) {
-                    debug!(path = %path.display(), "found Codex session by filename suffix");
-                    return Some(path.to_path_buf());
-                }
-
-                // Fallback: inspect `session_meta.payload.id` in file body.
-                if session_meta_id(path).as_deref() == Some(session_id) {
-                    debug!(path = %path.display(), "found Codex session by session_meta payload.id");
-                    return Some(path.to_path_buf());
-                }
-            }
-        }
-        None
+        find_rollout(&sessions_dir, session_id)
     }
 
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
@@ -1282,26 +1196,31 @@ fn token_count_number(value: &serde_json::Value) -> Option<i64> {
 impl Codex {
     /// Parse modern JSONL envelope format.
     fn read_jsonl(&self, path: &Path, content: &str) -> anyhow::Result<CanonicalSession> {
-        let reader = BufReader::new(content.as_bytes());
+        // This file's own id and folder win over those of the files it continues.
+        let meta = find_session_meta(content.lines());
+        let mut session_id: Option<String> = meta.as_ref().and_then(meta_id).map(String::from);
+        let mut workspace: Option<PathBuf> = meta
+            .as_ref()
+            .and_then(|m| m.pointer("/payload/cwd"))
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from);
+        let (bases, missing_base) = meta
+            .as_ref()
+            .map_or_else(|| (Vec::new(), None), |meta| base_segments(path, meta));
 
-        let mut session_id: Option<String> = None;
-        let mut workspace: Option<PathBuf> = None;
         let mut started_at: Option<i64> = None;
         let mut ended_at: Option<i64> = None;
         let mut messages: Vec<CanonicalMessage> = Vec::new();
         let mut skipped: usize = 0;
-        let mut line_num: usize = 0;
 
-        for line_result in reader.lines() {
-            line_num += 1;
-            let line = match line_result {
-                Ok(l) => l,
-                Err(e) => {
-                    warn!(line = line_num, error = %e, "skipping unreadable line");
-                    skipped += 1;
-                    continue;
-                }
-            };
+        // Each line comes with the first ordinal its file no longer contributes.
+        let lines = bases
+            .iter()
+            .map(|base| (base.content.as_str(), base.end_ordinal))
+            .chain(std::iter::once((content, u64::MAX)))
+            .flat_map(|(content, end)| (1_usize..).zip(content.lines()).map(move |l| (l, end)));
+
+        for ((line_num, line), end_ordinal) in lines {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1314,6 +1233,15 @@ impl Codex {
                     continue;
                 }
             };
+
+            // The user rewound past this record.
+            if envelope
+                .get("ordinal")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|ordinal| ordinal >= end_ordinal)
+            {
+                continue;
+            }
 
             let event_type = envelope.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let payload = envelope.get("payload");
@@ -1552,9 +1480,18 @@ impl Codex {
         }
 
         reindex_messages(&mut messages);
-        self.build_session(
+        let mut session = self.build_session(
             path, session_id, workspace, started_at, ended_at, messages, skipped,
-        )
+        )?;
+        if let Some(segment) = missing_base {
+            warn!(path = %path.display(), segment, "start of the Codex session not found");
+            session.metadata[READ_WARNINGS_META_KEY] = serde_json::json!([format!(
+                "The start of this Codex session is missing. It continues an earlier \
+                 rollout ({segment}) that casr could not read. It may have been deleted or \
+                 compressed (.jsonl.zst). Only the later part was converted."
+            )]);
+        }
+        Ok(session)
     }
 
     /// Parse legacy single-JSON format: `{ "session": {…}, "items": […] }`.
@@ -1899,27 +1836,285 @@ fn codex_parse_arguments_value(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Extract `session_meta.payload.id` from a Codex rollout file.
-fn session_meta_id(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
-    for line in reader.lines().map_while(Result::ok).take(64) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+// ---------------------------------------------------------------------------
+// Rollout files, threads and segments
+//
+// A thread can span several rollout files. When the user rewinds a paginated
+// thread, Codex leaves its file alone and continues in a new one, named
+// `rollout-<time>-<thread>_<segment>.jsonl`. The `session_meta` of that file
+// says where it branches off: `history_base` names a segment (the first file's
+// segment id is the thread id) and the first ordinal that is no longer part of
+// the conversation. A fork uses the same field to point at another thread.
+// ---------------------------------------------------------------------------
+
+/// The ids in a rollout file name,
+/// `rollout-<YYYY-MM-DDThh-mm-ss>-<thread>[_<segment>]`.
+#[derive(Debug, PartialEq, Eq)]
+struct RolloutName<'a> {
+    thread: &'a str,
+    segment: &'a str,
+}
+
+impl<'a> RolloutName<'a> {
+    fn parse(stem: &'a str) -> Option<Self> {
+        const TIME: &[u8] = b"0000-00-00T00-00-00";
+        let (time, ids) = stem
+            .strip_prefix("rollout-")?
+            .split_at_checked(TIME.len())?;
+        let is_time = time.bytes().zip(TIME).all(|(byte, &shape)| match shape {
+            b'0' => byte.is_ascii_digit(),
+            _ => byte == shape,
+        });
+        let ids = ids.strip_prefix('-').filter(|ids| !ids.is_empty())?;
+        if !is_time {
+            return None;
         }
-        let envelope: serde_json::Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if envelope.get("type").and_then(|v| v.as_str()) == Some("session_meta") {
-            return envelope
-                .pointer("/payload/id")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
+        Some(match ids.split_once('_') {
+            Some((thread, segment)) if uuid::Uuid::try_parse(segment).is_ok() => {
+                Self { thread, segment }
+            }
+            _ => Self {
+                thread: ids,
+                segment: ids,
+            },
+        })
+    }
+
+    fn of(path: &'a Path) -> Option<Self> {
+        Self::parse(path.file_stem()?.to_str()?)
+    }
+}
+
+/// Every rollout file in a Codex sessions folder.
+fn rollout_files(dir: &Path, max_depth: usize) -> impl Iterator<Item = PathBuf> + use<> {
+    WalkDir::new(dir)
+        .max_depth(max_depth)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.starts_with("rollout-")
+                    && (name.ends_with(".jsonl") || name.ends_with(".json"))
+            })
+        })
+        .map(walkdir::DirEntry::into_path)
+        .filter(|path| path.is_file())
+}
+
+/// Folder depth of `sessions/YYYY/MM/DD/<rollout>`, with one level to spare.
+const SESSIONS_DEPTH: usize = 5;
+
+/// Find the rollout for a session id: a path relative to the sessions folder,
+/// a rollout file name, or a whole thread id. Part of an id matches nothing.
+///
+/// When several files belong to the thread, the newest one is returned.
+fn find_rollout(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    // An absolute path would replace the sessions folder in `join`, and `..`
+    // would leave it.
+    if session_id.is_empty()
+        || !Path::new(session_id)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+
+    for ext in ["", ".jsonl", ".json"] {
+        let candidate = sessions_dir.join(format!("{session_id}{ext}"));
+        if candidate.is_file() {
+            debug!(path = %candidate.display(), rule = "relative path", "found Codex session");
+            return Some(candidate);
         }
     }
-    None
+
+    let files: Vec<PathBuf> = rollout_files(sessions_dir, SESSIONS_DEPTH).collect();
+    let mut rule = "file name";
+    let mut found: Vec<PathBuf> = files
+        .iter()
+        .filter(|path| {
+            let is = |name: Option<&std::ffi::OsStr>| name.is_some_and(|name| name == session_id);
+            is(path.file_stem())
+                || is(path.file_name())
+                || RolloutName::of(path)
+                    .is_some_and(|name| name.thread.eq_ignore_ascii_case(session_id))
+        })
+        .cloned()
+        .collect();
+    if found.is_empty() {
+        rule = "session_meta";
+        found = files
+            .into_iter()
+            .filter(|path| {
+                session_meta(path)
+                    .as_ref()
+                    .and_then(meta_id)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(session_id))
+            })
+            .collect();
+    }
+
+    let newest = found
+        .iter()
+        .max_by_key(|path| (session_meta(path).as_ref().and_then(meta_time), *path))?
+        .clone();
+    debug!(path = %newest.display(), rule, files = found.len(), "found Codex session");
+
+    let segment = |path| RolloutName::of(path).map(|name| name.segment);
+    let copies = found
+        .iter()
+        .filter(|path| segment(path) == segment(&newest))
+        .count();
+    if copies > 1 {
+        warn!(
+            session_id,
+            copies,
+            path = %newest.display(),
+            "several copies of this Codex session exist; using the newest"
+        );
+    }
+    Some(newest)
+}
+
+/// Every thread in the sessions folder, with the file that holds its current
+/// conversation. Files without a thread id are listed under their file name.
+fn list_threads(sessions_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut threads: HashMap<String, (Option<i64>, PathBuf)> = HashMap::new();
+    let mut unnamed: Vec<(String, PathBuf)> = Vec::new();
+
+    for path in rollout_files(sessions_dir, SESSIONS_DEPTH) {
+        let meta = session_meta(&path);
+        let Some(id) = meta.as_ref().and_then(meta_id) else {
+            if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                unnamed.push((stem.to_string(), path));
+            }
+            continue;
+        };
+        let candidate = (meta.as_ref().and_then(meta_time), path);
+        match threads.entry(id.to_string()) {
+            Entry::Vacant(entry) => {
+                entry.insert(candidate);
+            }
+            Entry::Occupied(mut entry) => {
+                if candidate > *entry.get() {
+                    entry.insert(candidate);
+                }
+            }
+        }
+    }
+
+    threads
+        .into_iter()
+        .map(|(id, (_, path))| (id, path))
+        .chain(unnamed)
+        .collect()
+}
+
+/// The `session_meta` record near the start of a rollout file.
+fn session_meta(path: &Path) -> Option<serde_json::Value> {
+    let file = std::fs::File::open(path).ok()?;
+    find_session_meta(BufReader::new(file).lines().map_while(Result::ok))
+}
+
+fn find_session_meta(lines: impl Iterator<Item = impl AsRef<str>>) -> Option<serde_json::Value> {
+    lines
+        .take(64)
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.as_ref().trim()).ok())
+        .find(|record| record.get("type").and_then(|v| v.as_str()) == Some("session_meta"))
+}
+
+/// The thread id in a `session_meta` record.
+fn meta_id(meta: &serde_json::Value) -> Option<&str> {
+    meta.pointer("/payload/id")?.as_str()
+}
+
+/// When a rollout file was started. The time in the file name does not order
+/// files: it can be local time or UTC.
+fn meta_time(meta: &serde_json::Value) -> Option<i64> {
+    meta.get("timestamp").and_then(parse_timestamp)
+}
+
+/// The segment a rollout continues, and the first ordinal it leaves out.
+fn history_base(meta: &serde_json::Value) -> Option<(String, u64)> {
+    let base = meta.pointer("/payload/history_base")?;
+    // Codex calls the field `thread_id`, but it holds a segment id.
+    let segment = base.get("thread_id")?.as_str()?;
+    let end_ordinal = base.get("end_ordinal_exclusive")?.as_u64()?;
+    Some((segment.to_string(), end_ordinal))
+}
+
+/// An earlier rollout that is part of a conversation, up to `end_ordinal`.
+struct BaseSegment {
+    content: String,
+    end_ordinal: u64,
+}
+
+/// Collect the rollouts that the one at `path` continues, oldest first.
+///
+/// Also returns the id of a segment that could not be read. The conversation
+/// is then missing everything up to that point.
+fn base_segments(path: &Path, meta: &serde_json::Value) -> (Vec<BaseSegment>, Option<String>) {
+    let mut bases: Vec<BaseSegment> = Vec::new();
+    let mut missing = None;
+    let mut next = history_base(meta);
+    if next.is_none() {
+        return (bases, missing);
+    }
+
+    let files = sibling_rollouts(path);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut end = u64::MAX;
+    while let Some((segment, end_ordinal)) = next {
+        let content = files
+            .iter()
+            .filter(|file| {
+                RolloutName::of(file)
+                    .is_some_and(|name| name.segment.eq_ignore_ascii_case(&segment))
+            })
+            .max()
+            .filter(|file| file.as_path() != path && seen.insert(segment.clone()))
+            .and_then(|file| std::fs::read_to_string(file).ok());
+        let Some(content) = content else {
+            missing = Some(segment);
+            break;
+        };
+        // A later segment can branch off before an earlier one did.
+        end = end.min(end_ordinal);
+        debug!(
+            segment,
+            end_ordinal = end,
+            "Codex session continues an earlier rollout"
+        );
+        next = find_session_meta(content.lines())
+            .as_ref()
+            .and_then(history_base);
+        bases.push(BaseSegment {
+            content,
+            end_ordinal: end,
+        });
+    }
+    bases.reverse();
+    (bases, missing)
+}
+
+/// The rollouts that can hold a base of the one at `path`: everything in the
+/// same Codex home, archived threads included, or the files next to it when it
+/// is not in a Codex home.
+fn sibling_rollouts(path: &Path) -> Vec<PathBuf> {
+    const FOLDERS: [&str; 2] = ["sessions", "archived_sessions"];
+    let home = path
+        .ancestors()
+        .skip(1)
+        .take(SESSIONS_DEPTH)
+        .find(|dir| FOLDERS.iter().any(|name| dir.ends_with(name)))
+        .and_then(Path::parent);
+    match (home, path.parent()) {
+        (Some(home), _) => FOLDERS
+            .iter()
+            .flat_map(|name| rollout_files(&home.join(name), SESSIONS_DEPTH))
+            .collect(),
+        (None, Some(dir)) => rollout_files(dir, 1).collect(),
+        (None, None) => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1931,8 +2126,320 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
 
-    use crate::model::{CanonicalMessage, MessageRole, ToolCall, ToolResult};
+    use crate::model::{
+        CanonicalMessage, MessageRole, ToolCall, ToolResult, read_warnings_from_metadata,
+    };
     use crate::providers::Provider;
+
+    const THREAD_A: &str = "4d566b2c-0000-4000-8000-00000000000a";
+    const THREAD_B: &str = "50e976ec-0000-4000-8000-00000000000b";
+    const SEGMENT_1: &str = "01a2516d-0000-7000-8000-000000000001";
+    const SEGMENT_2: &str = "01a25173-0000-7000-8000-000000000002";
+
+    /// A sandboxed Codex home.
+    struct Home(tempfile::TempDir);
+
+    impl Home {
+        fn new() -> Self {
+            Self(tempfile::TempDir::new().expect("tempdir"))
+        }
+
+        fn sessions(&self) -> std::path::PathBuf {
+            self.0.path().join("sessions")
+        }
+
+        /// Write a rollout whose records are user turns with these ordinals.
+        /// `minute` is when Codex started the file.
+        fn rollout(
+            &self,
+            folder: &str,
+            ids: &str,
+            minute: u32,
+            base: Option<(&str, u64)>,
+            turns: std::ops::Range<u64>,
+            label: &str,
+        ) -> std::path::PathBuf {
+            let thread = ids.split('_').next().expect("thread id");
+            let started = format!("2026-12-07T16:{minute:02}:00.000Z");
+            let mut payload =
+                json!({"id": thread, "cwd": format!("/data/{label}"), "timestamp": started});
+            if let Some((segment, end)) = base {
+                payload["history_base"] = json!({
+                    "thread_id": segment, "end_ordinal_exclusive": end, "end_byte_offset": 1
+                });
+            }
+            let mut lines = vec![
+                json!({"type": "session_meta", "timestamp": started, "ordinal": turns.start,
+                       "payload": payload})
+                .to_string(),
+            ];
+            for ordinal in turns {
+                lines.push(
+                    json!({"type": "response_item", "timestamp": started, "ordinal": ordinal,
+                           "payload": {"type": "message", "role": "user", "content": [
+                               {"type": "input_text", "text": format!("{label}-{ordinal}")}]}})
+                    .to_string(),
+                );
+            }
+            // The time in the name runs backwards on purpose: it must not matter.
+            let name = format!("rollout-2026-12-07T10-{:02}-00-{ids}.jsonl", 59 - minute);
+            let dir = self.0.path().join(folder);
+            std::fs::create_dir_all(&dir).expect("create dir");
+            let path = dir.join(name);
+            std::fs::write(&path, lines.join("\n")).expect("write rollout");
+            path
+        }
+    }
+
+    const DAY: &str = "sessions/2026/12/07";
+
+    fn texts(path: &Path) -> Vec<String> {
+        let session = Codex.read_session(path).expect("read");
+        session.messages.into_iter().map(|m| m.content).collect()
+    }
+
+    #[test]
+    fn rollout_name_splits_thread_and_segment() {
+        let parse = super::RolloutName::parse;
+        let time = "rollout-2026-12-07T10-54-24";
+
+        let plain = format!("{time}-{THREAD_A}");
+        let name = parse(&plain).expect("plain name");
+        assert_eq!((name.thread, name.segment), (THREAD_A, THREAD_A));
+
+        let rewound = format!("{time}-{THREAD_A}_{SEGMENT_1}");
+        let name = parse(&rewound).expect("segment name");
+        assert_eq!((name.thread, name.segment), (THREAD_A, SEGMENT_1));
+
+        // Only a UUID after `_` is a segment id.
+        let underscore = format!("{time}-my_session");
+        assert_eq!(parse(&underscore).expect("name").thread, "my_session");
+
+        for other in [
+            "rollout-1",
+            "rollout-",
+            "notes",
+            time,
+            "rollout-2026-12-07T10-54-2é-x",
+        ] {
+            assert_eq!(parse(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn find_rollout_matches_whole_ids_only() {
+        let home = Home::new();
+        let path = home.rollout(DAY, THREAD_A, 1, None, 0..2, "a");
+        let find = |id: &str| super::find_rollout(&home.sessions(), id);
+
+        assert_eq!(find(THREAD_A).as_ref(), Some(&path));
+        assert_eq!(find(&THREAD_A.to_uppercase()).as_ref(), Some(&path));
+
+        let stem = path.file_stem().and_then(|s| s.to_str()).expect("stem");
+        assert_eq!(find(stem).as_ref(), Some(&path));
+        assert_eq!(find(&format!("{stem}.jsonl")).as_ref(), Some(&path));
+        assert_eq!(find(&format!("2026/12/07/{stem}")).as_ref(), Some(&path));
+        assert_eq!(
+            find(&format!("2026/12/07/{stem}.jsonl")).as_ref(),
+            Some(&path)
+        );
+
+        for part in [
+            "",
+            "a",
+            "0a",
+            "00000000000a",
+            &THREAD_A[1..],
+            &THREAD_A[..8],
+        ] {
+            assert_eq!(find(part), None, "part of an id: {part:?}");
+        }
+    }
+
+    #[test]
+    fn find_rollout_stays_in_the_sessions_folder() {
+        let home = Home::new();
+        home.rollout(DAY, THREAD_A, 1, None, 0..2, "a");
+        let outside = home.0.path().join("outside.jsonl");
+        std::fs::write(&outside, "{}").expect("write");
+
+        for id in [
+            outside.to_str().expect("utf-8 path"),
+            "../outside.jsonl",
+            "../outside",
+            "2026/../../outside",
+        ] {
+            assert_eq!(super::find_rollout(&home.sessions(), id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn find_rollout_falls_back_to_session_meta() {
+        let home = Home::new();
+        let named = home.rollout(DAY, THREAD_A, 1, None, 0..2, "a");
+        let renamed = named.with_file_name("rollout-1.jsonl");
+        std::fs::rename(&named, &renamed).expect("rename");
+        assert_eq!(
+            super::find_rollout(&home.sessions(), THREAD_A),
+            Some(renamed)
+        );
+        assert_eq!(super::find_rollout(&home.sessions(), "0a"), None);
+    }
+
+    #[test]
+    fn find_rollout_picks_the_newest_of_several_copies() {
+        let home = Home::new();
+        home.rollout(DAY, THREAD_A, 1, None, 0..2, "old");
+        let newer = home.rollout("sessions/2026/12/08", THREAD_A, 2, None, 0..2, "new");
+        assert_eq!(super::find_rollout(&home.sessions(), THREAD_A), Some(newer));
+    }
+
+    #[test]
+    fn rewound_thread_reads_as_its_live_conversation() {
+        let home = Home::new();
+        let first = home.rollout(DAY, THREAD_A, 1, None, 0..5, "first");
+        let rewound = home.rollout(
+            DAY,
+            &format!("{THREAD_A}_{SEGMENT_1}"),
+            2,
+            Some((THREAD_A, 3)),
+            3..5,
+            "second",
+        );
+
+        assert_eq!(
+            super::find_rollout(&home.sessions(), THREAD_A).as_ref(),
+            Some(&rewound)
+        );
+        assert_eq!(
+            super::list_threads(&home.sessions()),
+            vec![(THREAD_A.to_string(), rewound.clone())]
+        );
+        assert_eq!(
+            texts(&rewound),
+            ["first-0", "first-1", "first-2", "second-3", "second-4"]
+        );
+
+        let session = Codex.read_session(&rewound).expect("read");
+        assert_eq!(session.session_id, THREAD_A);
+        assert_eq!(
+            session.workspace.as_deref(),
+            Some(Path::new("/data/second"))
+        );
+        assert!(read_warnings_from_metadata(&session.metadata).is_empty());
+
+        // Naming the first file still reads that file.
+        assert_eq!(texts(&first).len(), 5);
+    }
+
+    #[test]
+    fn thread_rewound_twice_follows_both_bases() {
+        let home = Home::new();
+        home.rollout(DAY, THREAD_A, 1, None, 0..5, "first");
+        home.rollout(
+            DAY,
+            &format!("{THREAD_A}_{SEGMENT_1}"),
+            2,
+            Some((THREAD_A, 2)),
+            2..6,
+            "second",
+        );
+        let last = home.rollout(
+            DAY,
+            &format!("{THREAD_A}_{SEGMENT_2}"),
+            3,
+            Some((SEGMENT_1, 4)),
+            4..5,
+            "third",
+        );
+        assert_eq!(
+            super::find_rollout(&home.sessions(), THREAD_A).as_ref(),
+            Some(&last)
+        );
+        assert_eq!(
+            texts(&last),
+            ["first-0", "first-1", "second-2", "second-3", "third-4"]
+        );
+    }
+
+    #[test]
+    fn rewind_past_an_earlier_rewind_drops_the_middle() {
+        let home = Home::new();
+        home.rollout(DAY, THREAD_A, 1, None, 0..5, "first");
+        home.rollout(
+            DAY,
+            &format!("{THREAD_A}_{SEGMENT_1}"),
+            2,
+            Some((THREAD_A, 3)),
+            3..6,
+            "second",
+        );
+        let last = home.rollout(
+            DAY,
+            &format!("{THREAD_A}_{SEGMENT_2}"),
+            3,
+            Some((SEGMENT_1, 1)),
+            1..2,
+            "third",
+        );
+        assert_eq!(texts(&last), ["first-0", "third-1"]);
+    }
+
+    #[test]
+    fn fork_reads_the_other_thread_but_keeps_its_own_id_and_folder() {
+        let home = Home::new();
+        // The original can be archived after the fork.
+        home.rollout("archived_sessions", THREAD_A, 1, None, 0..4, "original");
+        let fork = home.rollout(
+            DAY,
+            &format!("{THREAD_B}_{SEGMENT_1}"),
+            2,
+            Some((THREAD_A, 2)),
+            2..3,
+            "fork",
+        );
+        assert_eq!(texts(&fork), ["original-0", "original-1", "fork-2"]);
+
+        let session = Codex.read_session(&fork).expect("read");
+        assert_eq!(session.session_id, THREAD_B);
+        assert_eq!(session.workspace.as_deref(), Some(Path::new("/data/fork")));
+        assert_eq!(super::find_rollout(&home.sessions(), THREAD_A), None);
+    }
+
+    #[test]
+    fn missing_base_warns_and_reads_the_rest() {
+        let home = Home::new();
+        let path = home.rollout(
+            DAY,
+            &format!("{THREAD_A}_{SEGMENT_1}"),
+            2,
+            Some((THREAD_A, 3)),
+            3..5,
+            "second",
+        );
+        assert_eq!(texts(&path), ["second-3", "second-4"]);
+        let session = Codex.read_session(&path).expect("read");
+        let warnings = read_warnings_from_metadata(&session.metadata);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(THREAD_A), "{warnings:?}");
+    }
+
+    #[test]
+    fn base_cycle_ends_with_a_warning() {
+        let home = Home::new();
+        home.rollout(DAY, THREAD_A, 1, Some((SEGMENT_1, 9)), 0..2, "first");
+        let path = home.rollout(
+            DAY,
+            &format!("{THREAD_A}_{SEGMENT_1}"),
+            2,
+            Some((THREAD_A, 2)),
+            2..3,
+            "second",
+        );
+        assert_eq!(texts(&path), ["first-0", "first-1", "second-2"]);
+        let session = Codex.read_session(&path).expect("read");
+        assert_eq!(read_warnings_from_metadata(&session.metadata).len(), 1);
+    }
 
     #[test]
     fn rollout_path_includes_date_hierarchy_and_uuid_suffix() {

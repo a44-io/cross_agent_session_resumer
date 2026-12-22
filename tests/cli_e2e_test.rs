@@ -2032,6 +2032,148 @@ fn cli_same_provider_enrich_force_leaves_the_source_session_alone() {
 }
 
 // ---------------------------------------------------------------------------
+// Codex lookup: whole ids only, and rewound threads
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_part_of_a_codex_id_is_not_a_session() {
+    let tmp = TempDir::new().unwrap();
+    let source_id = setup_codex_fixture(&tmp, "codex_modern", "jsonl");
+    let suffix = &source_id[source_id.len() - 2..];
+    let file = tmp.path().join(format!(
+        "codex/sessions/2026/01/01/rollout-2026-01-01T00-00-00-{source_id}.jsonl"
+    ));
+    let absolute = file.to_str().expect("utf-8 path");
+
+    for id in [suffix, absolute, "../sessions"] {
+        for args in [
+            vec!["info", id],
+            vec!["info", id, "--source", "cod"],
+            vec!["resume", "cc", id, "--dry-run"],
+        ] {
+            casr_cmd(&tmp)
+                .arg("--json")
+                .args(&args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("SessionNotFound"));
+        }
+    }
+
+    let info = casr_json(&tmp, &["info", &source_id]);
+    assert_eq!(info["source_path"].as_str(), Some(absolute));
+    // A file is named with --source.
+    let info = casr_json(&tmp, &["info", &source_id, "--source", absolute]);
+    assert_eq!(info["session_id"].as_str(), Some(source_id.as_str()));
+}
+
+const REWOUND_THREAD: &str = "4d566b2c-0000-4000-8000-00000000000a";
+
+/// A Codex thread that was rewound to its second prompt: the first file with
+/// the abandoned turn, and the segment that continues it.
+fn setup_rewound_codex_thread(tmp: &TempDir) -> (PathBuf, PathBuf) {
+    let message = |ordinal: u64, role: &str, text: &str| {
+        let kind = if role == "user" {
+            "input_text"
+        } else {
+            "output_text"
+        };
+        serde_json::json!({
+            "timestamp": format!("2026-01-01T00:{ordinal:02}:00.000Z"),
+            "type": "response_item", "ordinal": ordinal,
+            "payload": {"type": "message", "role": role,
+                        "content": [{"type": kind, "text": text}]},
+        })
+        .to_string()
+    };
+    let meta = |ordinal: u64, base: serde_json::Value| {
+        serde_json::json!({
+            "timestamp": format!("2026-01-01T00:{ordinal:02}:30.000Z"),
+            "type": "session_meta", "ordinal": ordinal,
+            "payload": {"id": REWOUND_THREAD, "cwd": "/data/projects/webapp",
+                        "history_base": base},
+        })
+        .to_string()
+    };
+
+    let dir = tmp.path().join("codex/sessions/2026/01/01");
+    fs::create_dir_all(&dir).expect("create sessions dir");
+    let first = dir.join(format!(
+        "rollout-2026-01-01T09-00-00-{REWOUND_THREAD}.jsonl"
+    ));
+    let segment = dir.join(format!(
+        "rollout-2026-01-01T03-05-00-{REWOUND_THREAD}_01a2516d-0000-7000-8000-000000000001.jsonl"
+    ));
+    fs::write(
+        &first,
+        [
+            meta(0, serde_json::Value::Null),
+            message(1, "user", "kept question"),
+            message(2, "assistant", "kept answer"),
+            message(3, "user", "abandoned question"),
+            message(4, "assistant", "abandoned answer"),
+        ]
+        .join("\n"),
+    )
+    .expect("write first file");
+    fs::write(
+        &segment,
+        [
+            meta(
+                3,
+                serde_json::json!({"thread_id": REWOUND_THREAD, "end_ordinal_exclusive": 3}),
+            ),
+            message(4, "user", "new question"),
+            message(5, "assistant", "new answer"),
+        ]
+        .join("\n"),
+    )
+    .expect("write segment");
+    (first, segment)
+}
+
+#[test]
+fn cli_rewound_codex_thread_converts_as_the_live_conversation() {
+    let tmp = TempDir::new().unwrap();
+    let (_, segment) = setup_rewound_codex_thread(&tmp);
+
+    let info = casr_json(&tmp, &["info", REWOUND_THREAD]);
+    assert_eq!(info["messages"], 4);
+    assert_eq!(info["source_path"].as_str(), segment.to_str());
+
+    let list = casr_json(&tmp, &["list", "--all", "--provider", "codex"]);
+    assert_eq!(list["items"].as_array().map(Vec::len), Some(1), "{list}");
+
+    let resumed = casr_json(&tmp, &["resume", "cc", REWOUND_THREAD]);
+    let written = fs::read_to_string(resumed["written_paths"][0].as_str().expect("written path"))
+        .expect("read Claude Code session");
+    let positions: Vec<usize> = ["kept question", "kept answer", "new question", "new answer"]
+        .iter()
+        .map(|text| {
+            written
+                .find(text)
+                .unwrap_or_else(|| panic!("{text} missing"))
+        })
+        .collect();
+    assert!(positions.is_sorted(), "turns out of order: {positions:?}");
+    assert!(!written.contains("abandoned"), "abandoned turns converted");
+}
+
+#[test]
+fn cli_codex_thread_without_its_first_file_warns() {
+    let tmp = TempDir::new().unwrap();
+    let (first, _) = setup_rewound_codex_thread(&tmp);
+    fs::remove_file(first).expect("remove first file");
+
+    let resumed = casr_json(&tmp, &["resume", "cc", REWOUND_THREAD]);
+    let warnings = resumed["warnings"].to_string();
+    assert!(
+        warnings.contains("start of this Codex session is missing"),
+        "{warnings}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Completions command
 // ---------------------------------------------------------------------------
 
