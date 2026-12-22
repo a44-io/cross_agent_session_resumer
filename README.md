@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, and change 10 about where Claude Code keeps its sessions.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, and change 11 about message order in ChatGPT and OpenCode.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -148,6 +148,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 8 | **Session IDs, other writers** | ClawdBot, Vibe, Factory, OpenClaw, OpenCode and Pi-Agent sessions kept the source session's ID. Converting a session again failed with `SessionConflict`, the source ID then matched several providers, and `--enrich --force` within one provider replaced the source session. | Every writer mints a new ID, and the pipeline rejects a writer that returns the source's. |
 | 9 | **Codex reader, rewinds and lookup** | Codex continues a rewound thread in a second rollout file. casr read only the first one, so it converted the abandoned turns and none of the new ones. Any ending of an ID also matched, so `casr resume cc 41` converted some session whose ID ends in `41`. | casr takes the thread's newest file and reads the earlier files it continues, up to where each one was left. Rollouts that Codex has compressed (`.jsonl.zst`), which casr used to skip, are read too. Only whole IDs match. Details in [Reading Codex sessions](#reading-codex-sessions). |
 | 10 | **Claude Code, several accounts** | casr looked only in `CLAUDE_HOME` or `~/.claude` and ignored `CLAUDE_CONFIG_DIR`, the variable Claude Code itself reads. Sessions of a second account weren't found, and conversions into Claude Code landed in the first account. | Without `CLAUDE_HOME`, casr reads and writes in `CLAUDE_CONFIG_DIR`. |
+| 11 | **ChatGPT and OpenCode, message order** | Messages without a time, or with the same one, were read back in random order. Cline and Aider record no times, so converting their sessions to ChatGPT or OpenCode usually failed verification. | ChatGPT messages follow the links between them, and OpenCode messages keep the order they were written in. |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -1143,7 +1144,7 @@ See [How Sessions Are Written for Codex](#how-sessions-are-written-for-codex).
 
 ### Others
 
-The remaining formats are Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`, and numeric IDs), OpenCode (see [Provider notes](#provider-notes)), ChatGPT (`mapping` tree JSON, unencrypted v1 only), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (flexible field names), Factory (`session_start` header plus `message` entries), OpenClaw and Pi-Agent (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Factory and OpenClaw files written by casr name the session they came from in the header (`casr_source_provider`, `casr_source_session_id`). Each provider file in `src/providers/` opens with a description of its format.
+The remaining formats are Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`, and numeric IDs), OpenCode (see [Provider notes](#provider-notes)), ChatGPT (`mapping` tree JSON, unencrypted v1 only; casr reads the branch that ends in `current_node`, so replies to a prompt you later edited are left out), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (flexible field names), Factory (`session_start` header plus `message` entries), OpenClaw and Pi-Agent (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Factory and OpenClaw files written by casr name the session they came from in the header (`casr_source_provider`, `casr_source_session_id`). Each provider file in `src/providers/` opens with a description of its format.
 
 ---
 

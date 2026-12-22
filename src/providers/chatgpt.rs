@@ -22,6 +22,7 @@
 //!
 //! Reader logic ported from `coding_agent_session_search/src/connectors/chatgpt.rs`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -243,32 +244,16 @@ impl Provider for ChatGpt {
 
         // Primary format: tree-based "mapping" structure.
         if let Some(mapping) = root.get("mapping").and_then(|v| v.as_object()) {
-            let mut msg_nodes: Vec<(&str, &serde_json::Value)> = Vec::new();
-
-            for (node_id, node) in mapping {
-                if let Some(msg) = node.get("message")
-                    && msg.is_object()
-                {
-                    msg_nodes.push((node_id.as_str(), msg));
-                }
-            }
-
-            // Sort by create_time for deterministic ordering.
-            msg_nodes.sort_by(|a, b| {
-                let ts_a = a.1.get("create_time").and_then(|v| v.as_f64());
-                let ts_b = b.1.get("create_time").and_then(|v| v.as_f64());
-                match (ts_a, ts_b) {
-                    (Some(a_ts), Some(b_ts)) => a_ts
-                        .partial_cmp(&b_ts)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.0.cmp(b.0)),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => a.0.cmp(b.0),
-                }
+            let current_node = root.get("current_node").and_then(|v| v.as_str());
+            let nodes = live_branch(mapping, current_node).unwrap_or_else(|| {
+                debug!(
+                    nodes = mapping.len(),
+                    "ChatGPT nodes are not linked into one tree; ordering them by time"
+                );
+                nodes_by_time(mapping)
             });
 
-            for (_node_id, msg) in msg_nodes {
+            for msg in nodes.into_iter().filter_map(node_message) {
                 let role_str = msg
                     .get("author")
                     .and_then(|a| a.get("role"))
@@ -445,11 +430,16 @@ impl Provider for ChatGpt {
             .map(|ms| ms as f64 / 1000.0)
             .unwrap_or(now_secs);
 
+        // A chain of nodes, linked both ways as in ChatGPT's own files. The
+        // links carry the order: messages can lack a time or share one.
         let mut mapping = serde_json::Map::new();
-        let mut prev_node_id: Option<String> = None;
+        let node_ids: Vec<String> = session
+            .messages
+            .iter()
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
 
-        for msg in &session.messages {
-            let node_id = uuid::Uuid::new_v4().to_string();
+        for (position, (msg, node_id)) in session.messages.iter().zip(&node_ids).enumerate() {
             let chatgpt_role = match msg.role {
                 MessageRole::User => "user",
                 MessageRole::Assistant => "assistant",
@@ -479,17 +469,17 @@ impl Provider for ChatGpt {
                 }
             }
 
-            let mut node = serde_json::json!({
-                "message": message_obj,
-            });
-
-            node["parent"] = prev_node_id
-                .as_ref()
-                .map(|id| serde_json::Value::String(id.clone()))
-                .unwrap_or(serde_json::Value::Null);
-
-            mapping.insert(node_id.clone(), node);
-            prev_node_id = Some(node_id);
+            let parent = position.checked_sub(1).map(|previous| &node_ids[previous]);
+            let children: Vec<&String> = node_ids.get(position + 1).into_iter().collect();
+            mapping.insert(
+                node_id.clone(),
+                serde_json::json!({
+                    "id": node_id,
+                    "message": message_obj,
+                    "parent": parent,
+                    "children": children,
+                }),
+            );
         }
 
         let root = serde_json::json!({
@@ -497,6 +487,7 @@ impl Provider for ChatGpt {
             "title": session.title.as_deref().unwrap_or("Imported conversation"),
             "create_time": create_time,
             "update_time": update_time,
+            "current_node": node_ids.last(),
             "mapping": mapping,
         });
 
@@ -527,11 +518,147 @@ impl Provider for ChatGpt {
 }
 
 // ---------------------------------------------------------------------------
+// The `mapping` tree
+//
+// Every node names its `parent`. Editing a prompt or regenerating a reply adds
+// a sibling, so a conversation can have several branches; `current_node` is
+// the end of the one ChatGPT shows.
+// ---------------------------------------------------------------------------
+
+type Mapping = serde_json::Map<String, serde_json::Value>;
+
+fn node_message(node: &serde_json::Value) -> Option<&serde_json::Value> {
+    node.get("message").filter(|message| message.is_object())
+}
+
+fn node_time(node: &serde_json::Value) -> Option<f64> {
+    node_message(node)?.get("create_time")?.as_f64()
+}
+
+/// The nodes of the branch ChatGPT shows, oldest first. Without a usable
+/// `current_node`, the branch that ends in the newest message.
+///
+/// `None` if the nodes don't form a single tree.
+fn live_branch<'a>(
+    mapping: &'a Mapping,
+    current_node: Option<&'a str>,
+) -> Option<Vec<&'a serde_json::Value>> {
+    let parent = |node: &'a serde_json::Value| {
+        node.get("parent")
+            .and_then(|id| id.as_str())
+            .filter(|id| mapping.contains_key(*id))
+    };
+    let roots = mapping.values().filter(|node| parent(node).is_none());
+    if roots.count() != 1 {
+        return None;
+    }
+
+    let mut next = current_node
+        .filter(|id| mapping.contains_key(*id))
+        .or_else(|| {
+            let parents: HashSet<&str> = mapping.values().filter_map(parent).collect();
+            mapping
+                .iter()
+                .filter(|(id, _)| !parents.contains(id.as_str()))
+                .max_by(|(a_id, a), (b_id, b)| {
+                    let time = |node| node_time(node).unwrap_or(f64::NEG_INFINITY);
+                    time(a).total_cmp(&time(b)).then_with(|| a_id.cmp(b_id))
+                })
+                .map(|(id, _)| id.as_str())
+        });
+    let mut branch = Vec::new();
+    while let Some(id) = next {
+        if branch.len() == mapping.len() {
+            return None; // The links run in a circle.
+        }
+        let node = &mapping[id];
+        branch.push(node);
+        next = parent(node);
+    }
+    branch.reverse();
+    Some(branch)
+}
+
+/// All nodes by message time, then by id. For files without usable links.
+fn nodes_by_time(mapping: &Mapping) -> Vec<&serde_json::Value> {
+    let mut nodes: Vec<(&String, &serde_json::Value)> = mapping.iter().collect();
+    nodes.sort_by(|(a_id, a), (b_id, b)| {
+        let time = |node| node_time(node).unwrap_or(f64::INFINITY);
+        time(a).total_cmp(&time(b)).then_with(|| a_id.cmp(b_id))
+    });
+    nodes.into_iter().map(|(_, node)| node).collect()
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
+    /// Contents in reading order for a tree of `(id, parent, time)` nodes.
+    fn read_tree(
+        nodes: &[(&str, Option<&str>, Option<f64>)],
+        current_node: Option<&str>,
+    ) -> Vec<String> {
+        let mapping: serde_json::Map<String, serde_json::Value> = nodes
+            .iter()
+            .map(|(id, parent, time)| {
+                let node = json!({"parent": parent, "message": {
+                    "author": {"role": "user"}, "content": {"parts": [id]}, "create_time": time}});
+                ((*id).to_string(), node)
+            })
+            .collect();
+        let root = json!({"id": "c", "mapping": mapping, "current_node": current_node});
+        let session = read_chatgpt_json(&root.to_string());
+        session.messages.into_iter().map(|m| m.content).collect()
+    }
+
+    #[test]
+    fn links_order_messages_without_a_time() {
+        let nodes = [
+            ("z", None, None),
+            ("m", Some("z"), None),
+            ("a", Some("m"), None),
+        ];
+        assert_eq!(read_tree(&nodes, Some("a")), ["z", "m", "a"]);
+        assert_eq!(read_tree(&nodes, None), ["z", "m", "a"]);
+    }
+
+    #[test]
+    fn edited_prompt_reads_as_the_live_branch() {
+        // q was asked, answered, and then edited to q2.
+        let nodes = [
+            ("start", None, Some(1.0)),
+            ("q", Some("start"), Some(2.0)),
+            ("a", Some("q"), Some(3.0)),
+            ("q2", Some("start"), Some(4.0)),
+            ("a2", Some("q2"), Some(5.0)),
+        ];
+        assert_eq!(read_tree(&nodes, Some("a2")), ["start", "q2", "a2"]);
+        // The user can switch back to the older branch.
+        assert_eq!(read_tree(&nodes, Some("a")), ["start", "q", "a"]);
+        // Without a usable current node: the newest branch.
+        assert_eq!(read_tree(&nodes, None), ["start", "q2", "a2"]);
+        assert_eq!(read_tree(&nodes, Some("gone")), ["start", "q2", "a2"]);
+    }
+
+    #[test]
+    fn unusable_links_fall_back_to_time() {
+        let broken = [
+            ("b", Some("gone"), Some(2.0)),
+            ("a", None, Some(3.0)),
+            ("c", None, Some(1.0)),
+        ];
+        assert_eq!(read_tree(&broken, Some("a")), ["c", "b", "a"]);
+
+        let circle = [
+            ("root", None, Some(1.0)),
+            ("a", Some("b"), Some(2.0)),
+            ("b", Some("a"), Some(3.0)),
+        ];
+        assert_eq!(read_tree(&circle, Some("b")), ["root", "a", "b"]);
+    }
+
     use super::ChatGpt;
     use serde_json::json;
     use std::io::Write as _;

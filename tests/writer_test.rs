@@ -211,6 +211,67 @@ fn every_writer_mints_a_fresh_id() {
     }
 }
 
+/// Many sources record no time per message (Cline, Aider), one time for
+/// several, or times that jump back. The order must survive all of them.
+#[test]
+fn every_writer_keeps_the_message_order() {
+    let _lock = CC_ENV.lock().unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _env = sandbox_all_providers(tmp.path());
+    const START: i64 = 1_700_000_000_000;
+
+    type Time = fn(i64) -> Option<i64>;
+    let shapes: [(&str, Time); 4] = [
+        ("no times", |_| None),
+        ("equal times", |_| Some(START)),
+        ("every other time missing", |i| {
+            (i % 2 == 0).then_some(START + i * 1000)
+        }),
+        ("times running backwards", |i| Some(START - i * 1000)),
+    ];
+
+    let registry = casr::discovery::ProviderRegistry::default_registry();
+    let mut problems = Vec::new();
+    for provider in registry.all_providers() {
+        let slug = provider.slug();
+        if slug == "antigravity" {
+            continue; // read only
+        }
+        for (shape, time) in shapes {
+            // Long enough that a random order can't pass by luck.
+            let mut session = simple_session();
+            session.messages = (0..20)
+                .map(|i: i64| {
+                    let idx = usize::try_from(i).unwrap();
+                    let role = if i % 2 == 0 {
+                        MessageRole::User
+                    } else {
+                        MessageRole::Assistant
+                    };
+                    let mut msg = simple_msg(idx, role, &format!("message {i}"), 0);
+                    msg.timestamp = time(i);
+                    msg
+                })
+                .collect();
+
+            let written = provider
+                .write_session(&session, &WriteOptions { force: false })
+                .unwrap_or_else(|e| panic!("{slug}, {shape}: write failed: {e:#}"));
+            let readback = provider
+                .read_session(&written.paths[0])
+                .unwrap_or_else(|e| panic!("{slug}, {shape}: read back failed: {e:#}"));
+            let texts = |session: &CanonicalSession| -> Vec<String> {
+                let text = |m: &CanonicalMessage| m.content.trim().to_string();
+                session.messages.iter().map(text).collect()
+            };
+            if texts(&readback) != texts(&session) {
+                problems.push(format!("{slug}, {shape}: {:?}", texts(&readback)));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 #[test]
 fn file_writers_name_sessions_by_uuid_and_record_the_source() {
     let _lock = CC_ENV.lock().unwrap();

@@ -1045,7 +1045,7 @@ CREATE INDEX IF NOT EXISTS idx_files_session_id ON files (session_id);
                 "SELECT id, role, parts, model, created_at, updated_at, finished_at
                  FROM messages
                  WHERE session_id = ?1
-                 ORDER BY created_at ASC, id ASC",
+                 ORDER BY created_at ASC, rowid ASC",
             )
             .context("failed to prepare message query")?;
 
@@ -1301,12 +1301,20 @@ impl Provider for OpenCode {
         .context("failed to insert OpenCode session")?;
 
         let default_model = session.model_name.clone();
+        // OpenCode orders messages by `created_at`, so it must never go
+        // backwards. Equal times keep the order of insertion.
+        let mut previous: Option<i64> = None;
         for msg in &session.messages {
             let message_id = uuid::Uuid::new_v4().to_string();
             let parts = build_parts(msg);
             let parts_json =
                 serde_json::to_string(&parts).context("failed to serialize OpenCode parts")?;
-            let timestamp = msg.timestamp.unwrap_or(created_at);
+            let timestamp = msg
+                .timestamp
+                .or(previous)
+                .unwrap_or(created_at)
+                .max(previous.unwrap_or(i64::MIN));
+            previous = Some(timestamp);
             let model = msg.author.clone().or_else(|| default_model.clone());
 
             tx.execute(
