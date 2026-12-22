@@ -555,9 +555,13 @@ assert_stdout_contains "list shows no sessions" "No sessions found"
 log "TEST: List with CC session"
 reset_env
 cc_sid=$(setup_cc_fixture "cc_simple")
-run_casr "list cc" list
+run_casr "list cc" list --all
 assert_exit_ok "casr list with CC session succeeds"
 assert_stdout_contains "list shows CC session" "$cc_sid"
+# The fixture belongs to another folder, so a plain list leaves it out.
+run_casr "list cc here" list
+assert_exit_ok "casr list in another folder succeeds"
+assert_stdout_contains "list is limited to the current folder" "No sessions found"
 
 log "TEST: List --json"
 run_casr "list json" --json list
@@ -566,9 +570,17 @@ assert_valid_json "list JSON is valid"
 
 log "TEST: List --limit"
 setup_cc_fixture "cc_malformed" > /dev/null
-run_casr "list limit" --json list --limit 1
+run_casr "list both" --json list --all
+assert_exit_ok "casr list --all succeeds"
+local_count=$(echo "$LAST_STDOUT" | jq '.items | length')
+if [[ "$local_count" -eq 2 ]]; then
+    pass "list without a limit returns both sessions"
+else
+    fail "list without a limit returns both sessions" "2" "$local_count"
+fi
+run_casr "list limit" --json list --all --limit 1
 assert_exit_ok "casr list --limit 1 succeeds"
-local_count=$(echo "$LAST_STDOUT" | jq 'length')
+local_count=$(echo "$LAST_STDOUT" | jq '.items | length')
 if [[ "$local_count" -eq 1 ]]; then
     pass "list --limit 1 returns 1 session"
 else
