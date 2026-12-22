@@ -1,0 +1,16 @@
+{
+  "fixture_id": "agy_empty",
+  "provider_slug": "antigravity",
+  "session_id": "7a910000-0000-4000-8000-000000000003",
+  "workspace": null,
+  "title": null,
+  "message_count": 0,
+  "roles": [],
+  "started_at_present": false,
+  "ended_at_present": false,
+  "model_name": "Gemini 3.1 Pro (High)",
+  "has_tool_calls": false,
+  "has_tool_results": false,
+  "known_lossy_fields": ["workspace"],
+  "notes": "What the reader does today. The conversation can be read by its id; list shows it too (bd-1owy)."
+}

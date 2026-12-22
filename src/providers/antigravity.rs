@@ -66,6 +66,79 @@ use crate::providers::{Provider, WriteOptions, WrittenSession};
 /// (`AGY_REQUIRED_MODEL`). Every `agy` invocation casr emits MUST pin this.
 pub const AGY_REQUIRED_MODEL: &str = "Gemini 3.1 Pro (High)";
 
+/// Numbers in agy's conversation databases, whose blobs are protobuf messages
+/// without a published schema. The names come from the descriptors in the agy
+/// 1.5.30 binary, the numbers were checked against real conversations.
+///
+/// This is the only place that lists them. The generator of the test fixture
+/// (`tests/antigravity_fixture_test.rs`) uses it too.
+pub mod schema {
+    /// `CortexTrajectoryMetadata`: `trajectory_metadata_blob.data` where `id`
+    /// is `main`.
+    pub mod metadata {
+        /// Repeated message. The first is the folder of the conversation.
+        pub const WORKSPACES: u32 = 1;
+        /// In a workspace: `file://` URI of the folder.
+        pub const WORKSPACE_FOLDER_URI: u32 = 1;
+        /// In a workspace: `file://` URI of the git root, if there is one.
+        pub const WORKSPACE_GIT_ROOT_URI: u32 = 2;
+        /// In a workspace: `{1: "owner/name", 2: remote URL}`.
+        pub const WORKSPACE_REPOSITORY: u32 = 3;
+        /// `google.protobuf.Timestamp`.
+        pub const CREATED_AT: u32 = 2;
+        /// Only set for subagents.
+        pub const PARENT_CONVERSATION_ID: u32 = 5;
+        pub const ROOT_CONVERSATION_ID: u32 = 6;
+        /// Repeated string: every folder, `--add-dir` ones included.
+        pub const WORKSPACE_URIS: u32 = 7;
+        /// Message, only set for subagents.
+        pub const SUBAGENT_SPEC: u32 = 8;
+        pub const NESTING_DEPTH: u32 = 17;
+        pub const PROJECT_ID: u32 = 18;
+    }
+
+    /// `steps.step_type`, with the `type` the transcript has for it.
+    pub mod step_type {
+        pub const USER_INPUT: i64 = 14;
+        pub const PLANNER_RESPONSE: i64 = 15;
+        pub const ERROR_MESSAGE: i64 = 17;
+        pub const CHECKPOINT: i64 = 23;
+        pub const SYSTEM_MESSAGE: i64 = 101;
+        /// A tool result.
+        pub const GENERIC: i64 = 132;
+    }
+
+    /// `steps.status`.
+    pub mod step_status {
+        pub const DONE: i64 = 3;
+        /// The transcript still says `DONE`, but a tool result has lost its
+        /// output: only `TOOL_OUTPUT_COPY` may be left, or nothing.
+        pub const CLEARED: i64 = 5;
+        pub const CANCELED: i64 = 6;
+        pub const ERROR: i64 = 7;
+    }
+
+    /// `steps.step_payload`.
+    pub mod payload {
+        /// Same as `steps.step_type`.
+        pub const STEP_TYPE: u32 = 1;
+        /// Same as `steps.status`.
+        pub const STATUS: u32 = 4;
+        /// Same as `steps.metadata`; its field 1 is the creation time.
+        pub const METADATA: u32 = 5;
+
+        /// Full text of a reply.
+        pub const REPLY: [u32; 2] = [20, 1];
+        /// A second copy of [`REPLY`].
+        pub const REPLY_COPY: [u32; 2] = [20, 8];
+        pub const THINKING: [u32; 2] = [20, 3];
+        /// Full output of a tool.
+        pub const TOOL_OUTPUT: [u32; 3] = [140, 2, 1];
+        /// Where some tools keep a second copy of [`TOOL_OUTPUT`].
+        pub const TOOL_OUTPUT_COPY: [u32; 6] = [140, 2, 3, 10, 3, 4];
+    }
+}
+
 /// Antigravity CLI provider implementation.
 pub struct Antigravity;
 

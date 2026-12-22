@@ -1243,6 +1243,7 @@ The integration suites live in `tests/`.
 | `malformed_input_test.rs`, `corrupted_sqlite_test.rs` | Bad input and broken databases |
 | `fixtures_test.rs`, `cass_parity_test.rs` | The fixture corpus and parity with CASS readers |
 | `grok_test.rs`, `kiro_test.rs`, `opencode_v2_test.rs` | Provider-specific integration |
+| `antigravity_fixture_test.rs` | The generator of the Antigravity fixtures, and that the committed files match it |
 | `scalability_test.rs` | Large-session performance |
 | `trace_event_test.rs`, `verbose_trace_test.rs`, `pipeline_trace_test.rs` | Logging output |
 

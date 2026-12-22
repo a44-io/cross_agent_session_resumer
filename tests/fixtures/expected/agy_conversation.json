@@ -1,0 +1,16 @@
+{
+  "fixture_id": "agy_conversation",
+  "provider_slug": "antigravity",
+  "session_id": "7a910000-0000-4000-8000-000000000001",
+  "workspace": null,
+  "title": "Compare both config files, then run the checks.",
+  "message_count": 17,
+  "roles": ["User", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "Assistant", "System", "System", "System", "Assistant", "User", "Assistant"],
+  "started_at_present": true,
+  "ended_at_present": true,
+  "model_name": "Gemini 3.1 Pro (High)",
+  "has_tool_calls": true,
+  "has_tool_results": false,
+  "known_lossy_fields": ["workspace", "tool_results", "tool_calls.id", "content"],
+  "notes": "What the reader does today, not what it should do. It ignores the database, so the workspace is missing (bd-qaxi) and cut texts stay cut (bd-tqzk). Tool results are read as assistant messages (bd-w5ky)."
+}

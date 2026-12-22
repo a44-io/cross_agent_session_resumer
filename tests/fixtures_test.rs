@@ -458,14 +458,32 @@ fn fixture_grok_tools_real() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn fixture_agy_simple() {
+fn fixture_agy_generated_conversations() {
+    for (fixture_id, uuid) in [
+        ("agy_conversation", "7a910000-0000-4000-8000-000000000001"),
+        ("agy_subagent", "7a910000-0000-4000-8000-000000000002"),
+        ("agy_empty", "7a910000-0000-4000-8000-000000000003"),
+    ] {
+        let path = fixtures_dir().join(format!(
+            "antigravity/antigravity-cli/conversations/{uuid}.db"
+        ));
+        let session = Antigravity
+            .read_session(&path)
+            .unwrap_or_else(|e| panic!("{fixture_id} should parse: {e:#}"));
+        assert_session_matches(&session, &load_expected(fixture_id), fixture_id);
+    }
+}
+
+/// The database is a stub that SQLite can't open. The transcript is enough.
+#[test]
+fn fixture_agy_stub_db() {
     let path = fixtures_dir()
         .join("antigravity/antigravity-cli/conversations/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.db");
     let session = Antigravity
         .read_session(&path)
-        .expect("agy_simple should parse");
-    let expected = load_expected("agy_simple");
-    assert_session_matches(&session, &expected, "agy_simple");
+        .expect("agy_stub_db should parse");
+    let expected = load_expected("agy_stub_db");
+    assert_session_matches(&session, &expected, "agy_stub_db");
 
     // Extra: the resume command must pin the mandated model and use --conversation.
     let resume = Antigravity.resume_command(&session.session_id);
@@ -480,7 +498,7 @@ fn fixture_agy_simple() {
             .messages
             .iter()
             .any(|m| m.tool_calls.iter().any(|tc| tc.name == "view_file")),
-        "agy_simple should surface the view_file tool call"
+        "agy_stub_db should surface the view_file tool call"
     );
 }
 
