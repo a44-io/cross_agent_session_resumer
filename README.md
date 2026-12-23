@@ -1342,7 +1342,7 @@ cross_agent_session_resumer/
 │           opencode.rs (and opencode/import.rs),
 │           pi_agent.rs, vibe.rs (and vibe/unified.rs)
 ├── tests/                  integration suites and fixtures (tests/fixtures/<provider>/)
-├── scripts/                e2e_test.sh, real_e2e_test.sh, real_provider_smoke.sh
+├── scripts/                e2e_test.sh, real_e2e_test.sh, sandboxed_cli_smoke.sh, real_provider_smoke.sh
 └── docs/                   CASS porting notes and independence policy
 ```
 
@@ -1389,15 +1389,18 @@ The integration suites live in `tests/`.
 
 None of them runs an installed `opencode`. A stand-in from `tests/fake_opencode/` comes first on `PATH`.
 
-There are also three shell harnesses.
+There are also four shell harnesses.
 
 ```bash
 bash scripts/e2e_test.sh            # full matrix, error cases and JSON output, in temp homes
 bash scripts/real_e2e_test.sh       # copies your real sessions into sandboxes and converts them
+bash scripts/sandboxed_cli_smoke.sh # asks the installed CLIs about converted fixtures, in a sandbox
 bash scripts/real_provider_smoke.sh # opt-in; uses real provider homes and CLIs
 ```
 
-`real_provider_smoke.sh` works in your real provider folders and runs the real CLIs to check that CC↔Codex, CC↔Gemini and Codex↔Gemini conversions resume, then reports PASS/FAIL/SKIP per path under `artifacts/real-smoke/<timestamp>/` (or `SMOKE_ARTIFACTS_DIR`). It is not run in CI. The other two scripts never write to real provider homes.
+`sandboxed_cli_smoke.sh` finds out whether the current versions of the tools still read what casr writes, which casr's own tests can't. It converts a fixture for each of Claude Code, Codex, Gemini CLI, Grok Build, OpenCode and Pi that is installed, and has the tool list or load it. It runs them in [bubblewrap](https://github.com/containers/bubblewrap) (Linux only), without network and with your home hidden, so it can't touch your sessions or call a model. It takes a few seconds, and reports PASS/FAIL/SKIP per tool. Name targets to check only those, for example `sandboxed_cli_smoke.sh cod pi`. The options are at the top of the script.
+
+`real_provider_smoke.sh` works in your real provider folders and runs the real CLIs to check that CC↔Codex, CC↔Gemini and Codex↔Gemini conversions resume, then reports PASS/FAIL/SKIP per path under `artifacts/real-smoke/<timestamp>/` (or `SMOKE_ARTIFACTS_DIR`). Neither of the two smoke scripts is run in CI. The other scripts never write to real provider homes.
 
 The repository's CI workflow (`.github/workflows/ci.yml`) runs format, clippy, unit, integration, coverage, round-trip, performance, end-to-end and release-build jobs. GitHub Actions has no recorded runs on this fork, so run the commands above locally.
 

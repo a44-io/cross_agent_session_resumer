@@ -434,6 +434,10 @@ cargo test discovery
 # Run the E2E test script
 ./scripts/e2e_test.sh
 
+# After a change to a writer: do the installed CLIs still read its sessions?
+# Runs in a sandbox without network and never sees the real home.
+bash scripts/sandboxed_cli_smoke.sh
+
 # Or test manually
 cargo run --release -- providers
 cargo run --release -- list --limit 10
