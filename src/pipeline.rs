@@ -13,7 +13,9 @@ use tracing::{debug, info, warn};
 
 use crate::discovery::{ProviderRegistry, SourceHint};
 use crate::error::CasrError;
-use crate::model::{CanonicalMessage, CanonicalSession, MessageRole, reindex_messages};
+use crate::model::{
+    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, reindex_messages,
+};
 use crate::private_files;
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
@@ -459,6 +461,8 @@ session unless your cwd matches the written workspace."
             resolved
                 .provider
                 .translate_harness_records(&mut canonical, target_provider);
+            let translated = translate_unknown_roles(&mut canonical, target_provider);
+            debug!(translated, "made messages with unknown roles context");
         }
 
         // 3d. Give tool results the place the target expects them in. A
@@ -803,6 +807,30 @@ pub(crate) fn is_synthetic_context(msg: &CanonicalMessage) -> bool {
         .get("synthetic")
         .and_then(serde_json::Value::as_bool)
         == Some(true)
+}
+
+/// Make messages with a role that only the source knows context for `target`.
+/// No other tool knows the role. Vibe can't open a session with it, and the
+/// API behind Codex refuses every request that has such a message. Returns how
+/// many there were.
+fn translate_unknown_roles(session: &mut CanonicalSession, target: &dyn Provider) -> usize {
+    let mut translated = 0;
+    for msg in &mut session.messages {
+        if !matches!(msg.role, MessageRole::Other(_)) {
+            continue;
+        }
+        msg.role = MessageRole::User;
+        if !msg.content.trim().is_empty() {
+            let notice = HarnessContext::Notice(std::mem::take(&mut msg.content));
+            msg.content = target.render_harness_context(&notice);
+        }
+        if !msg.extra.is_object() {
+            msg.extra = serde_json::json!({});
+        }
+        msg.extra["synthetic"] = true.into();
+        translated += 1;
+    }
+    translated
 }
 
 /// Fit a (cross-provider) session into a target-friendly context budget while
@@ -1745,6 +1773,43 @@ mod tests {
         );
         assert_eq!(kept.last(), Some(&"FINAL RECENT MESSAGE"));
         assert!(kept.len() < 10, "older turns should be dropped");
+    }
+
+    #[test]
+    fn unknown_roles_become_context() {
+        let other = |content: &str, extra| {
+            let mut msg = budget_msg(MessageRole::Other("info".to_string()), content);
+            msg.extra = extra;
+            msg
+        };
+        let mut session = budget_session(vec![
+            budget_msg(MessageRole::System, "rules"),
+            other("so far", serde_json::json!({"id": 1})),
+            other("more", serde_json::json!("not an object")),
+            other(" ", serde_json::Value::Null),
+            budget_msg(MessageRole::Assistant, "done"),
+        ]);
+        let codex = crate::providers::codex::Codex;
+        assert_eq!(translate_unknown_roles(&mut session, &codex), 3);
+
+        let notice =
+            |text: &str| codex.render_harness_context(&HarnessContext::Notice(text.to_string()));
+        let messages: Vec<_> = session
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone(), is_synthetic_context(m)))
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                (MessageRole::System, "rules".to_string(), false),
+                (MessageRole::User, notice("so far"), true),
+                (MessageRole::User, notice("more"), true),
+                (MessageRole::User, " ".to_string(), true),
+                (MessageRole::Assistant, "done".to_string(), false),
+            ]
+        );
+        assert_eq!(session.messages[1].extra["id"], 1);
     }
 
     /// An assistant message with calls and results of the given ids.

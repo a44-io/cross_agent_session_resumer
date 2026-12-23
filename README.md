@@ -873,7 +873,7 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 2. **Resolve the source.** Find the provider and file that own the session ID (see [Session Resolution](#session-resolution)). Then ask the target whether it can take a session at all (`Provider::check_target`), unless the session is already its own.
 3. **Read** the source file into a `CanonicalSession`.
 4. **Settle the workspace.** `--workspace` wins and is made absolute (warning if the folder doesn't exist). Otherwise the recorded workspace is kept. If the source recorded none, casr uses the current folder and warns that cwd-keyed tools such as Claude Code must then be resumed from that folder.
-5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Claude Code, Codex, Gemini CLI, Antigravity, OpenClaw and Pi-Agent implement this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation). Then put tool results where the target has them: with their calls for Gemini and Grok (`Provider::keeps_results_with_calls`), in a message of their own right after for all others.
+5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Claude Code, Codex, Gemini CLI, Amp, Antigravity, OpenClaw, Pi-Agent and Vibe implement this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation). Messages that still have a role only the source knows become a `Notice` from the user's side, because other tools and their APIs refuse such a role. Then put tool results where the target has them: with their calls for Gemini and Grok (`Provider::keeps_results_with_calls`), in a message of their own right after for all others.
 6. **Validate.** Errors stop the conversion with `ValidationError`, warnings are collected, and info notes are logged at debug level. See [Validation Rules](#validation-rules). Then ask the target about this session (`Provider::check_session`). Only OpenCode has a condition, that the workspace folder exists.
 7. **Enrich.** With `--enrich`, prepend a conversion notice and a recent-conversation snapshot as synthetic system messages.
 8. **Dry run stops here** and reports the message count and warnings.
@@ -966,7 +966,7 @@ OpenClaw has Pi's entries. Its `custom_message` entries whose type starts with `
 | Block in a message with the role `info` | Becomes |
 |---|---|
 | `manual_bash_invocation` (a command you ran yourself) | A `ShellCommand`. If the block is `hidden`, it is left out |
-| A text or a summary | A `Notice` |
+| A text or a summary | A `Notice`, like every message with a role that only its source knows |
 
 Translated records are marked synthetic (`extra.synthetic = true`) so the context budget treats them as context, not as the task.
 

@@ -823,16 +823,8 @@ impl Provider for Amp {
 
     fn translate_harness_records(&self, session: &mut CanonicalSession, target: &dyn Provider) {
         for msg in &mut session.messages {
-            let context = match Self::manual_command(&msg.extra) {
-                Some(block) => Self::command_context(block),
-                // A summary, or a note. No other tool has this role.
-                None if msg.role == MessageRole::Other("info".to_string()) => {
-                    Some(HarnessContext::Notice(std::mem::take(&mut msg.content)))
-                }
-                None => None,
-            };
+            let context = Self::manual_command(&msg.extra).and_then(Self::command_context);
             if let Some(context) = context {
-                msg.role = MessageRole::User;
                 msg.content = target.render_harness_context(&context);
                 msg.extra["synthetic"] = true.into();
             }
@@ -1074,7 +1066,7 @@ mod tests {
             ]
         );
 
-        // For another tool, the command and the summary are context.
+        // For another tool, the command is context.
         Amp.translate_harness_records(&mut session, &Codex);
         assert_eq!(
             session.messages[0].content,
@@ -1083,13 +1075,8 @@ mod tests {
                 output: " M notes.txt".to_string(),
             })
         );
-        assert_eq!(session.messages[7].role, MessageRole::User);
         for (idx, msg) in session.messages.iter().enumerate() {
-            assert_eq!(
-                msg.extra["synthetic"] == true,
-                idx == 0 || idx == 7,
-                "{idx}"
-            );
+            assert_eq!(msg.extra["synthetic"] == true, idx == 0, "{idx}");
         }
     }
 

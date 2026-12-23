@@ -1081,7 +1081,7 @@ fn codex_events_for_message(msg: &CanonicalMessage, msg_ts: &str) -> Vec<serde_j
         "timestamp": msg_ts,
         "payload": {
             "type": "message",
-            "role": codex_role_string(&msg.role),
+            "role": codex_role(&msg.role),
             "content": content,
         }
     }));
@@ -1116,14 +1116,13 @@ fn is_mirrored_prompt(prev: &CanonicalMessage, next: &CanonicalMessage) -> bool 
 }
 
 /// The role of a `message` item. Codex sends these to the Responses API, which
-/// knows user, assistant, system and developer, and rejects a request with
-/// `tool`. Tool results are the user's side, as for a Claude Code source.
-fn codex_role_string(role: &MessageRole) -> String {
+/// knows user, assistant, system and developer, and rejects a request with any
+/// other. Tool results are the user's side, as for a Claude Code source.
+fn codex_role(role: &MessageRole) -> &'static str {
     match role {
-        MessageRole::User | MessageRole::Tool => "user".to_string(),
-        MessageRole::Assistant => "assistant".to_string(),
-        MessageRole::System => "developer".to_string(),
-        MessageRole::Other(other) => other.clone(),
+        MessageRole::User | MessageRole::Tool | MessageRole::Other(_) => "user",
+        MessageRole::Assistant => "assistant",
+        MessageRole::System => "developer",
     }
 }
 
@@ -3387,7 +3386,7 @@ not json
     // Writer helper unit tests
     // -----------------------------------------------------------------------
 
-    use super::codex_role_string;
+    use super::codex_role;
 
     #[test]
     fn writer_user_prompt_is_mirrored_to_ui_event_and_model_history() {
@@ -3603,15 +3602,12 @@ not json
     }
 
     #[test]
-    fn writer_codex_role_string_mapping() {
-        assert_eq!(codex_role_string(&MessageRole::User), "user");
-        assert_eq!(codex_role_string(&MessageRole::Assistant), "assistant");
-        assert_eq!(codex_role_string(&MessageRole::Tool), "user");
-        assert_eq!(codex_role_string(&MessageRole::System), "developer");
-        assert_eq!(
-            codex_role_string(&MessageRole::Other("custom".to_string())),
-            "custom"
-        );
+    fn writer_codex_role_mapping() {
+        assert_eq!(codex_role(&MessageRole::User), "user");
+        assert_eq!(codex_role(&MessageRole::Assistant), "assistant");
+        assert_eq!(codex_role(&MessageRole::Tool), "user");
+        assert_eq!(codex_role(&MessageRole::System), "developer");
+        assert_eq!(codex_role(&MessageRole::Other("custom".into())), "user");
     }
 
     #[test]

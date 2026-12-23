@@ -1795,6 +1795,49 @@ fn cli_resume_reads_a_thread_that_amp_exported() {
     assert!(!written.contains("NOT_FOR_THE_MODEL"));
 }
 
+/// Amp's `info` messages have a role that no other tool knows. Codex sends the
+/// roles to an API that refuses such a request, and Vibe can't open the file.
+#[test]
+fn cli_writes_no_role_that_the_target_does_not_know() {
+    let tmp = TempDir::new().unwrap();
+    let thread = fixtures_dir().join("amp/exported_thread.json");
+    for (target, role, known) in [
+        (
+            "cod",
+            "/payload/role",
+            &["user", "assistant", "system", "developer"],
+        ),
+        ("vib", "/role", &["user", "assistant", "system", "tool"]),
+    ] {
+        let output = casr_cmd(&tmp)
+            .args(["--json", "resume", target, "x", "--source"])
+            .arg(&thread)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let messages = parsed["written_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|path| path.as_str())
+            .find(|path| path.ends_with(".jsonl"))
+            .unwrap();
+        let messages = fs::read_to_string(messages).unwrap();
+        assert!(messages.contains("two checks fail"), "{target}");
+        let roles: Vec<String> = messages
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter_map(|line| Some(line.pointer(role)?.as_str()?.to_string()))
+            .collect();
+        assert!(roles.len() >= 7, "{target}: {roles:?}");
+        assert!(
+            roles.iter().all(|role| known.contains(&role.as_str())),
+            "{target}: {roles:?}"
+        );
+    }
+}
+
 #[test]
 fn cli_resume_cc_to_aider_works_and_is_discoverable() {
     let tmp = TempDir::new().unwrap();
