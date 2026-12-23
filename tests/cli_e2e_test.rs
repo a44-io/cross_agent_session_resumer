@@ -2625,6 +2625,10 @@ fn cli_antigravity_tool_rounds_are_native_in_claude_code() {
 
     let text = serde_json::to_string(&records).unwrap();
     assert!(!text.contains("Created At: "), "the times are not output");
+    assert!(
+        !text.contains("Maybe I should also look at"),
+        "the user canceled this step before there was an answer"
+    );
 
     // Notes of the harness are context, not something the user typed.
     let notes: Vec<_> = records.iter().filter(|r| r["isMeta"] == true).collect();

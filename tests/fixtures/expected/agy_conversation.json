@@ -4,13 +4,13 @@
   "session_id": "7a910000-0000-4000-8000-000000000001",
   "workspace": "/tmp/casr-fixture/agy project",
   "title": "Compare both config files, then run the checks.",
-  "message_count": 18,
-  "roles": ["User", "Assistant", "Tool", "Tool", "Assistant", "Tool", "Assistant", "Tool", "Tool", "Tool", "Assistant", "Tool", "System", "System", "System", "Assistant", "User", "Assistant"],
+  "message_count": 17,
+  "roles": ["User", "Assistant", "Tool", "Tool", "Assistant", "Tool", "Assistant", "Tool", "Tool", "Tool", "Assistant", "Tool", "System", "System", "System", "User", "Assistant"],
   "started_at_present": true,
   "ended_at_present": true,
   "model_name": "gemini-4-neon-xhigh",
   "has_tool_calls": true,
   "has_tool_results": true,
   "known_lossy_fields": ["content"],
-  "notes": "Every call has one result; the last one never got its own, so the reader adds an error. Texts that the transcript cuts come from the database, except for one result and one argument that it doesn't have either."
+  "notes": "The step that the user canceled has only reasoning and is left out. Every call has one result; the last one never got its own, so the reader adds an error. Texts that the transcript cuts come from the database, except for one result and one argument that it doesn't have either."
 }

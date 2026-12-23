@@ -35,6 +35,10 @@
 //! Tool calls have no ids, and their results follow in order. [`StepReader`]
 //! pairs them. For another tool, `SYSTEM` steps become harness notices.
 //!
+//! A model step can have `thinking` and nothing else, if the user canceled it
+//! or it failed. It is skipped: nobody has seen that text, and it was never an
+//! answer. Next to an answer or a call, `thinking` stays in `extra`.
+//!
 //! User content is wrapped in `<USER_REQUEST>…</USER_REQUEST>` tags which are
 //! unwrapped for the canonical title/content. `SYSTEM` housekeeping steps
 //! (`CONVERSATION_HISTORY`, `EPHEMERAL_MESSAGE`) carry no useful conversation
@@ -797,10 +801,7 @@ impl StillCut {
             "content" if is_reply => self.replies += 1,
             "content" if is_tool_result(step) => self.tool_results += 1,
             "content" => self.system_messages += 1,
-            // Shown only if there is nothing else; see `step_to_message`.
-            "thinking" if step_text(step).is_empty() && step["tool_calls"].is_null() => {
-                self.replies += 1;
-            }
+            // `thinking`, which is not converted.
             _ => {}
         }
     }
@@ -1245,26 +1246,14 @@ fn step_to_message(step: &serde_json::Value) -> Option<CanonicalMessage> {
         _ => raw_content.trim().to_string(),
     };
 
-    // The model's internal reasoning is preserved as a fallback when the
-    // visible content is empty (tool-only planner steps), mirroring the Gemini
-    // provider's `thoughts` handling.
-    let thinking = step
-        .get("thinking")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
     let tool_calls = extract_tool_calls(step);
-
-    let effective_content = if content.is_empty() && tool_calls.is_empty() {
-        thinking.clone()
-    } else {
-        content
-    };
-
-    // Skip steps that carry no content and no tool activity at all.
-    if effective_content.trim().is_empty() && tool_calls.is_empty() {
+    if content.is_empty() && tool_calls.is_empty() {
+        debug!(
+            step = %step["step_index"],
+            step_type,
+            status = %step["status"],
+            "skipping an Antigravity step without content"
+        );
         return None;
     }
 
@@ -1275,7 +1264,7 @@ fn step_to_message(step: &serde_json::Value) -> Option<CanonicalMessage> {
     Some(CanonicalMessage {
         idx: 0,
         role,
-        content: effective_content,
+        content,
         timestamp,
         author,
         tool_calls,
@@ -1811,19 +1800,14 @@ mod tests {
             }
             restorer.warning()
         };
-        let mut with_a_reply = cut_step("PLANNER_RESPONSE", "thinking", json!(CUT));
-        with_a_reply["content"] = json!("Done.");
-
         assert_eq!(warning(&[json!({"content": FULL}), json!(7)]), None);
         assert_eq!(
-            warning(&[with_a_reply]),
+            warning(&[
+                cut_step("PLANNER_RESPONSE", "thinking", json!(CUT)),
+                cut_step("CONVERSATION_HISTORY", "content", json!(CUT)),
+            ]),
             None,
-            "thinking next to a reply is not converted"
-        );
-        assert_eq!(
-            warning(&[cut_step("CONVERSATION_HISTORY", "content", json!(CUT))]),
-            None,
-            "housekeeping is not converted"
+            "neither is converted"
         );
         assert_eq!(
             warning(&[
@@ -1833,7 +1817,7 @@ mod tests {
                 cut_step("SYSTEM_MESSAGE", "content", json!(CUT)),
             ])
             .unwrap(),
-            "Some long texts are incomplete: 2 of the assistant's replies, 1 tool result(s), \
+            "Some long texts are incomplete: 1 of the assistant's replies, 1 tool result(s), \
              1 system message(s). Antigravity's transcript has only parts of them, and casr \
              didn't find the rest in its database."
         );
@@ -2106,16 +2090,27 @@ mod tests {
     }
 
     #[test]
-    fn step_to_message_falls_back_to_thinking_for_tool_only_planner() {
-        let step = json!({
-            "source": "MODEL",
-            "type": "PLANNER_RESPONSE",
-            "content": "",
-            "thinking": "I will read the file first."
-        });
-        let msg = step_to_message(&step).expect("thinking fallback should map");
-        assert_eq!(msg.content, "I will read the file first.");
-        assert_eq!(msg.role, MessageRole::Assistant);
+    fn thinking_is_never_an_answer() {
+        let step = |status: &str, content: &str, calls: serde_json::Value| {
+            json!({
+                "source": "MODEL", "type": "PLANNER_RESPONSE", "status": status,
+                "content": content, "tool_calls": calls, "thinking": "Maybe I should look.",
+            })
+        };
+        for status in ["CANCELED", "ERROR", "DONE"] {
+            assert!(
+                step_to_message(&step(status, "", json!([]))).is_none(),
+                "{status}"
+            );
+            // What the user has seen stays, however the step ended.
+            let answer = step_to_message(&step(status, "Look here.", json!([]))).expect(status);
+            assert_eq!(answer.content, "Look here.");
+        }
+
+        let calls = json!([{"name": "look", "args": {}}]);
+        let msg = step_to_message(&step("DONE", "", calls)).expect("a step with a call");
+        assert_eq!((msg.content.as_str(), msg.tool_calls.len()), ("", 1));
+        assert_eq!(msg.extra["thinking"], "Maybe I should look.");
     }
 
     #[test]
