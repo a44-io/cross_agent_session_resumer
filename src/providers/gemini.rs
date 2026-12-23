@@ -29,7 +29,7 @@ use walkdir::WalkDir;
 use crate::discovery::DetectionResult;
 use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
-    normalize_role, parse_timestamp, reindex_messages, truncate_title,
+    main_model, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession, env_path};
 
@@ -318,12 +318,18 @@ impl Provider for Gemini {
                 ended_at = Some(ended_at.map_or(t, |e: i64| e.max(t)));
             }
 
+            let author = msg
+                .get("model")
+                .and_then(|v| v.as_str())
+                .filter(|model| role == MessageRole::Assistant && !model.is_empty())
+                .map(String::from);
+
             messages.push(CanonicalMessage {
                 idx: 0,
                 role,
                 content: text,
                 timestamp: ts,
-                author: None,
+                author,
                 tool_calls,
                 tool_results,
                 extra: msg.clone(),
@@ -331,6 +337,7 @@ impl Provider for Gemini {
         }
 
         reindex_messages(&mut messages);
+        let model_name = main_model(&messages);
 
         // Title from first user message.
         let title = messages
@@ -367,7 +374,7 @@ impl Provider for Gemini {
             messages,
             metadata: serde_json::Value::Object(metadata),
             source_path: path.to_path_buf(),
-            model_name: None,
+            model_name,
         })
     }
 
@@ -1201,6 +1208,28 @@ mod tests {
         assert_eq!(session.messages[1].role, MessageRole::Assistant);
         assert_eq!(session.messages[1].content, "Hi there");
         assert!(session.started_at.is_some());
+    }
+
+    #[test]
+    fn reader_takes_the_model_of_each_answer() {
+        let session = read_gemini_json(
+            r#"{
+                "sessionId": "s",
+                "messages": [
+                    {"type": "user", "content": "Hello", "model": "ignored"},
+                    {"type": "gemini", "content": "Hi", "model": "gemini-4-neon"},
+                    {"type": "gemini", "content": "More", "model": ""},
+                    {"type": "gemini", "content": "Done"}
+                ]
+            }"#,
+        );
+        let authors: Vec<_> = session
+            .messages
+            .iter()
+            .map(|msg| msg.author.as_deref())
+            .collect();
+        assert_eq!(authors, [None, Some("gemini-4-neon"), None, None]);
+        assert_eq!(session.model_name.as_deref(), Some("gemini-4-neon"));
     }
 
     #[test]

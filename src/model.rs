@@ -118,12 +118,19 @@ pub fn main_model(messages: &[CanonicalMessage]) -> Option<String> {
         messages
             .iter()
             .filter(|msg| msg.role == MessageRole::Assistant)
-            .filter_map(|msg| msg.author.as_deref())
-            .filter(|author| !AUTHOR_LABELS.contains(author)),
+            .filter_map(CanonicalMessage::model),
     )
 }
 
 impl CanonicalMessage {
+    /// The model that wrote this message, if the source names one.
+    #[must_use]
+    pub fn model(&self) -> Option<&str> {
+        self.author
+            .as_deref()
+            .filter(|author| !AUTHOR_LABELS.contains(author))
+    }
+
     /// The tool calls and results as text, for tools that store only text.
     #[must_use]
     pub fn tool_text(&self) -> String {

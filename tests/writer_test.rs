@@ -380,7 +380,8 @@ fn providers_that_store_tool_blocks_return_them_as_written() {
             "grok",
             "kiro",
             "openclaw",
-            "opencode"
+            "opencode",
+            "pi-agent"
         ]
     );
 }
@@ -398,7 +399,13 @@ fn file_writers_name_sessions_by_uuid_and_record_the_source() {
             .unwrap_or_else(|e| panic!("{}: write failed: {e:#}", provider.slug()))
     };
 
-    for provider in [&ClawdBot as &dyn Provider, &Vibe, &Factory, &OpenClaw] {
+    for provider in [
+        &ClawdBot as &dyn Provider,
+        &Vibe,
+        &Factory,
+        &OpenClaw,
+        &PiAgent,
+    ] {
         let written = write(provider);
         assert!(
             uuid::Uuid::parse_str(&written.session_id).is_ok(),
@@ -415,11 +422,8 @@ fn file_writers_name_sessions_by_uuid_and_record_the_source() {
         );
     }
 
-    let pi = write(&PiAgent);
-    let (_, uuid) = pi.session_id.rsplit_once('_').expect("<timestamp>_<uuid>");
-    assert!(uuid::Uuid::parse_str(uuid).is_ok(), "pi: '{uuid}'");
-
     // ClawdBot and Vibe files hold only messages, so they have no place for it.
+    // Pi's header has a fixed set of fields.
     for provider in [&Factory as &dyn Provider, &OpenClaw] {
         let written = write(provider);
         let content = std::fs::read_to_string(&written.paths[0]).unwrap();
@@ -2583,22 +2587,26 @@ fn writer_piagent_session_header() {
     let first_line: serde_json::Value =
         serde_json::from_str(content.lines().next().unwrap()).unwrap();
 
+    let fields: Vec<&str> = first_line
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(fields.len(), 5, "{fields:?}");
+    assert_eq!(first_line["type"], "session");
+    assert_eq!(first_line["version"], 3);
+    assert_eq!(first_line["id"], written.session_id);
     assert_eq!(
-        first_line["type"], "session",
-        "PiAgent first line should be type 'session'"
+        first_line["cwd"],
+        simple_session().workspace.unwrap().to_str().unwrap()
     );
-    assert!(
-        first_line["id"].is_string(),
-        "PiAgent session header should have id"
-    );
-    assert!(
-        first_line["timestamp"].is_string(),
-        "PiAgent session header should have timestamp"
-    );
+    assert!(first_line["timestamp"].is_string());
 }
 
+/// The same name Pi gives its files: `2026-07-29T20-39-26-772Z_<id>.jsonl`.
 #[test]
-fn writer_piagent_filename_has_underscore() {
+fn writer_piagent_file_is_named_like_pis() {
     let _lock = PI_AGENT_ENV.lock().unwrap();
     let tmp = tempfile::TempDir::new().unwrap();
     let _env = EnvGuard::set("PI_AGENT_HOME", tmp.path());
@@ -2608,14 +2616,13 @@ fn writer_piagent_filename_has_underscore() {
         .unwrap();
 
     let filename = written.paths[0].file_name().unwrap().to_str().unwrap();
-    assert!(
-        filename.contains('_'),
-        "PiAgent filename should contain underscore for discovery, got '{filename}'"
-    );
-    assert!(
-        filename.ends_with(".jsonl"),
-        "PiAgent filename should end with .jsonl"
-    );
+    let ending = format!("_{}.jsonl", written.session_id);
+    let time = filename.strip_suffix(&ending).expect(filename);
+    let shape: String = time
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '0' } else { c })
+        .collect();
+    assert_eq!(shape, "0000-00-00T00-00-00-000Z", "{filename}");
 }
 
 #[test]
@@ -2629,22 +2636,31 @@ fn writer_piagent_output_valid_jsonl() {
         .unwrap();
 
     let content = std::fs::read_to_string(&written.paths[0]).unwrap();
-    let lines: Vec<&str> = content.lines().collect();
-    // session header + 4 messages.
+    let types: Vec<String> = content
+        .lines()
+        .map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("PiAgent line not valid JSON: {e}\nContent: {line}"));
+            entry["type"].as_str().unwrap().to_string()
+        })
+        .collect();
     assert_eq!(
-        lines.len(),
-        5,
-        "PiAgent should write session header + 4 message lines"
+        types,
+        [
+            "session",
+            "model_change",
+            "message",
+            "message",
+            "message",
+            "message"
+        ]
     );
-    for (i, line) in lines.iter().enumerate() {
-        if let Err(e) = serde_json::from_str::<serde_json::Value>(line) {
-            panic!("PiAgent line {i} not valid JSON: {e}\nContent: {line}");
-        }
-    }
 }
 
+/// Pi pairs a `toolResult` with its call, so text of a tool without one can't
+/// have that role.
 #[test]
-fn writer_piagent_tool_role_normalized() {
+fn writer_piagent_tool_text_without_a_call_is_the_users() {
     let _lock = PI_AGENT_ENV.lock().unwrap();
     let tmp = tempfile::TempDir::new().unwrap();
     let _env = EnvGuard::set("PI_AGENT_HOME", tmp.path());
@@ -2672,11 +2688,7 @@ fn writer_piagent_tool_role_normalized() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
 
-    // The Tool role message (line 3, index 2 after header) should be written as toolResult.
-    let tool_line = &lines[3]; // header + user + assistant + tool
-    let role = tool_line["message"]["role"].as_str().unwrap_or("");
-    assert_eq!(
-        role, "toolResult",
-        "PiAgent should normalize Tool role to 'toolResult'"
-    );
+    let message = &lines[4]["message"]; // header, model, user, assistant, tool
+    assert_eq!(message["content"][0]["text"], "File contents here");
+    assert_eq!(message["role"], "user");
 }

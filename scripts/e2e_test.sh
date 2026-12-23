@@ -1045,7 +1045,13 @@ if [[ -n "$pi_sid" ]]; then
 else
     fail "CC→PiAgent JSON includes target_session_id" "non-empty id" "<empty>"
 fi
-assert_file_exists "Pi-Agent JSONL exists after conversion" "$PI_AGENT_HOME/sessions/${pi_sid}.jsonl"
+pi_path=$(echo "$LAST_STDOUT" | jq -r '.written_paths[0] // empty')
+assert_file_exists "Pi-Agent JSONL exists after conversion" "$pi_path"
+if [[ "$pi_path" == "$PI_AGENT_HOME/sessions/--"*"--/"*"_${pi_sid}.jsonl" ]]; then
+    pass "Pi-Agent JSONL is in the folder of the working directory"
+else
+    fail "Pi-Agent JSONL is in the folder of the working directory" "sessions/--<path>--/<time>_${pi_sid}.jsonl" "$pi_path"
+fi
 
 log "TEST: Resume PiAgent → CC"
 run_casr "resume pi->cc" resume cc "$pi_sid" --source pi

@@ -341,7 +341,7 @@ A provider counts as installed when its binary is on `PATH` or its data director
 | Vibe | `~/.vibe/logs/session/<session-id>/messages.jsonl` | `VIBE_HOME` (replaces `~/.vibe/logs/session`) |
 | Factory | `~/.factory/sessions/<workspace-slug>/<uuid>.jsonl` | `FACTORY_HOME` (replaces `~/.factory/sessions`) |
 | OpenClaw | `~/.openclaw/agents/openclaw/sessions/*.jsonl` | `OPENCLAW_HOME` (replaces that sessions directory) |
-| Pi-Agent | `~/.pi/agent/sessions/<safe-path>/<timestamp>_<uuid>.jsonl` | `PI_AGENT_HOME` (replaces `~/.pi/agent`), then Pi's own `PI_CODING_AGENT_SESSION_DIR`, `sessionDir` in Pi's user settings (each replaces the `sessions` folder) and `PI_CODING_AGENT_DIR` (replaces `~/.pi/agent`). A `sessionDir` in a project's settings is not read |
+| Pi-Agent | `~/.pi/agent/sessions/--<path>--/<timestamp>_<uuid>.jsonl` | `PI_AGENT_HOME` (replaces `~/.pi/agent`), then Pi's own `PI_CODING_AGENT_SESSION_DIR`, `sessionDir` in Pi's user settings (each replaces the `sessions` folder) and `PI_CODING_AGENT_DIR` (replaces `~/.pi/agent`). A `sessionDir` in a project's settings is not read |
 | Kiro CLI | `~/.kiro/sessions/cli/<id>.json`, `<id>.jsonl`, optional `<id>.history` | `KIRO_HOME` (replaces `~/.kiro`) |
 | Grok Build | `~/.grok/sessions/<percent-encoded-cwd>/<uuid>/updates.jsonl` and `summary.json` | `GROK_HOME` (replaces `~/.grok`) |
 
@@ -854,7 +854,7 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 8. **Dry run stops here** and reports the message count and warnings.
 9. **Same provider without `--enrich` stops here.** Nothing is written, and the original session's resume command is returned.
 10. **Apply the context budget.** Drop reasoning traces, trim tool output, drop the oldest turns if still over the cap, and repair tool call/result pairs. See [Context Budget](#context-budget).
-11. **Describe tools in the text.** Pi-Agent, ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider as targets store only text. Each call and result is added to the text of its message as `[Tool: name - what]`, `[Tool Output] …` or `[Tool Error] …`, where "what" is the command, path, search or similar the call was about. The other targets have a form of their own for calls and results (`Provider::stores_tool_blocks`) and skip this. Then fit each text to what the target can store (`Provider::storable_text`, only Aider and OpenCode need it).
+11. **Describe tools in the text.** ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider as targets store only text. Each call and result is added to the text of its message as `[Tool: name - what]`, `[Tool Output] …` or `[Tool Error] …`, where "what" is the command, path, search or similar the call was about. The other targets have a form of their own for calls and results (`Provider::stores_tool_blocks`) and skip this. Then fit each text to what the target can store (`Provider::storable_text`, only Aider and OpenCode need it).
 12. **Write** with the target provider's writer, which mints a new session ID and writes atomically. Writer warnings (such as a failed Codex thread registration) are added to the output.
 13. **Verify** by reading the first written file back with the target's reader. On any mismatch casr takes the write back (`target.rollback_write(&written)`), which deletes the written files and restores a `--force` backup if there was one, and fails with `VerifyFailed`.
 14. **Hand over** the verified session with `target.finish_write(&written)`, for what the target tool does to sessions it did not write itself. Only Codex implements this today (see [Paginated history](#paginated-history)). Problems become warnings, not errors.
@@ -1217,9 +1217,16 @@ Every writer mints a new session ID for every conversion, so conflicts are rare 
 - **Another database.** OpenCode doesn't know `OPENCODE_DB_PATH` and `OPENCODE_HOME`. If one of them names a database OpenCode wouldn't open, the resume command starts with `OPENCODE_DB=<path>`. If it names a database of the Go version, casr writes that layout itself and warns that current OpenCode doesn't read it.
 - **Old conversions.** Earlier versions of casr wrote to `<workspace>/.opencode/opencode.db`. `casr list --workspace <folder>` still shows those sessions. To convert one again, run casr in that folder.
 
+### Pi-Agent
+
+- **Files.** casr writes version 3 of Pi's session format, the one current Pi uses, so Pi doesn't convert the file when it opens it. The file goes into the folder of the session's working directory, where `pi --continue` and `/resume` look. In a session folder you chose yourself (`PI_CODING_AGENT_SESSION_DIR` or `sessionDir`), Pi has no such folders, and neither has casr.
+- **Model.** Pi opens a session with the model of its last answer, and finds that by provider and name. casr names the provider for Claude, OpenAI, Gemini and Grok models. OpenAI's models have two in Pi. casr takes `openai` or `openai-codex` if one of them is `defaultProvider` in your Pi settings, and otherwise `openai-codex` for Codex sessions and `openai` for all others. For other models, or if you aren't signed in to the provider, Pi says `Could not restore model …` and uses your default.
+- **Tools.** Calls and results are Pi's own `toolCall` blocks and `toolResult` messages. Pi has one message for each result. If a message of the source had several, casr marks the entries (`casr_continues`) and joins them again when it reads the session.
+- **Reading.** Sessions of all three format versions work, and so do conversions by earlier versions of casr. Those have results as text, and lie directly in the sessions folder.
+
 ### Others
 
-The remaining formats are Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`, and numeric IDs), ChatGPT (`mapping` tree JSON, unencrypted v1 only; casr reads the branch that ends in `current_node`, so replies to a prompt you later edited are left out), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (flexible field names), Factory (`session_start` header plus `message` entries), OpenClaw and Pi-Agent (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Factory and OpenClaw files written by casr name the session they came from in the header (`casr_source_provider`, `casr_source_session_id`). Each provider file in `src/providers/` opens with a description of its format.
+The remaining formats are Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`, and numeric IDs), ChatGPT (`mapping` tree JSON, unencrypted v1 only; casr reads the branch that ends in `current_node`, so replies to a prompt you later edited are left out), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (flexible field names), Factory (`session_start` header plus `message` entries), OpenClaw (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Factory and OpenClaw files written by casr name the session they came from in the header (`casr_source_provider`, `casr_source_session_id`). Each provider file in `src/providers/` opens with a description of its format.
 
 ---
 
@@ -1442,7 +1449,7 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 | Images | Not carried over. Claude Code image blocks are dropped, and the target sees `[Image #1]`-style text with no picture. A Claude Code `[Image: source: …]` note survives as a notice, so the target learns the file path but not the pixels |
 | Thinking and reasoning | Claude Code thinking blocks are not read. Reasoning traces from Codex, Grok, Kiro and OpenCode are dropped unless `--keep-reasoning` |
 | Harness translation | Implemented for Claude Code, Codex and Antigravity sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
-| Tool calls in text-only targets | Pi-Agent, ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider get tool calls and results as text. Of a call's arguments, only the most telling one is kept |
+| Tool calls in text-only targets | ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider get tool calls and results as text. Of a call's arguments, only the most telling one is kept |
 | Antigravity CLI | Read only, so it can't be a target |
 | OpenCode | As a target it needs OpenCode 2 on `PATH` and a workspace folder that exists. The import command is marked experimental in OpenCode, and casr was tested with 2.6.6 |
 | ChatGPT | Only unencrypted v1 desktop conversations, and the default location is macOS only |

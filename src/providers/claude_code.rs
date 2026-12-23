@@ -730,7 +730,7 @@ fn claude_entry_type(role: &MessageRole) -> &'static str {
 /// These historical tool calls are never re-executed — they are replayed as
 /// context only — so coercing to `{"value": <original>}` is safe for any
 /// string that isn't itself a JSON object.
-fn coerce_tool_input(arguments: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn coerce_tool_input(arguments: &serde_json::Value) -> serde_json::Value {
     match arguments {
         serde_json::Value::Object(_) => arguments.clone(),
         serde_json::Value::String(s) => match serde_json::from_str::<serde_json::Value>(s) {

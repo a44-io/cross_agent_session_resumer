@@ -38,9 +38,10 @@ use crate::model::{
 };
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
-/// Marks an entry casr wrote as part of the message before it. OpenClaw has one
-/// entry for each tool result, and other tools can have several in a message.
-const CASR_CONTINUES_FIELD: &str = "casr_continues";
+/// Marks an entry casr wrote as part of the message before it. OpenClaw and Pi
+/// have one entry for each tool result, and other tools can have several in a
+/// message.
+pub(crate) const CASR_CONTINUES_FIELD: &str = "casr_continues";
 
 /// OpenClaw provider implementation.
 pub struct OpenClaw;

@@ -2219,6 +2219,62 @@ fn cli_resume_cc_to_piagent_works_and_is_discoverable() {
     assert!(!written_paths.is_empty(), "should have written paths");
     let path = std::path::Path::new(written_paths[0].as_str().unwrap());
     assert!(path.exists(), "PiAgent output file should exist on disk");
+
+    // `pi --continue` only looks into the folder of the working directory.
+    let header: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(path).unwrap().lines().next().unwrap()).unwrap();
+    let cwd = header["cwd"].as_str().unwrap();
+    let folder = format!("--{}--", cwd.trim_start_matches('/').replace('/', "-"));
+    assert_eq!(
+        path.parent().unwrap(),
+        tmp.path().join("pi-agent/sessions").join(folder)
+    );
+}
+
+/// Pi has two providers for OpenAI's models. Its settings tell which one the
+/// user has.
+#[test]
+fn cli_resume_codex_to_piagent_names_the_users_openai_provider() {
+    const ID: &str = "019b0c4e-0000-7000-8000-00000000000c";
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("codex/sessions/2026/12/01");
+    fs::create_dir_all(&folder).unwrap();
+    let entry = |kind: &str, payload: serde_json::Value| {
+        json!({"type": kind, "timestamp": "2026-12-01T10:00:00Z", "payload": payload}).to_string()
+    };
+    let message = |role: &str, kind: &str, text: &str| {
+        entry(
+            "response_item",
+            json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]}),
+        )
+    };
+    let rollout = [
+        entry("session_meta", json!({"id": ID, "cwd": "/data/app"})),
+        entry("turn_context", json!({"model": "gpt-6.2-sol"})),
+        message("user", "input_text", "Hi"),
+        message("assistant", "output_text", "Hello"),
+    ];
+    let name = format!("rollout-2026-12-01T10-00-00-{ID}.jsonl");
+    fs::write(folder.join(name), rollout.join("\n")).unwrap();
+
+    let agent_dir = tmp.path().join("pi-agent");
+    fs::create_dir_all(&agent_dir).unwrap();
+    for (settings, provider, api) in [
+        ("{}", "openai-codex", "openai-codex-responses"),
+        (
+            r#"{"defaultProvider": "openai"}"#,
+            "openai",
+            "openai-responses",
+        ),
+    ] {
+        fs::write(agent_dir.join("settings.json"), settings).unwrap();
+        let written = casr_json(&tmp, &["resume", "pi", ID, "--source", "cod"]);
+        let file = fs::read_to_string(written["written_paths"][0].as_str().unwrap()).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(file.lines().last().unwrap()).unwrap();
+        assert_eq!(answer["message"]["model"], "gpt-6.2-sol", "{settings}");
+        assert_eq!(answer["message"]["provider"], provider, "{settings}");
+        assert_eq!(answer["message"]["api"], api, "{settings}");
+    }
 }
 
 #[test]
@@ -2623,7 +2679,7 @@ fn cli_sessions_with_tool_calls_convert_to_every_target() {
 
 #[test]
 fn cli_text_only_targets_name_every_call_and_result_once() {
-    for target in ["cwb", "vib", "fac", "pi", "cur", "gpt", "aid"] {
+    for target in ["cwb", "vib", "fac", "cur", "gpt", "aid"] {
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path().join("work");
         fs::create_dir(&workspace).unwrap();
@@ -2654,7 +2710,7 @@ fn cli_text_only_targets_name_every_call_and_result_once() {
 
 #[test]
 fn cli_native_tool_blocks_survive_a_round_trip() {
-    for target in ["cod", "cln", "amp", "ocl", "gmi", "opc", "kr", "grk"] {
+    for target in ["cod", "cln", "amp", "ocl", "gmi", "opc", "kr", "grk", "pi"] {
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path().join("work");
         fs::create_dir(&workspace).unwrap();
@@ -3055,6 +3111,9 @@ fn cli_the_tools_own_variables_are_read_and_written() {
             "{folder}: {written}"
         );
         if target == "pi" {
+            // Pi has a folder for each working directory only in its own place.
+            let in_folder = Path::new(written).parent() == Some(&tmp.path().join(folder));
+            assert_eq!(in_folder, folder != "a/sessions", "{written}");
             let word = if written.contains(' ') {
                 format!("'{written}'")
             } else {

@@ -1,20 +1,24 @@
 //! Pi-Agent provider — reads/writes JSONL sessions with typed entries and content blocks.
 //!
-//! Session files: `~/.pi/agent/sessions/<safe-path>/<timestamp>_<uuid>.jsonl`,
+//! Session files: `~/.pi/agent/sessions/--<path>--/<timestamp>_<uuid>.jsonl`,
 //! or straight in the folder the user chose instead of `sessions`. See
 //! [`resolve_sessions_dir`] for everything that moves them.
 //!
 //! ## JSONL format
 //!
-//! Each line has a `type` discriminator:
-//! - `"session"` — header with `id`, `timestamp`, `cwd`, `provider`, `modelId`
+//! `docs/session-format.md` and `docs/message-types.md` in Pi's own files
+//! describe it. casr writes version 3. Each line has a `type` discriminator:
+//! - `"session"` — header with `version`, `id`, `timestamp`, `cwd`. Old versions
+//!   of Pi and casr also had `provider` and `modelId` here
 //! - `"message"` — conversation message with nested `message` object
 //! - `"model_change"` — records model/provider switches
 //! - `"thinking_level_change"` — records thinking level changes (skipped)
 //!
-//! Messages are wrapped:
+//! All but the header form a tree through `id` and `parentId`. Messages are
+//! wrapped, and answers name the model that wrote them:
 //! ```json
-//! {"type":"message","timestamp":"...","message":{"role":"user","content":"..."}}
+//! {"type":"message","id":"00000002","parentId":"00000001","timestamp":"...","message":{"role":"user","content":[...],"timestamp":1733234401000}}
+//! {"type":"message","id":"00000003","parentId":"00000002","timestamp":"...","message":{"role":"assistant","content":[...],"api":"...","provider":"...","model":"...","usage":{...},"stopReason":"stop","timestamp":1733234402000}}
 //! ```
 //!
 //! Content can be a plain string or an array of typed blocks:
@@ -30,6 +34,7 @@
 //! `2025-12-01T10-00-00_uuid1`) is accepted too, and is the ID of a file without
 //! a header. Files must contain an underscore to be recognized as session files.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -38,13 +43,23 @@ use tracing::{debug, info, trace};
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, normalize_role,
-    parse_timestamp, reindex_messages, truncate_title,
+    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, effective_workspace,
+    main_model, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
+use crate::providers::claude_code::coerce_tool_input;
+use crate::providers::openclaw::CASR_CONTINUES_FIELD;
 use crate::providers::{Provider, WriteOptions, WrittenSession, env_path};
 
 /// Pi-Agent provider implementation.
 pub struct PiAgent;
+
+/// Version of the session format casr writes. Pi rewrites older files when it
+/// opens them.
+const FORMAT_VERSION: u32 = 3;
+
+/// Stands for a provider, an API or a model that Pi has no name for. Pi reads
+/// all three from every answer, and shows `undefined` for one that is missing.
+const UNKNOWN: &str = "unknown";
 
 /// The folder Pi keeps its sessions in, and the variable or setting that chose
 /// it. `None` stands for the default.
@@ -52,6 +67,32 @@ pub struct PiAgent;
 struct SessionsDir {
     dir: PathBuf,
     chosen_by: Option<&'static str>,
+    /// Whether each working directory has a folder of its own in `dir`. Pi only
+    /// does that in its agent folder.
+    grouped: bool,
+    /// The folder with Pi's settings.
+    agent_dir: PathBuf,
+}
+
+impl SessionsDir {
+    /// Where Pi puts the sessions of a working directory, and where
+    /// `pi --continue` looks for them.
+    fn folder_of(&self, workspace: &Path) -> PathBuf {
+        if self.grouped {
+            self.dir.join(workspace_folder(workspace))
+        } else {
+            self.dir.clone()
+        }
+    }
+}
+
+/// Pi's folder name for a working directory: `/data/app` is `--data-app--`.
+fn workspace_folder(workspace: &Path) -> String {
+    // Like Pi, without a slash at the end.
+    let path: PathBuf = workspace.components().collect();
+    let path = path.to_string_lossy();
+    let path = path.strip_prefix(['/', '\\']).unwrap_or(&path);
+    format!("--{}--", path.replace(['/', '\\', ':'], "-"))
 }
 
 /// Find the folder Pi keeps its sessions in.
@@ -72,6 +113,8 @@ fn resolve_sessions_dir(
         return SessionsDir {
             dir: agent_dir.join("sessions"),
             chosen_by: Some("PI_AGENT_HOME"),
+            grouped: true,
+            agent_dir,
         };
     }
 
@@ -88,26 +131,32 @@ fn resolve_sessions_dir(
         SessionsDir {
             dir: place(dir),
             chosen_by: Some("PI_CODING_AGENT_SESSION_DIR"),
+            grouped: false,
+            agent_dir,
         }
-    } else if let Some(dir) = session_dir_setting(&agent_dir) {
+    } else if let Some(dir) = setting(&agent_dir, "sessionDir") {
         SessionsDir {
-            dir: place(dir),
+            dir: place(dir.into()),
             chosen_by: Some("sessionDir in settings.json"),
+            grouped: false,
+            agent_dir,
         }
     } else {
         SessionsDir {
             dir: agent_dir.join("sessions"),
             chosen_by: moved.then_some("PI_CODING_AGENT_DIR"),
+            grouped: true,
+            agent_dir,
         }
     }
 }
 
-/// `sessionDir` from the user's Pi settings.
-fn session_dir_setting(agent_dir: &Path) -> Option<PathBuf> {
+/// A text from the user's Pi settings, unless it is empty.
+fn setting(agent_dir: &Path, name: &str) -> Option<String> {
     let text = std::fs::read_to_string(agent_dir.join("settings.json")).ok()?;
     let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let dir = settings.get("sessionDir")?.as_str()?;
-    (!dir.is_empty()).then(|| PathBuf::from(dir))
+    let value = settings.get(name)?.as_str()?;
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// Pi's session files in a folder and the folders below it, the newest first.
@@ -311,6 +360,7 @@ impl Provider for PiAgent {
         let SessionsDir {
             dir: mut sessions,
             chosen_by,
+            ..
         } = Self::sessions_dir(None);
         // casr's variable may also name the folder with the sessions itself.
         if !sessions.is_dir() && chosen_by == Some("PI_AGENT_HOME") {
@@ -394,7 +444,8 @@ impl Provider for PiAgent {
                         .map(Self::extract_tool_calls)
                         .unwrap_or_default();
 
-                    // casr writes results as text, without the id of the call.
+                    // Up to version 0.5, casr wrote results as text, without
+                    // the id of the call.
                     let mut tool_results = Vec::new();
                     if role == MessageRole::Tool
                         && let Some(id) = msg.get("toolCallId").and_then(|v| v.as_str())
@@ -411,6 +462,14 @@ impl Provider for PiAgent {
                         continue;
                     }
 
+                    if val[CASR_CONTINUES_FIELD] == true
+                        && let Some(message) = messages.last_mut()
+                    {
+                        message.content.push_str(&content);
+                        message.tool_results.extend(tool_results);
+                        continue;
+                    }
+
                     let ts = val.get("timestamp").and_then(parse_timestamp);
 
                     if started_at.is_none() {
@@ -424,6 +483,7 @@ impl Provider for PiAgent {
                     let author = if role == MessageRole::Assistant {
                         msg.get("model")
                             .and_then(|v| v.as_str())
+                            .filter(|model| *model != UNKNOWN)
                             .map(String::from)
                             .or_else(|| model_id.clone())
                     } else {
@@ -472,6 +532,8 @@ impl Provider for PiAgent {
             .map(|m| truncate_title(&m.content, 100));
 
         let workspace = session_cwd.as_ref().map(PathBuf::from);
+        // casr writes no `model_change` for a model Pi doesn't have.
+        let model_id = model_id.or_else(|| main_model(&messages));
 
         let metadata = serde_json::json!({
             "source": "pi_agent",
@@ -505,114 +567,30 @@ impl Provider for PiAgent {
         session: &CanonicalSession,
         opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        // Pi-Agent filenames must contain an underscore to be discoverable
-        // by `owns_session`. Convention: `<timestamp>_<uuid>.jsonl`.
-        let session_id = format!(
-            "{}_{}",
-            jiff::Timestamp::now().strftime("%Y-%m-%dT%H-%M-%S"),
-            uuid::Uuid::new_v4()
-        );
+        let session_id = uuid::Uuid::now_v7().to_string();
+        let workspace = effective_workspace(session);
+        let sessions = Self::sessions_dir(Some(&workspace));
+        let target_path = sessions.folder_of(&workspace).join(format!(
+            "{}_{session_id}.jsonl",
+            jiff::Timestamp::now().strftime("%Y-%m-%dT%H-%M-%S-%3fZ")
+        ));
 
-        let sessions_dir = Self::sessions_dir(session.workspace.as_deref()).dir;
-        let target_path = sessions_dir.join(format!("{session_id}.jsonl"));
-
+        let default_provider = setting(&sessions.agent_dir, "defaultProvider");
+        let openai = openai_provider(default_provider.as_deref(), &session.provider_slug);
+        let entries = session_entries(session, &session_id, &workspace, openai);
         debug!(
             session_id,
             path = %target_path.display(),
             messages = session.messages.len(),
+            model = ?entries.iter().find(|entry| entry["type"] == "model_change"),
             "writing Pi-Agent session"
         );
 
-        let mut lines: Vec<String> = Vec::new();
-
-        // Session header.
-        let workspace = session
-            .workspace
-            .as_ref()
-            .and_then(|w| w.to_str())
-            .unwrap_or("/tmp");
-        let header = serde_json::json!({
-            "type": "session",
-            "id": session_id,
-            "timestamp": session.started_at
-                .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
-                .map(|dt| dt.to_string())
-                .unwrap_or_else(|| jiff::Timestamp::now().to_string()),
-            "cwd": workspace,
-            "provider": session.metadata.get("provider")
-                .and_then(|v| v.as_str())
-                .unwrap_or(session.provider_slug.as_str()),
-            "modelId": session.model_name.as_deref().unwrap_or("unknown"),
-        });
-        lines.push(serde_json::to_string(&header)?);
-
-        // Messages.
-        for msg in &session.messages {
-            // Skip messages that would produce empty content on read-back.
-            // Pi reader skips entries where content.trim().is_empty(), so
-            // we must ensure every written message survives the round-trip.
-            // Tool-result-only messages (empty content, no tool_calls, but
-            // with tool_results) get their content synthesized below.
-            let has_tool_data = !msg.tool_calls.is_empty() || !msg.tool_results.is_empty();
-            if msg.content.trim().is_empty() && !has_tool_data {
-                continue;
-            }
-
-            let role_str = match &msg.role {
-                MessageRole::User => "user",
-                MessageRole::Assistant => "assistant",
-                MessageRole::System => "system",
-                MessageRole::Tool => "toolResult",
-                MessageRole::Other(r) => r.as_str(),
-            };
-
-            // The pipeline has described calls and results in the text. A
-            // session that didn't come through it can lack one.
-            let effective_content = if msg.content.trim().is_empty() {
-                msg.tool_text()
-            } else {
-                msg.content.clone()
-            };
-
-            // Build content: always an array of typed blocks so Pi's JS
-            // `message.content.some(...)` never receives a plain string.
-            // No toolCall blocks, since the text names the calls.
-            let blocks = vec![serde_json::json!({
-                "type": "text",
-                "text": effective_content,
-            })];
-            let content = serde_json::Value::Array(blocks);
-
-            let mut inner = serde_json::json!({
-                "role": role_str,
-                "content": content,
-            });
-            if let Some(ref author) = msg.author {
-                inner["model"] = serde_json::Value::String(author.clone());
-            }
-
-            inner["usage"] = pi_usage(
-                msg.extra
-                    .get("message")
-                    .and_then(|m| m.get("usage"))
-                    .or_else(|| msg.extra.get("usage")),
-            );
-
-            let ts_str = msg
-                .timestamp
-                .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
-                .map(|dt| dt.to_string())
-                .unwrap_or_else(|| jiff::Timestamp::now().to_string());
-
-            let entry = serde_json::json!({
-                "type": "message",
-                "timestamp": ts_str,
-                "message": inner,
-            });
-            lines.push(serde_json::to_string(&entry)?);
+        let mut file_content = String::new();
+        for entry in &entries {
+            file_content.push_str(&serde_json::to_string(entry)?);
+            file_content.push('\n');
         }
-
-        let file_content = lines.join("\n") + "\n";
         let outcome = crate::pipeline::atomic_write(
             &target_path,
             file_content.as_bytes(),
@@ -643,6 +621,248 @@ impl Provider for PiAgent {
         });
         Self::open_command(&path)
     }
+
+    fn stores_tool_blocks(&self) -> bool {
+        true
+    }
+}
+
+/// A model as Pi names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PiModel {
+    provider: String,
+    api: String,
+    id: String,
+}
+
+impl PiModel {
+    fn new(provider: &str, api: &str, id: &str) -> Self {
+        Self {
+            provider: provider.to_string(),
+            api: api.to_string(),
+            id: id.to_string(),
+        }
+    }
+
+    /// Find a model of one of the large families by its name. Pi opens the
+    /// session with it if the user is signed in to the provider. `openai` is
+    /// the provider for OpenAI's models, see [`openai_provider`].
+    fn from_name(name: &str, openai: &str) -> Option<Self> {
+        // Some tools name the provider first, as in `anthropic/claude-…`.
+        let id = name.rsplit('/').next().unwrap_or(name);
+        let lower = id.to_ascii_lowercase();
+        let is_any = |families: &[&str]| families.iter().any(|start| lower.starts_with(start));
+
+        let (provider, api) = if is_any(&["claude-"]) {
+            ("anthropic", "anthropic-messages")
+        } else if is_any(&["gpt-oss"]) {
+            // OpenAI doesn't serve its open models.
+            return None;
+        } else if is_any(&["gpt-", "chatgpt-", "codex-", "o1", "o3", "o4"]) {
+            let api = if openai == "openai-codex" {
+                "openai-codex-responses"
+            } else {
+                "openai-responses"
+            };
+            (openai, api)
+        } else if is_any(&["gemini-"]) {
+            ("google", "google-generative-ai")
+        } else if is_any(&["grok-"]) {
+            ("xai", "openai-responses")
+        } else {
+            return None;
+        };
+        Some(Self::new(provider, api, id))
+    }
+
+    /// The model in a record that is already in Pi's form.
+    fn from_record(msg: &CanonicalMessage) -> Option<Self> {
+        let record = msg.extra.get("message")?;
+        let field = |name: &str| record.get(name)?.as_str();
+        let id = field("model").filter(|id| msg.model() == Some(*id))?;
+        Some(Self::new(field("provider")?, field("api")?, id))
+    }
+}
+
+/// Which of Pi's two providers for OpenAI's models to name. `openai-codex` is
+/// the service Codex uses with a ChatGPT plan. The user's default provider in
+/// Pi decides if it is one of the two, and else where the session is from.
+fn openai_provider(default_provider: Option<&str>, source: &str) -> &'static str {
+    match default_provider {
+        Some("openai-codex") => "openai-codex",
+        Some("openai") => "openai",
+        _ if source == "codex" => "openai-codex",
+        _ => "openai",
+    }
+}
+
+fn iso_time(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .unwrap_or_else(|_| jiff::Timestamp::now())
+        .to_string()
+}
+
+/// Add an entry that continues the one before it. The header is not part of
+/// that chain.
+fn push_entry(entries: &mut Vec<serde_json::Value>, timestamp: i64, mut entry: serde_json::Value) {
+    let id = |n: usize| format!("{n:08x}");
+    let position = entries.len();
+    entry["id"] = id(position).into();
+    entry["parentId"] = (position > 1).then(|| id(position - 1)).into();
+    entry["timestamp"] = iso_time(timestamp).into();
+    entries.push(entry);
+}
+
+/// The lines of a session file.
+///
+/// Pi wants more than casr knows about most sessions: every answer names its
+/// model with provider and API, and every result its tool. Pi has one message
+/// for each result, so what belongs to one message here can take several
+/// entries, marked with [`CASR_CONTINUES_FIELD`] from the second on.
+fn session_entries(
+    session: &CanonicalSession,
+    session_id: &str,
+    workspace: &Path,
+    openai: &str,
+) -> Vec<serde_json::Value> {
+    let mut clock = session
+        .started_at
+        .or_else(|| session.messages.iter().find_map(|msg| msg.timestamp))
+        .unwrap_or_else(|| jiff::Timestamp::now().as_millisecond());
+    let mut entries = vec![serde_json::json!({
+        "type": "session",
+        "version": FORMAT_VERSION,
+        "id": session_id,
+        "timestamp": iso_time(clock),
+        "cwd": workspace.to_string_lossy(),
+    })];
+
+    let session_model = session.model_name.as_deref().and_then(|name| {
+        session
+            .messages
+            .iter()
+            .filter_map(PiModel::from_record)
+            .find(|model| model.id == name)
+            .or_else(|| PiModel::from_name(name, openai))
+    });
+    if let Some(model) = &session_model {
+        let change = serde_json::json!({
+            "type": "model_change",
+            "provider": model.provider,
+            "modelId": model.id,
+        });
+        push_entry(&mut entries, clock, change);
+    }
+    let session_model = session_model.unwrap_or_else(|| {
+        let name = session.model_name.as_deref().unwrap_or(UNKNOWN);
+        PiModel::new(UNKNOWN, UNKNOWN, name)
+    });
+
+    let mut tool_names: HashMap<String, String> = HashMap::new();
+    // Calls without an ID get one, and so do the results that follow them.
+    let mut made_up_ids: VecDeque<String> = VecDeque::new();
+
+    for msg in &session.messages {
+        let has_tool_data = !msg.tool_calls.is_empty() || !msg.tool_results.is_empty();
+        if msg.content.trim().is_empty() && !has_tool_data {
+            continue;
+        }
+        clock = msg.timestamp.unwrap_or(clock);
+
+        // Always blocks: Pi fails on an answer whose content is a string.
+        let mut blocks = Vec::new();
+        if !msg.content.is_empty() {
+            blocks.push(serde_json::json!({"type": "text", "text": msg.content}));
+        }
+
+        let spoken = if msg.role == MessageRole::Assistant {
+            if !msg.tool_calls.is_empty() {
+                made_up_ids.clear();
+            }
+            for (n, call) in msg.tool_calls.iter().enumerate() {
+                let id = call.id.clone().filter(|id| !id.is_empty());
+                let id = id.unwrap_or_else(|| {
+                    let id = format!("casr_{}_{n}", entries.len());
+                    made_up_ids.push_back(id.clone());
+                    id
+                });
+                blocks.push(serde_json::json!({
+                    "type": "toolCall",
+                    "id": id,
+                    "name": call.name,
+                    "arguments": coerce_tool_input(&call.arguments),
+                }));
+                tool_names.insert(id, call.name.clone());
+            }
+
+            let model = PiModel::from_record(msg)
+                .or_else(|| {
+                    let name = msg.model()?;
+                    let model = PiModel::from_name(name, openai);
+                    Some(model.unwrap_or_else(|| PiModel::new(UNKNOWN, UNKNOWN, name)))
+                })
+                .unwrap_or_else(|| session_model.clone());
+            let usage = msg
+                .extra
+                .get("message")
+                .and_then(|m| m.get("usage"))
+                .or_else(|| msg.extra.get("usage"));
+            serde_json::json!({
+                "role": "assistant",
+                "content": blocks,
+                "api": model.api,
+                "provider": model.provider,
+                "model": model.id,
+                "usage": pi_usage(usage),
+                "stopReason": if msg.tool_calls.is_empty() { "stop" } else { "toolUse" },
+            })
+        } else {
+            // Pi leaves out messages with a role it doesn't know, and a
+            // `toolResult` needs its call, so all other text is the user's.
+            let role = if msg.role == MessageRole::System {
+                "system"
+            } else {
+                "user"
+            };
+            serde_json::json!({"role": role, "content": blocks})
+        };
+
+        let mut parts: Vec<serde_json::Value> = msg
+            .tool_results
+            .iter()
+            .map(|result| {
+                let id = result.call_id.clone().filter(|id| !id.is_empty());
+                let id = id.or_else(|| made_up_ids.pop_front()).unwrap_or_default();
+                serde_json::json!({
+                    "role": "toolResult",
+                    "toolName": tool_names.get(&id).map_or(UNKNOWN, String::as_str),
+                    "toolCallId": id,
+                    "content": [{"type": "text", "text": result.content}],
+                    "isError": result.is_error,
+                })
+            })
+            .collect();
+        if spoken["content"] != serde_json::json!([]) {
+            // Results come right after the turn with the calls, so ahead of
+            // what the user wrote with them.
+            let at = if msg.role == MessageRole::Assistant {
+                0
+            } else {
+                parts.len()
+            };
+            parts.insert(at, spoken);
+        }
+
+        for (n, mut part) in parts.into_iter().enumerate() {
+            part["timestamp"] = clock.into();
+            let mut entry = serde_json::json!({"type": "message", "message": part});
+            if n > 0 {
+                entry[CASR_CONTINUES_FIELD] = true.into();
+            }
+            push_entry(&mut entries, clock, entry);
+        }
+    }
+    entries
 }
 
 /// The `usage` of a message, in the full shape Pi expects. Pi's footer sums
@@ -1118,155 +1338,298 @@ mod tests {
     // Writer tests
     // -----------------------------------------------------------------------
 
-    fn write_and_read_back(session: &CanonicalSession) -> CanonicalSession {
-        let tmp = tempfile::tempdir().unwrap();
-        // Ensure filename has underscore (Pi-Agent convention).
-        let sid = if session.session_id.contains('_') {
-            session.session_id.clone()
-        } else {
-            format!("2025-01-01T00-00-00_{}", session.session_id)
+    fn message(role: MessageRole, text: &str) -> CanonicalMessage {
+        CanonicalMessage {
+            idx: 0,
+            role,
+            content: text.to_string(),
+            timestamp: None,
+            author: None,
+            tool_calls: vec![],
+            tool_results: vec![],
+            extra: json!({}),
+        }
+    }
+
+    fn call(id: Option<&str>, name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.map(String::from),
+            name: name.to_string(),
+            arguments,
+        }
+    }
+
+    fn result(id: Option<&str>, content: &str, is_error: bool) -> ToolResult {
+        ToolResult {
+            call_id: id.map(String::from),
+            content: content.to_string(),
+            is_error,
+        }
+    }
+
+    fn session(model: Option<&str>, messages: Vec<CanonicalMessage>) -> CanonicalSession {
+        CanonicalSession {
+            session_id: "source".to_string(),
+            provider_slug: "claude-code".to_string(),
+            workspace: Some("/data/app".into()),
+            title: None,
+            started_at: Some(1_700_000_000_000),
+            ended_at: None,
+            messages,
+            metadata: json!({}),
+            source_path: PathBuf::new(),
+            model_name: model.map(String::from),
+        }
+    }
+
+    fn entries_of(session: &CanonicalSession) -> Vec<serde_json::Value> {
+        session_entries(session, "new-id", Path::new("/data/app"), "openai")
+    }
+
+    fn read_entries(entries: &[serde_json::Value]) -> CanonicalSession {
+        let lines: Vec<String> = entries.iter().map(ToString::to_string).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        read_piagent(&lines)
+    }
+
+    /// The whole file, as Pi's `docs/session-format.md` describes it.
+    #[test]
+    fn sessions_are_written_in_version_3_of_pis_format() {
+        let mut calls = message(MessageRole::Assistant, "Let me look.");
+        calls.timestamp = Some(1_700_000_001_000);
+        calls.author = Some("claude-opus-5-5".to_string());
+        calls.tool_calls = vec![
+            call(Some("t1"), "Read", json!({"file_path": "a"})),
+            call(Some("t2"), "shell", json!("{\"command\": \"ls\"}")),
+        ];
+        let mut results = message(MessageRole::User, "Stop after this.");
+        results.timestamp = Some(1_700_000_002_500);
+        results.tool_results = vec![
+            result(Some("t1"), "one", false),
+            result(Some("t2"), "no", true),
+        ];
+        let original = session(
+            Some("claude-opus-5-5"),
+            vec![message(MessageRole::User, "Fix it"), calls, results],
+        );
+
+        let start = "2023-11-14T22:13:20Z";
+        let later = "2023-11-14T22:13:22.5Z";
+        let entries = entries_of(&original);
+        assert_eq!(
+            serde_json::Value::from(entries.clone()),
+            json!([
+                {"type": "session", "version": 3, "id": "new-id", "timestamp": start, "cwd": "/data/app"},
+                {"type": "model_change", "id": "00000001", "parentId": null, "timestamp": start,
+                 "provider": "anthropic", "modelId": "claude-opus-5-5"},
+                {"type": "message", "id": "00000002", "parentId": "00000001", "timestamp": start,
+                 "message": {"role": "user", "content": [{"type": "text", "text": "Fix it"}],
+                             "timestamp": 1_700_000_000_000_i64}},
+                {"type": "message", "id": "00000003", "parentId": "00000002",
+                 "timestamp": "2023-11-14T22:13:21Z",
+                 "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Let me look."},
+                        {"type": "toolCall", "id": "t1", "name": "Read", "arguments": {"file_path": "a"}},
+                        {"type": "toolCall", "id": "t2", "name": "shell", "arguments": {"command": "ls"}},
+                    ],
+                    "api": "anthropic-messages", "provider": "anthropic", "model": "claude-opus-5-5",
+                    "usage": pi_usage(None), "stopReason": "toolUse",
+                    "timestamp": 1_700_000_001_000_i64}},
+                {"type": "message", "id": "00000004", "parentId": "00000003", "timestamp": later,
+                 "message": {"role": "toolResult", "toolCallId": "t1", "toolName": "Read",
+                             "content": [{"type": "text", "text": "one"}], "isError": false,
+                             "timestamp": 1_700_000_002_500_i64}},
+                {"type": "message", "id": "00000005", "parentId": "00000004", "timestamp": later,
+                 "casr_continues": true,
+                 "message": {"role": "toolResult", "toolCallId": "t2", "toolName": "shell",
+                             "content": [{"type": "text", "text": "no"}], "isError": true,
+                             "timestamp": 1_700_000_002_500_i64}},
+                {"type": "message", "id": "00000006", "parentId": "00000005", "timestamp": later,
+                 "casr_continues": true,
+                 "message": {"role": "user", "content": [{"type": "text", "text": "Stop after this."}],
+                             "timestamp": 1_700_000_002_500_i64}},
+            ])
+        );
+
+        let readback = read_entries(&entries);
+        assert_eq!(readback.session_id, "new-id");
+        assert_eq!(readback.workspace, original.workspace);
+        assert_eq!(readback.model_name, original.model_name);
+        assert_eq!(readback.started_at, original.started_at);
+        assert_eq!(readback.messages.len(), 3);
+        for (read, wrote) in readback.messages.iter().zip(&original.messages) {
+            assert_eq!(read.content, wrote.content);
+            assert_eq!(read.author, wrote.author);
+            assert_eq!(read.tool_results, wrote.tool_results);
+            assert_eq!(read.tool_calls.len(), wrote.tool_calls.len());
+        }
+    }
+
+    #[test]
+    fn models_are_named_as_in_pi() {
+        for (name, expected) in [
+            (
+                "claude-opus-5-5",
+                Some(("anthropic", "anthropic-messages", "claude-opus-5-5")),
+            ),
+            (
+                "anthropic/claude-haiku-5-5",
+                Some(("anthropic", "anthropic-messages", "claude-haiku-5-5")),
+            ),
+            (
+                "gpt-6.2-sol",
+                Some(("openai", "openai-responses", "gpt-6.2-sol")),
+            ),
+            ("o3", Some(("openai", "openai-responses", "o3"))),
+            (
+                "models/gemini-4-neon",
+                Some(("google", "google-generative-ai", "gemini-4-neon")),
+            ),
+            ("grok-4.7", Some(("xai", "openai-responses", "grok-4.7"))),
+            ("gpt-oss:20b", None),
+            ("qwen3.5:4b", None),
+            ("", None),
+        ] {
+            let expected = expected.map(|(provider, api, id)| PiModel::new(provider, api, id));
+            assert_eq!(PiModel::from_name(name, "openai"), expected, "{name}");
+        }
+        let codex = PiModel::from_name("gpt-6.2-sol", "openai-codex").unwrap();
+        assert_eq!(codex.provider, "openai-codex");
+        assert_eq!(codex.api, "openai-codex-responses");
+
+        for (default_provider, source, expected) in [
+            (None, "claude-code", "openai"),
+            (None, "codex", "openai-codex"),
+            (Some("ollama"), "codex", "openai-codex"),
+            (Some("openai"), "codex", "openai"),
+            (Some("openai-codex"), "opencode", "openai-codex"),
+        ] {
+            assert_eq!(
+                openai_provider(default_provider, source),
+                expected,
+                "{default_provider:?}, {source}"
+            );
+        }
+    }
+
+    /// Pi opens a session with the model of the last answer, and warns about
+    /// `undefined/undefined` if that answer names none.
+    #[test]
+    fn every_answer_names_a_model() {
+        let models = |session: &CanonicalSession| -> Vec<[String; 2]> {
+            entries_of(session)
+                .iter()
+                .filter(|entry| entry["message"]["role"] == "assistant")
+                .map(|entry| {
+                    assert!(entry["message"]["api"].is_string());
+                    ["provider", "model"]
+                        .map(|name| entry["message"][name].as_str().unwrap().to_string())
+                })
+                .collect()
         };
-        let target = tmp.path().join(format!("{sid}.jsonl"));
-        let provider = PiAgent;
+        let answer = |author: Option<&str>| {
+            let mut answer = message(MessageRole::Assistant, "Hi");
+            answer.author = author.map(String::from);
+            answer
+        };
+        let answers = vec![
+            answer(None),
+            answer(Some("reasoning")),
+            answer(Some("qwen3.5:4b")),
+            answer(Some("gemini-4-neon")),
+        ];
 
-        let mut lines: Vec<String> = Vec::new();
-
-        let workspace = session
-            .workspace
-            .as_ref()
-            .and_then(|w| w.to_str())
-            .unwrap_or("/tmp");
-        let header = json!({
-            "type": "session",
-            "id": sid,
-            "timestamp": session.started_at
-                .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
-                .map(|dt| dt.to_string())
-                .unwrap_or_else(|| jiff::Timestamp::now().to_string()),
-            "cwd": workspace,
-        });
-        lines.push(serde_json::to_string(&header).unwrap());
-
-        for msg in &session.messages {
-            let role_str = match &msg.role {
-                MessageRole::User => "user",
-                MessageRole::Assistant => "assistant",
-                MessageRole::System => "system",
-                MessageRole::Tool => "toolResult",
-                MessageRole::Other(r) => r.as_str(),
-            };
-            let ts_str = msg
-                .timestamp
-                .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
-                .map(|dt| dt.to_string())
-                .unwrap_or_else(|| jiff::Timestamp::now().to_string());
-
-            let mut blocks = vec![json!({"type": "text", "text": msg.content})];
-            for tc in &msg.tool_calls {
-                blocks.push(json!({
-                    "type": "toolCall",
-                    "name": tc.name,
-                    "arguments": tc.arguments,
-                }));
-            }
-            let content = serde_json::Value::Array(blocks);
-
-            let mut inner = json!({"role": role_str, "content": content});
-            if let Some(ref author) = msg.author {
-                inner["model"] = serde_json::Value::String(author.clone());
-            }
-
-            let entry = json!({
-                "type": "message",
-                "timestamp": ts_str,
-                "message": inner,
-            });
-            lines.push(serde_json::to_string(&entry).unwrap());
+        let known = session(Some("claude-opus-5-5"), answers.clone());
+        let claude = ["anthropic", "claude-opus-5-5"];
+        let named = [["unknown", "qwen3.5:4b"], ["google", "gemini-4-neon"]];
+        assert_eq!(models(&known), [claude, claude, named[0], named[1]]);
+        for (model, shown) in [(None, "unknown"), (Some("my-model"), "my-model")] {
+            let session = session(model, answers.clone());
+            let unknown = ["unknown", shown];
+            assert_eq!(models(&session), [unknown, unknown, named[0], named[1]]);
+            let changes = |entry: &serde_json::Value| entry["type"] == "model_change";
+            assert!(!entries_of(&session).iter().any(changes), "{model:?}");
         }
 
-        std::fs::write(&target, lines.join("\n") + "\n").unwrap();
-        provider.read_session(&target).unwrap()
+        // The placeholder isn't taken for a model.
+        let readback = read_entries(&entries_of(&session(None, vec![answer(None)])));
+        assert_eq!(readback.messages[0].author, None);
+        assert_eq!(readback.model_name, None);
+
+        // A session of Pi keeps the provider and API it has.
+        let mut own = answer(Some("qwen3.5:4b"));
+        own.extra = json!({"message": {
+            "provider": "ollama", "api": "openai-completions", "model": "qwen3.5:4b"}});
+        let entries = entries_of(&session(Some("qwen3.5:4b"), vec![own]));
+        assert_eq!(entries[1]["provider"], "ollama");
+        assert_eq!(entries[2]["message"]["provider"], "ollama");
+        assert_eq!(entries[2]["message"]["api"], "openai-completions");
+    }
+
+    /// Pi leaves out messages with other roles, and a `toolResult` without its
+    /// call breaks the history.
+    #[test]
+    fn text_gets_a_role_pi_sends_to_the_model() {
+        for (role, expected) in [
+            (MessageRole::User, "user"),
+            (MessageRole::System, "system"),
+            (MessageRole::Tool, "user"),
+            (MessageRole::Other("info".to_string()), "user"),
+        ] {
+            let entries = entries_of(&session(None, vec![message(role.clone(), "Text")]));
+            assert_eq!(entries[1]["message"]["role"], expected, "{role:?}");
+            assert!(entries[1]["message"]["content"].is_array(), "{role:?}");
+        }
     }
 
     #[test]
-    fn writer_roundtrip() {
-        let original = CanonicalSession {
-            session_id: "roundtrip_test".to_string(),
-            provider_slug: "claude-code".to_string(),
-            workspace: Some(PathBuf::from("/home/user/project")),
-            title: Some("Test".to_string()),
-            started_at: Some(1_700_000_000_000),
-            ended_at: Some(1_700_001_000_000),
-            messages: vec![
-                CanonicalMessage {
-                    idx: 0,
-                    role: MessageRole::User,
-                    content: "Fix the bug".to_string(),
-                    timestamp: Some(1_700_000_000_000),
-                    author: None,
-                    tool_calls: vec![],
-                    tool_results: vec![],
-                    extra: json!({}),
-                },
-                CanonicalMessage {
-                    idx: 1,
-                    role: MessageRole::Assistant,
-                    content: "I'll fix it now.".to_string(),
-                    timestamp: Some(1_700_000_500_000),
-                    author: Some("claude-3-opus".to_string()),
-                    tool_calls: vec![],
-                    tool_results: vec![],
-                    extra: json!({}),
-                },
-            ],
-            metadata: json!({"source": "claude-code"}),
-            source_path: PathBuf::from("/tmp/test.jsonl"),
-            model_name: None,
-        };
+    fn calls_without_an_id_get_one_that_their_results_share() {
+        let mut calls = message(MessageRole::Assistant, "");
+        calls.tool_calls = vec![
+            call(None, "Read", json!({})),
+            call(Some(""), "Write", serde_json::Value::Null),
+        ];
+        let mut results = message(MessageRole::Tool, "");
+        results.tool_results = vec![result(None, "one", false), result(None, "two", false)];
+        let entries = entries_of(&session(None, vec![calls, results]));
 
-        let readback = write_and_read_back(&original);
-        assert_eq!(readback.messages.len(), 2);
-        assert_eq!(readback.messages[0].role, MessageRole::User);
-        assert_eq!(readback.messages[0].content, "Fix the bug");
-        assert_eq!(readback.messages[1].role, MessageRole::Assistant);
-        assert_eq!(readback.messages[1].content, "I'll fix it now.");
-        assert_eq!(
-            readback.messages[1].author,
-            Some("claude-3-opus".to_string())
-        );
+        let blocks = &entries[1]["message"]["content"];
+        assert_eq!(blocks[1]["arguments"], json!({}));
+        assert_ne!(blocks[0]["id"], blocks[1]["id"]);
+        for (n, name) in ["Read", "Write"].iter().enumerate() {
+            let result = &entries[2 + n]["message"];
+            assert_eq!(result["toolCallId"], blocks[n]["id"]);
+            assert_eq!(result["toolName"], *name);
+        }
     }
 
     #[test]
-    fn writer_tool_calls_preserved() {
-        let original = CanonicalSession {
-            session_id: "tc_test".to_string(),
-            provider_slug: "test".to_string(),
-            workspace: None,
-            title: None,
-            started_at: None,
-            ended_at: None,
-            messages: vec![CanonicalMessage {
-                idx: 0,
-                role: MessageRole::Assistant,
-                content: "Let me check.".to_string(),
-                timestamp: Some(1_700_000_000_000),
-                author: None,
-                tool_calls: vec![ToolCall {
-                    id: None,
-                    name: "bash".to_string(),
-                    arguments: json!({"command": "ls"}),
-                }],
-                tool_results: vec![],
-                extra: json!({}),
-            }],
-            metadata: json!({}),
-            source_path: PathBuf::from("/tmp/test.jsonl"),
-            model_name: None,
-        };
+    fn working_directories_get_the_folders_pi_looks_in() {
+        for (workspace, folder) in [
+            ("/data/app", "--data-app--"),
+            ("/data/app/", "--data-app--"),
+            ("/data/my app/a:b", "--data-my app-a-b--"),
+            ("C:\\work\\app", "--C--work-app--"),
+            ("/", "----"),
+        ] {
+            assert_eq!(workspace_folder(Path::new(workspace)), folder);
+        }
 
-        let readback = write_and_read_back(&original);
-        assert_eq!(readback.messages[0].tool_calls.len(), 1);
-        assert_eq!(readback.messages[0].tool_calls[0].name, "bash");
+        // Pi puts everything in one folder if the user chose that folder.
+        let folder_with = |name: &str| {
+            let variable = |asked: &str| (asked == name).then(|| PathBuf::from("/pi"));
+            resolve_sessions_dir(variable, Path::new("/nobody"), Path::new("/work"))
+                .folder_of(Path::new("/work"))
+        };
+        for (name, folder) in [
+            ("PI_AGENT_HOME", "/pi/sessions/--work--"),
+            ("PI_CODING_AGENT_DIR", "/pi/sessions/--work--"),
+            ("PI_CODING_AGENT_SESSION_DIR", "/pi"),
+        ] {
+            assert_eq!(folder_with(name), Path::new(folder), "{name}");
+        }
     }
 
     #[test]
@@ -1280,128 +1643,6 @@ mod tests {
         ] {
             assert_eq!(PiAgent::open_command(Path::new(path)), command);
         }
-    }
-
-    /// Regression test for issue #9: Codex→Pi session resumption crashed Pi
-    /// with `TypeError: message.content.some is not a function` because plain-
-    /// string content was written instead of the array Pi expects.
-    #[test]
-    fn writer_content_always_array_not_plain_string() {
-        let tmp = tempfile::tempdir().unwrap();
-        let provider = PiAgent;
-        let session = CanonicalSession {
-            session_id: "2025-01-01T00-00-00_test".to_string(),
-            provider_slug: "codex".to_string(),
-            workspace: None,
-            title: None,
-            started_at: None,
-            ended_at: None,
-            messages: vec![
-                CanonicalMessage {
-                    idx: 0,
-                    role: MessageRole::User,
-                    content: "Hello from Codex".to_string(),
-                    timestamp: Some(1_700_000_000_000),
-                    author: None,
-                    tool_calls: vec![],
-                    tool_results: vec![],
-                    extra: json!({}),
-                },
-                CanonicalMessage {
-                    idx: 1,
-                    role: MessageRole::Assistant,
-                    content: "Hi there".to_string(),
-                    timestamp: Some(1_700_000_001_000),
-                    author: None,
-                    tool_calls: vec![],
-                    tool_results: vec![],
-                    extra: json!({}),
-                },
-                CanonicalMessage {
-                    idx: 2,
-                    role: MessageRole::System,
-                    content: "You are a helpful assistant".to_string(),
-                    timestamp: None,
-                    author: None,
-                    tool_calls: vec![],
-                    tool_results: vec![],
-                    extra: json!({}),
-                },
-            ],
-            metadata: json!({}),
-            source_path: std::path::PathBuf::from("/tmp/codex.jsonl"),
-            model_name: None,
-        };
-
-        // Write using the real write_session path.
-        std::fs::create_dir_all(tmp.path()).unwrap();
-        // Override home to write into tmp.
-        let sessions_dir = tmp.path().to_path_buf();
-        let target = sessions_dir.join("2025-01-01T00-00-00_test.jsonl");
-
-        // Build manually the same way write_session does.
-        let mut lines: Vec<String> = Vec::new();
-        lines.push(
-            serde_json::to_string(&json!({
-                "type": "session", "id": "2025-01-01T00-00-00_test",
-                "timestamp": jiff::Timestamp::now().to_string(),
-                "cwd": "/tmp",
-            }))
-            .unwrap(),
-        );
-
-        for msg in &session.messages {
-            let role_str = match &msg.role {
-                MessageRole::User => "user",
-                MessageRole::Assistant => "assistant",
-                MessageRole::System => "system",
-                MessageRole::Tool => "toolResult",
-                MessageRole::Other(r) => r.as_str(),
-            };
-            let mut blocks = vec![json!({"type": "text", "text": msg.content})];
-            for tc in &msg.tool_calls {
-                blocks.push(json!({
-                    "type": "toolCall",
-                    "name": tc.name,
-                    "arguments": tc.arguments,
-                }));
-            }
-            let content = serde_json::Value::Array(blocks);
-            let inner = json!({"role": role_str, "content": content});
-            lines.push(
-                serde_json::to_string(&json!({
-                    "type": "message",
-                    "timestamp": jiff::Timestamp::now().to_string(),
-                    "message": inner,
-                }))
-                .unwrap(),
-            );
-        }
-        std::fs::write(&target, lines.join("\n") + "\n").unwrap();
-
-        // Now verify every message entry has content as an array, not a string.
-        let raw = std::fs::read_to_string(&target).unwrap();
-        for line in raw.lines() {
-            let val: serde_json::Value = serde_json::from_str(line).unwrap();
-            if val.get("type").and_then(|t| t.as_str()) == Some("message") {
-                let content = &val["message"]["content"];
-                assert!(
-                    content.is_array(),
-                    "expected content to be array, got: {content}"
-                );
-                // Must not be a plain string — that would crash Pi's .some() call.
-                assert!(
-                    !content.is_string(),
-                    "content must never be a plain string (Pi #9)"
-                );
-            }
-        }
-
-        // Also verify the readback works correctly.
-        let readback = provider.read_session(&target).unwrap();
-        assert_eq!(readback.messages[0].content, "Hello from Codex");
-        assert_eq!(readback.messages[1].content, "Hi there");
-        assert_eq!(readback.messages[2].content, "You are a helpful assistant");
     }
 
     // -----------------------------------------------------------------------
