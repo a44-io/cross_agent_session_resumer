@@ -217,7 +217,7 @@ fn roundtrip_2x_session_into_claude_code_keeps_transcript() {
     let _lock = ENV.lock().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let source = read_v2_fixture(tmp.path());
-    assert_eq!(source.messages.len(), 8, "model-switched is skipped");
+    assert_eq!(source.messages.len(), 10, "model-switched is skipped");
     let kinds: Vec<&str> = source
         .messages
         .iter()
@@ -227,6 +227,9 @@ fn roundtrip_2x_session_into_claude_code_keeps_transcript() {
         kinds,
         [
             "user",
+            // One message: the thinking, both calls, and the answer.
+            "assistant",
+            "assistant",
             "assistant",
             "shell",
             "synthetic",
@@ -267,7 +270,11 @@ fn roundtrip_2x_session_into_claude_code_keeps_transcript() {
     assert_eq!(readback.workspace, source.workspace);
 
     // Spot-check the settled tool pair and the error flag on the CC side.
-    let assistant = &readback.messages[1];
+    assert_eq!(source.messages[1].author.as_deref(), Some("reasoning"));
+    assert_eq!(source.messages[1].content, "Read it first.");
+    assert_eq!(readback.messages[3].content, "main is empty.");
+    let assistant = &readback.messages[2];
+    assert_eq!(assistant.content, "");
     assert_eq!(assistant.tool_calls[0].id.as_deref(), Some("call_it_1"));
     assert_eq!(assistant.tool_calls[0].arguments["filePath"], "src/main.rs");
     assert_eq!(assistant.tool_results[0].content, "fn main() {}");
@@ -276,12 +283,80 @@ fn roundtrip_2x_session_into_claude_code_keeps_transcript() {
         assistant.tool_results[1].content,
         "Tool.Error: no such file"
     );
-    assert!(readback.messages[2].content.contains("Command:\nls src"));
+    assert!(readback.messages[4].content.contains("Command:\nls src"));
     assert!(
-        readback.messages[5]
+        readback.messages[7]
             .content
             .contains("We looked at main.rs.")
     );
+}
+
+/// The same session through the CLI: the counts agree, the answer comes after
+/// the results, and the thinking is only there on request.
+#[test]
+fn the_cli_keeps_the_order_and_leaves_the_thinking_out() {
+    let _lock = ENV.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("opencode.db");
+    create_v2_db(&db_path, tmp.path());
+    let casr = |args: &[&str]| -> serde_json::Value {
+        #[allow(deprecated)]
+        let mut command = assert_cmd::Command::cargo_bin("casr").unwrap();
+        let output = command
+            .env("HOME", tmp.path())
+            .env("OPENCODE_DB_PATH", &db_path)
+            .env("CLAUDE_HOME", tmp.path().join("claude"))
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:#?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let list = casr(&["list", "--all", "--provider", "opencode"]);
+    assert_eq!(list["items"][0]["messages"], 10, "{list:#}");
+    assert_eq!(casr(&["info", SESSION_ID])["messages"], 10);
+
+    // What the model said and got, in the order of the written file.
+    let written = |flags: &[&str]| -> Vec<String> {
+        let args = [&["resume", "cc", SESSION_ID, "--source", "opc"], flags].concat();
+        let report = casr(&args);
+        let path = report["written_paths"][0].as_str().unwrap();
+        let file = std::fs::read_to_string(path).unwrap();
+        let mut steps = Vec::new();
+        for line in file.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            for block in record["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                steps.extend(match block["type"].as_str() {
+                    Some("tool_use") => Some(format!("call {}", block["id"].as_str().unwrap())),
+                    Some("tool_result") => {
+                        Some(format!("result {}", block["tool_use_id"].as_str().unwrap()))
+                    }
+                    Some("text") if record["type"] == "assistant" => {
+                        block["text"].as_str().map(String::from)
+                    }
+                    _ => None,
+                });
+            }
+        }
+        steps
+    };
+    let steps = [
+        "call call_it_1",
+        "call call_it_2",
+        "result call_it_1",
+        "result call_it_2",
+        "main is empty.",
+        "Done.",
+    ];
+    assert_eq!(written(&[]), steps);
+    let with_thinking = written(&["--keep-reasoning"]);
+    assert_eq!(with_thinking[0], "Read it first.");
+    assert_eq!(with_thinking[1..], steps);
 }
 
 /// 2.x → 2.x: casr adds the copy through OpenCode's own import. The text of
@@ -314,7 +389,8 @@ fn a_live_2x_db_gets_a_copy_through_opencodes_import() {
     };
     assert_eq!(texts(&copy), texts(&source));
     assert_eq!(copy.workspace, source.workspace);
-    let results = |session: &CanonicalSession| session.messages[1].tool_results.clone();
+    assert_eq!(copy.messages[1].author.as_deref(), Some("reasoning"));
+    let results = |session: &CanonicalSession| session.messages[2].tool_results.clone();
     assert_eq!(results(&copy), results(&source));
 
     let again = OpenCode.read_session(&source.source_path).expect("source");

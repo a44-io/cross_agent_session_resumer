@@ -120,6 +120,16 @@ impl DbSchema {
 const DB_FILENAME: &str = "opencode.db";
 const DATA_DIRNAME: &str = ".opencode";
 
+/// The author of a message that is the model's thinking.
+const REASONING: &str = "reasoning";
+
+/// What `extra` names the stored message with.
+const ID_FIELDS: [&str; 3] = [
+    "opencode_message_id",
+    "opencode_message_type",
+    "opencode_seq",
+];
+
 /// Where to look for OpenCode databases. casr fills this from the environment;
 /// unit tests name their own folders, so they never see a real database.
 #[derive(Debug, Default)]
@@ -612,7 +622,7 @@ CREATE INDEX IF NOT EXISTS idx_files_session_id ON files (session_id);
     /// | `type`                                                   | canonical                                          |
     /// |----------------------------------------------------------|----------------------------------------------------|
     /// | `user`                                                   | User: `text` plus `[file: …]` attachment markers    |
-    /// | `assistant`                                              | Assistant: `content[]` text / reasoning / tool parts |
+    /// | `assistant`                                              | Assistant: `content[]` text / reasoning / tool parts, as one or more messages (see [`Segments`]) |
     /// | `system`                                                 | System: `text`                                     |
     /// | `synthetic`, `skill`                                     | Tool: injected context, not typed by the user       |
     /// | `shell`                                                  | Tool: the command and its captured output (background shells skipped) |
@@ -714,7 +724,7 @@ CREATE INDEX IF NOT EXISTS idx_files_session_id ON files (session_id);
             };
 
             if turn.role == MessageRole::Assistant
-                && let Some(model_id) = &turn.author
+                && let Some(model_id) = &turn.model
             {
                 *model_counts.entry(model_id.clone()).or_insert(0) += 1;
             }
@@ -723,21 +733,19 @@ CREATE INDEX IF NOT EXISTS idx_files_session_id ON files (session_id);
             // the attachment structure in `extra` but not the bytes.
             strip_v2_attachment_payloads(&mut data);
 
-            messages.push(CanonicalMessage {
-                idx: 0,
-                role: turn.role,
-                content: turn.content,
-                timestamp,
-                author: turn.author,
-                tool_calls: turn.tool_calls,
-                tool_results: turn.tool_results,
-                extra: serde_json::json!({
-                    "opencode_message_id": message_id,
-                    "opencode_message_type": message_type,
-                    "opencode_seq": seq,
-                    "opencode_message": data,
-                }),
+            let extra = serde_json::json!({
+                "opencode_message_id": message_id,
+                "opencode_message_type": message_type,
+                "opencode_seq": seq,
+                "opencode_message": data,
             });
+            messages.extend(into_messages(
+                turn.segments,
+                &turn.role,
+                timestamp,
+                turn.model.as_deref(),
+                extra,
+            ));
         }
 
         reindex_messages(&mut messages);
@@ -956,22 +964,24 @@ CREATE INDEX IF NOT EXISTS idx_files_session_id ON files (session_id);
 
             let raw_parts =
                 serde_json::Value::Array(parts_by_message.remove(&message_id).unwrap_or_default());
-            let (content, tool_calls, tool_results) = parse_v1_parts(&raw_parts);
+            let segments = parse_v1_parts(&raw_parts);
+            if segments.is_empty() {
+                trace!(message_id, "skipping empty OpenCode 1.x message");
+            }
 
-            messages.push(CanonicalMessage {
-                idx: 0,
-                role: normalize_role(role_raw),
-                content,
-                timestamp,
-                author: model_id,
-                tool_calls,
-                tool_results,
-                extra: serde_json::json!({
-                    "opencode_message_id": message_id,
-                    "opencode_message": info,
-                    "opencode_parts": raw_parts,
-                }),
+            let role = normalize_role(role_raw);
+            let extra = serde_json::json!({
+                "opencode_message_id": message_id,
+                "opencode_message": info,
+                "opencode_parts": raw_parts,
             });
+            messages.extend(into_messages(
+                segments,
+                &role,
+                timestamp,
+                model_id.as_deref(),
+                extra,
+            ));
         }
 
         reindex_messages(&mut messages);
@@ -1125,25 +1135,33 @@ CREATE INDEX IF NOT EXISTS idx_files_session_id ON files (session_id);
 
             let raw_parts = serde_json::from_str::<serde_json::Value>(&parts_json)
                 .unwrap_or_else(|_| serde_json::json!([]));
-            let (content, tool_calls, tool_results) = parse_parts(&raw_parts);
+            let mut segments = parse_parts(&raw_parts);
+            if segments.is_empty() {
+                // casr writes one row for each message, so reading it back has
+                // to give one message for each row.
+                segments.push(Segment::default());
+            }
 
-            if let Some(model_name) = model.as_deref().filter(|m| !m.is_empty()) {
+            // casr writes a message's author here, which can be `reasoning`.
+            if let Some(model_name) = model
+                .as_deref()
+                .filter(|m| !m.is_empty() && *m != REASONING)
+            {
                 *model_counts.entry(model_name.to_string()).or_insert(0) += 1;
             }
 
-            messages.push(CanonicalMessage {
-                idx: 0,
-                role: normalize_role(&role_raw),
-                content,
-                timestamp,
-                author: model.clone(),
-                tool_calls,
-                tool_results,
-                extra: serde_json::json!({
-                    "opencode_message_id": message_id,
-                    "opencode_parts": raw_parts,
-                }),
+            let role = normalize_role(&role_raw);
+            let extra = serde_json::json!({
+                "opencode_message_id": message_id,
+                "opencode_parts": raw_parts,
             });
+            messages.extend(into_messages(
+                segments,
+                &role,
+                timestamp,
+                model.as_deref(),
+                extra,
+            ));
         }
 
         reindex_messages(&mut messages);
@@ -1733,17 +1751,108 @@ fn parse_tool_call_arguments(input: &str) -> serde_json::Value {
     serde_json::from_str(trimmed).unwrap_or_else(|_| serde_json::json!({ "input": input }))
 }
 
-fn parse_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<ToolResult>) {
-    let mut text_chunks: Vec<String> = Vec::new();
-    let mut reasoning_chunks: Vec<String> = Vec::new();
-    let mut tool_calls: Vec<ToolCall> = Vec::new();
-    let mut tool_results: Vec<ToolResult> = Vec::new();
+/// A part of a stored message that becomes a message of its own: thinking, or
+/// text with the calls that follow it and their results.
+#[derive(Debug, Default, PartialEq)]
+struct Segment {
+    is_reasoning: bool,
+    content: String,
+    tool_calls: Vec<ToolCall>,
+    tool_results: Vec<ToolResult>,
+}
 
-    let Some(items) = parts.as_array() else {
-        return (String::new(), tool_calls, tool_results);
-    };
+/// Collects what a stored message has, in its order.
+///
+/// What the model says after a call goes into the next segment, since it can
+/// know the result. That happens within one message if the model's provider
+/// ran the tool, such as a web search. It also does in sessions from old
+/// versions such as 0.5, where a message has every step of the answer. Current
+/// versions still have those, but not where the steps begin.
+#[derive(Default)]
+struct Segments(Vec<Segment>);
 
-    for item in items {
+impl Segments {
+    fn add_text(&mut self, text: &str) {
+        self.add_chunk(text, false);
+    }
+
+    fn add_reasoning(&mut self, text: &str) {
+        self.add_chunk(text, true);
+    }
+
+    fn add_chunk(&mut self, text: &str, is_reasoning: bool) {
+        if text.trim().is_empty() {
+            return;
+        }
+        match self.0.last_mut() {
+            Some(last)
+                if last.is_reasoning == is_reasoning
+                    && last.tool_calls.is_empty()
+                    && last.tool_results.is_empty() =>
+            {
+                last.content.push('\n');
+                last.content.push_str(text);
+            }
+            _ => self.0.push(Segment {
+                is_reasoning,
+                content: text.to_string(),
+                ..Segment::default()
+            }),
+        }
+    }
+
+    /// Where a call or a result goes.
+    fn answer(&mut self) -> &mut Segment {
+        if self.0.last().is_none_or(|last| last.is_reasoning) {
+            self.0.push(Segment::default());
+        }
+        let last = self.0.len() - 1;
+        &mut self.0[last]
+    }
+}
+
+/// The messages for one stored message. Only the first has all of `extra`, so
+/// that a long answer isn't kept several times.
+fn into_messages(
+    segments: Vec<Segment>,
+    role: &MessageRole,
+    timestamp: Option<i64>,
+    model: Option<&str>,
+    mut extra: serde_json::Value,
+) -> Vec<CanonicalMessage> {
+    let mut messages = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let author = if segment.is_reasoning {
+            Some(REASONING)
+        } else {
+            model
+        };
+        let mut next = serde_json::json!({});
+        for field in ID_FIELDS {
+            if let Some(value) = extra.get(field) {
+                next[field] = value.clone();
+            }
+        }
+        messages.push(CanonicalMessage {
+            idx: 0,
+            role: role.clone(),
+            content: segment.content,
+            timestamp,
+            author: author.map(ToString::to_string),
+            tool_calls: segment.tool_calls,
+            tool_results: segment.tool_results,
+            extra: std::mem::replace(&mut extra, next),
+        });
+    }
+    messages
+}
+
+/// Parse the parts of the legacy layout, `{type, data}`. A call and its result
+/// are two parts there, and mostly in two messages.
+fn parse_parts(parts: &serde_json::Value) -> Vec<Segment> {
+    let mut segments = Segments::default();
+
+    for item in parts.as_array().into_iter().flatten() {
         let part_type = item
             .get("type")
             .and_then(serde_json::Value::as_str)
@@ -1752,17 +1861,13 @@ fn parse_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<ToolRes
 
         match part_type {
             "text" => {
-                if let Some(text) = data.get("text").and_then(serde_json::Value::as_str)
-                    && !text.trim().is_empty()
-                {
-                    text_chunks.push(text.to_string());
+                if let Some(text) = data.get("text").and_then(serde_json::Value::as_str) {
+                    segments.add_text(text);
                 }
             }
             "reasoning" => {
-                if let Some(thinking) = data.get("thinking").and_then(serde_json::Value::as_str)
-                    && !thinking.trim().is_empty()
-                {
-                    reasoning_chunks.push(thinking.to_string());
+                if let Some(thinking) = data.get("thinking").and_then(serde_json::Value::as_str) {
+                    segments.add_reasoning(thinking);
                 }
             }
             "tool_call" => {
@@ -1782,7 +1887,7 @@ fn parse_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<ToolRes
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default();
 
-                tool_calls.push(ToolCall {
+                segments.answer().tool_calls.push(ToolCall {
                     id,
                     name,
                     arguments: parse_tool_call_arguments(input),
@@ -1804,27 +1909,17 @@ fn parse_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<ToolRes
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
 
-                tool_results.push(ToolResult {
+                segments.answer().tool_results.push(ToolResult {
                     call_id,
                     content,
                     is_error,
                 });
             }
-            _ => {
-                let fallback = flatten_content(data);
-                if !fallback.trim().is_empty() {
-                    text_chunks.push(fallback);
-                }
-            }
+            _ => segments.add_text(&flatten_content(data)),
         }
     }
 
-    let mut content = text_chunks.join("\n");
-    if content.trim().is_empty() {
-        content = reasoning_chunks.join("\n");
-    }
-
-    (content, tool_calls, tool_results)
+    segments.0
 }
 
 /// One row of the OpenCode 1.x `session` table, pulled by column name so
@@ -1849,31 +1944,24 @@ struct V1SessionRow {
 }
 
 /// Parse OpenCode 1.x part rows (the `part.data` JSON blobs, `id` grafted
-/// in) into canonical content, tool calls and tool results.
+/// in) into [`Segment`]s.
 ///
 /// 1.x parts are flat (`{type, …}`) rather than the legacy `{type, data}`
 /// envelope, and the tool call and its result share one `tool` part whose
 /// `state.status` is `pending` / `running` / `completed` / `error`:
 ///
 /// - `text` → content (`ignored` parts are skipped)
-/// - `reasoning` → content only when there is no text
+/// - `reasoning` → a segment of its own
 /// - `tool` → a [`ToolCall`] (`callID`, `tool`, `state.input`) plus a
 ///   [`ToolResult`] once the state is `completed` (`state.output`) or
 ///   `error` (`state.error`, flagged as an error)
 /// - `file` → a short `[file: …]` marker so attachments stay visible
 /// - `step-start` / `step-finish` / `snapshot` / `patch` / `agent` and any
 ///   other bookkeeping part carry no conversational content and are skipped
-fn parse_v1_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<ToolResult>) {
-    let mut text_chunks: Vec<String> = Vec::new();
-    let mut reasoning_chunks: Vec<String> = Vec::new();
-    let mut tool_calls: Vec<ToolCall> = Vec::new();
-    let mut tool_results: Vec<ToolResult> = Vec::new();
+fn parse_v1_parts(parts: &serde_json::Value) -> Vec<Segment> {
+    let mut segments = Segments::default();
 
-    let Some(items) = parts.as_array() else {
-        return (String::new(), tool_calls, tool_results);
-    };
-
-    for item in items {
+    for item in parts.as_array().into_iter().flatten() {
         let part_type = item
             .get("type")
             .and_then(serde_json::Value::as_str)
@@ -1888,17 +1976,13 @@ fn parse_v1_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<Tool
                 if ignored {
                     continue;
                 }
-                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str)
-                    && !text.trim().is_empty()
-                {
-                    text_chunks.push(text.to_string());
+                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
+                    segments.add_text(text);
                 }
             }
             "reasoning" => {
-                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str)
-                    && !text.trim().is_empty()
-                {
-                    reasoning_chunks.push(text.to_string());
+                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
+                    segments.add_reasoning(text);
                 }
             }
             "tool" => {
@@ -1919,7 +2003,8 @@ fn parse_v1_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<Tool
                     Some(serde_json::Value::Null) | None => serde_json::json!({}),
                     Some(other) => other.clone(),
                 };
-                tool_calls.push(ToolCall {
+                let answer = segments.answer();
+                answer.tool_calls.push(ToolCall {
                     id: call_id.clone(),
                     name,
                     arguments,
@@ -1932,7 +2017,7 @@ fn parse_v1_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<Tool
                 match status {
                     "completed" => {
                         let content = state.get("output").map(flatten_content).unwrap_or_default();
-                        tool_results.push(ToolResult {
+                        answer.tool_results.push(ToolResult {
                             call_id,
                             content,
                             is_error: false,
@@ -1940,7 +2025,7 @@ fn parse_v1_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<Tool
                     }
                     "error" => {
                         let content = state.get("error").map(flatten_content).unwrap_or_default();
-                        tool_results.push(ToolResult {
+                        answer.tool_results.push(ToolResult {
                             call_id,
                             content,
                             is_error: true,
@@ -1957,18 +2042,13 @@ fn parse_v1_parts(parts: &serde_json::Value) -> (String, Vec<ToolCall>, Vec<Tool
                     .and_then(serde_json::Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("attachment");
-                text_chunks.push(format!("[file: {label}]"));
+                segments.add_text(&format!("[file: {label}]"));
             }
             _ => {}
         }
     }
 
-    let mut content = text_chunks.join("\n");
-    if content.trim().is_empty() {
-        content = reasoning_chunks.join("\n");
-    }
-
-    (content, tool_calls, tool_results)
+    segments.0
 }
 
 /// One row of the OpenCode 2.x `session_v2` table, pulled by column name so
@@ -2002,25 +2082,19 @@ struct V2SessionRow {
 #[derive(Debug)]
 struct V2Turn {
     role: MessageRole,
-    content: String,
-    author: Option<String>,
-    tool_calls: Vec<ToolCall>,
-    tool_results: Vec<ToolResult>,
+    model: Option<String>,
+    segments: Vec<Segment>,
 }
 
 impl V2Turn {
-    fn text(role: MessageRole, content: String) -> Self {
+    fn text(role: MessageRole, content: &str) -> Self {
+        let mut segments = Segments::default();
+        segments.add_text(content);
         Self {
             role,
-            content,
-            author: None,
-            tool_calls: Vec::new(),
-            tool_results: Vec::new(),
+            model: None,
+            segments: segments.0,
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.content.trim().is_empty() && self.tool_calls.is_empty() && self.tool_results.is_empty()
     }
 }
 
@@ -2059,27 +2133,21 @@ fn map_v2_message(message_type: &str, data: &serde_json::Value) -> Option<V2Turn
                     .unwrap_or("attachment");
                 chunks.push(format!("[file: {label}]"));
             }
-            V2Turn::text(MessageRole::User, chunks.join("\n"))
+            V2Turn::text(MessageRole::User, &chunks.join("\n"))
         }
-        "assistant" => {
-            let (content, tool_calls, tool_results) =
-                parse_v2_assistant_content(data.get("content").unwrap_or(&serde_json::Value::Null));
-            V2Turn {
-                role: MessageRole::Assistant,
-                content,
-                author: data
-                    .pointer("/model/id")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .map(ToString::to_string),
-                tool_calls,
-                tool_results,
-            }
-        }
-        "system" => V2Turn::text(MessageRole::System, text("text")),
+        "assistant" => V2Turn {
+            role: MessageRole::Assistant,
+            model: data
+                .pointer("/model/id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(ToString::to_string),
+            segments: parse_v2_assistant_content(&data["content"]),
+        },
+        "system" => V2Turn::text(MessageRole::System, &text("text")),
         // Injected context (shell-failure notices, background-shell results,
         // skill bodies): not typed by the user, not produced by the model.
-        "synthetic" | "skill" => V2Turn::text(MessageRole::Tool, text("text")),
+        "synthetic" | "skill" => V2Turn::text(MessageRole::Tool, &text("text")),
         "shell" => {
             // A background shell reaches the model once, through its
             // completion notice (a `synthetic` entry); OpenCode skips the
@@ -2091,7 +2159,7 @@ fn map_v2_message(message_type: &str, data: &serde_json::Value) -> Option<V2Turn
             {
                 return None;
             }
-            V2Turn::text(MessageRole::Tool, v2_shell_text(data))
+            V2Turn::text(MessageRole::Tool, &v2_shell_text(data))
         }
         "compaction" => {
             // `running` / `failed` checkpoints carry no usable summary;
@@ -2099,15 +2167,15 @@ fn map_v2_message(message_type: &str, data: &serde_json::Value) -> Option<V2Turn
             if data.get("status").and_then(serde_json::Value::as_str) != Some("completed") {
                 return None;
             }
-            V2Turn::text(MessageRole::System, v2_compaction_text(data))
+            V2Turn::text(MessageRole::System, &v2_compaction_text(data))
         }
         "model-switched" | "agent-switched" | "location-switched" => return None,
         // Forward compatibility: a future entry kind that carries plain
         // `text` is kept under its own role rather than dropped.
-        other => V2Turn::text(MessageRole::Other(other.to_string()), text("text")),
+        other => V2Turn::text(MessageRole::Other(other.to_string()), &text("text")),
     };
 
-    (!turn.is_empty()).then_some(turn)
+    (!turn.segments.is_empty()).then_some(turn)
 }
 
 /// Render a 2.x `shell` entry the way OpenCode replays it to the model.
@@ -2165,8 +2233,7 @@ fn v2_compaction_text(data: &serde_json::Value) -> String {
     text
 }
 
-/// Parse a 2.x assistant `content[]` array into canonical content, tool
-/// calls and tool results.
+/// Parse a 2.x assistant `content[]` array into [`Segment`]s.
 ///
 /// Parts are `{type: text|reasoning|tool, …}`. A `tool` part carries the
 /// call (`id`, `name`, `state.input`) and, once settled, its outcome in the
@@ -2177,38 +2244,25 @@ fn v2_compaction_text(data: &serde_json::Value) -> String {
 /// `state.error {type, message}`.
 ///
 /// - `text` → content
-/// - `reasoning` → content only when there is no text
+/// - `reasoning` → a segment of its own
 /// - `tool` → a [`ToolCall`] plus a [`ToolResult`] once completed or errored
-fn parse_v2_assistant_content(
-    content: &serde_json::Value,
-) -> (String, Vec<ToolCall>, Vec<ToolResult>) {
-    let mut text_chunks: Vec<String> = Vec::new();
-    let mut reasoning_chunks: Vec<String> = Vec::new();
-    let mut tool_calls: Vec<ToolCall> = Vec::new();
-    let mut tool_results: Vec<ToolResult> = Vec::new();
+fn parse_v2_assistant_content(content: &serde_json::Value) -> Vec<Segment> {
+    let mut segments = Segments::default();
 
-    let Some(items) = content.as_array() else {
-        return (String::new(), tool_calls, tool_results);
-    };
-
-    for item in items {
+    for item in content.as_array().into_iter().flatten() {
         let part_type = item
             .get("type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
         match part_type {
             "text" => {
-                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str)
-                    && !text.trim().is_empty()
-                {
-                    text_chunks.push(text.to_string());
+                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
+                    segments.add_text(text);
                 }
             }
             "reasoning" => {
-                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str)
-                    && !text.trim().is_empty()
-                {
-                    reasoning_chunks.push(text.to_string());
+                if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
+                    segments.add_reasoning(text);
                 }
             }
             "tool" => {
@@ -2231,7 +2285,8 @@ fn parse_v2_assistant_content(
                     Some(serde_json::Value::Null) | None => serde_json::json!({}),
                     Some(other) => other.clone(),
                 };
-                tool_calls.push(ToolCall {
+                let answer = segments.answer();
+                answer.tool_calls.push(ToolCall {
                     id: call_id.clone(),
                     name,
                     arguments,
@@ -2242,7 +2297,7 @@ fn parse_v2_assistant_content(
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default();
                 match status {
-                    "completed" => tool_results.push(ToolResult {
+                    "completed" => answer.tool_results.push(ToolResult {
                         call_id,
                         content: render_v2_tool_output(state),
                         is_error: false,
@@ -2256,7 +2311,7 @@ fn parse_v2_assistant_content(
                             }
                             content.push_str(&output);
                         }
-                        tool_results.push(ToolResult {
+                        answer.tool_results.push(ToolResult {
                             call_id,
                             content,
                             is_error: true,
@@ -2270,12 +2325,7 @@ fn parse_v2_assistant_content(
         }
     }
 
-    let mut content = text_chunks.join("\n");
-    if content.trim().is_empty() {
-        content = reasoning_chunks.join("\n");
-    }
-
-    (content, tool_calls, tool_results)
+    segments.0
 }
 
 /// Text of a settled 2.x tool state: `content[]` items (`text` → the text,
@@ -2655,7 +2705,7 @@ mod tests {
             {"type":"tool_result","data":{"tool_call_id":"c1","name":"Read","content":"ok","metadata":"","is_error":false}}
         ]);
 
-        let (content, tool_calls, tool_results) = parse_parts(&raw);
+        let (content, tool_calls, tool_results) = only(parse_parts(&raw));
         assert_eq!(content, "hello");
         assert_eq!(tool_calls.len(), 1);
         assert_eq!(tool_calls[0].name, "Read");
@@ -2665,31 +2715,125 @@ mod tests {
 
     // ── parse_parts edge cases ──────────────────────────────────────────
 
-    #[test]
-    fn parse_parts_reasoning_content_when_no_text() {
-        let raw = serde_json::json!([
-            {"type":"reasoning","data":{"thinking":"Let me analyze this problem step by step."}}
-        ]);
-        let (content, tool_calls, tool_results) = parse_parts(&raw);
-        assert_eq!(content, "Let me analyze this problem step by step.");
-        assert!(tool_calls.is_empty());
-        assert!(tool_results.is_empty());
+    /// What the only segment has.
+    fn only(segments: Vec<Segment>) -> (String, Vec<ToolCall>, Vec<ToolResult>) {
+        assert!(segments.len() <= 1, "{segments:?}");
+        let segment = segments.into_iter().next().unwrap_or_default();
+        (segment.content, segment.tool_calls, segment.tool_results)
+    }
+
+    /// Each segment in short: thinking in brackets, calls and results by ID.
+    fn in_short(segments: &[Segment]) -> Vec<String> {
+        let one = |segment: &Segment| {
+            let mut parts = vec![if segment.is_reasoning {
+                format!("({})", segment.content)
+            } else {
+                segment.content.clone()
+            }];
+            let calls = segment.tool_calls.iter().map(|call| &call.id);
+            let results = segment.tool_results.iter().map(|result| &result.call_id);
+            parts.extend(calls.map(|id| format!("call {}", id.as_deref().unwrap())));
+            parts.extend(results.map(|id| format!("result {}", id.as_deref().unwrap())));
+            parts.retain(|part| !part.is_empty());
+            parts.join(", ")
+        };
+        segments.iter().map(one).collect()
+    }
+
+    /// The same parts in each of the layouts. `t` is text, `r` thinking and
+    /// `c` a call with its result, each followed by its text or ID.
+    fn in_every_layout(parts: &[&str]) -> [Vec<String>; 3] {
+        let (mut legacy, mut v1, mut v2) = (Vec::new(), Vec::new(), Vec::new());
+        for part in parts {
+            let (kind, text) = part.split_at(1);
+            let kind = match kind {
+                "t" => "text",
+                "r" => "reasoning",
+                _ => {
+                    let state =
+                        serde_json::json!({"status": "completed", "input": {}, "output": "o"});
+                    legacy.push(serde_json::json!({"type": "tool_call", "data": {"id": text, "name": "ls", "input": "{}"}}));
+                    legacy.push(serde_json::json!({"type": "tool_result", "data": {"tool_call_id": text, "content": "o"}}));
+                    v1.push(serde_json::json!({"type": "tool", "callID": text, "tool": "ls", "state": state}));
+                    v2.push(serde_json::json!({"type": "tool", "id": text, "name": "ls", "state": state}));
+                    continue;
+                }
+            };
+            let field = if kind == "text" { "text" } else { "thinking" };
+            legacy.push(serde_json::json!({"type": kind, "data": {field: text}}));
+            v1.push(serde_json::json!({"type": kind, "text": text}));
+            v2.push(serde_json::json!({"type": kind, "text": text}));
+        }
+        [
+            in_short(&parse_parts(&legacy.into())),
+            in_short(&parse_v1_parts(&v1.into())),
+            in_short(&parse_v2_assistant_content(&v2.into())),
+        ]
     }
 
     #[test]
-    fn parse_parts_text_preferred_over_reasoning() {
-        let raw = serde_json::json!([
-            {"type":"text","data":{"text":"The answer is 42."}},
-            {"type":"reasoning","data":{"thinking":"Hmm, thinking..."}}
+    fn segments_keep_the_order_of_the_parts() {
+        let cases: [(&[&str], &[&str]); 8] = [
+            (
+                &["tLooking.", "c1", "c2"],
+                &["Looking., call 1, call 2, result 1, result 2"],
+            ),
+            (&["c1", "tDone."], &["call 1, result 1", "Done."]),
+            (
+                &["tFirst.", "c1", "tNext.", "c2", "tDone."],
+                &[
+                    "First., call 1, result 1",
+                    "Next., call 2, result 2",
+                    "Done.",
+                ],
+            ),
+            (&["rHm."], &["(Hm.)"]),
+            (&["rHm.", "c1"], &["(Hm.)", "call 1, result 1"]),
+            (
+                &["rHm.", "rSo", "tLooking.", "c1", "rAh.", "tDone."],
+                &["(Hm.\nSo)", "Looking., call 1, result 1", "(Ah.)", "Done."],
+            ),
+            (&["tDone.", "r ", "t  "], &["Done."]),
+            (&["t", "r "], &[]),
+        ];
+        for (parts, expected) in cases {
+            for segments in in_every_layout(parts) {
+                assert_eq!(segments, expected, "{parts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn segments_become_messages() {
+        let parts = serde_json::json!([
+            {"type": "reasoning", "text": "Hm."},
+            {"type": "tool", "callID": "c1", "tool": "ls", "state": {"status": "running"}},
+            {"type": "text", "text": "Done."}
         ]);
-        let (content, _, _) = parse_parts(&raw);
-        assert_eq!(content, "The answer is 42.");
+        let extra = serde_json::json!({
+            "opencode_message_id": "msg_1", "opencode_parts": parts, "opencode_seq": 3
+        });
+        let messages = into_messages(
+            parse_v1_parts(&parts),
+            &MessageRole::Assistant,
+            Some(5),
+            Some("gpt-5"),
+            extra.clone(),
+        );
+        let authors: Vec<_> = messages.iter().map(|m| m.author.as_deref()).collect();
+        assert_eq!(authors, [Some("reasoning"), Some("gpt-5"), Some("gpt-5")]);
+        assert!(messages.iter().all(|m| m.timestamp == Some(5)));
+        assert_eq!(messages[0].extra, extra);
+        // Without the parts, which would be there three times.
+        let ids = serde_json::json!({"opencode_message_id": "msg_1", "opencode_seq": 3});
+        assert_eq!(messages[1].extra, ids);
+        assert_eq!(messages[2].extra, ids);
     }
 
     #[test]
     fn parse_parts_empty_array() {
         let raw = serde_json::json!([]);
-        let (content, tool_calls, tool_results) = parse_parts(&raw);
+        let (content, tool_calls, tool_results) = only(parse_parts(&raw));
         assert!(content.is_empty());
         assert!(tool_calls.is_empty());
         assert!(tool_results.is_empty());
@@ -2698,7 +2842,7 @@ mod tests {
     #[test]
     fn parse_parts_non_array_returns_empty() {
         let raw = serde_json::json!("just a string");
-        let (content, tool_calls, tool_results) = parse_parts(&raw);
+        let (content, tool_calls, tool_results) = only(parse_parts(&raw));
         assert!(content.is_empty());
         assert!(tool_calls.is_empty());
         assert!(tool_results.is_empty());
@@ -2710,7 +2854,7 @@ mod tests {
         let raw = serde_json::json!([
             {"type":"custom_widget","data":"Some inline text from unknown part type"}
         ]);
-        let (content, _, _) = parse_parts(&raw);
+        let (content, _, _) = only(parse_parts(&raw));
         assert_eq!(content, "Some inline text from unknown part type");
     }
 
@@ -2719,7 +2863,7 @@ mod tests {
         let raw = serde_json::json!([
             {"type":"tool_result","data":{"tool_call_id":"c1","content":"file contents here","is_error":false}}
         ]);
-        let (content, _, tool_results) = parse_parts(&raw);
+        let (content, _, tool_results) = only(parse_parts(&raw));
         assert_eq!(content, "");
         assert_eq!(tool_results[0].content, "file contents here");
 
@@ -2729,7 +2873,7 @@ mod tests {
                 "status": "completed", "input": {"path": "a.rs"}, "output": "file contents here"
             }}
         ]);
-        let (content, tool_calls, tool_results) = parse_v2_assistant_content(&raw);
+        let (content, tool_calls, tool_results) = only(parse_v2_assistant_content(&raw));
         assert_eq!(content, "");
         assert_eq!(tool_calls[0].name, "read");
         assert_eq!(tool_results[0].content, "file contents here");
@@ -2741,7 +2885,7 @@ mod tests {
             {"type":"text","data":{"text":"First part."}},
             {"type":"text","data":{"text":"Second part."}}
         ]);
-        let (content, _, _) = parse_parts(&raw);
+        let (content, _, _) = only(parse_parts(&raw));
         assert_eq!(content, "First part.\nSecond part.");
     }
 
@@ -2751,7 +2895,7 @@ mod tests {
             {"type":"text","data":{"text":"  "}},
             {"type":"text","data":{"text":"real content"}}
         ]);
-        let (content, _, _) = parse_parts(&raw);
+        let (content, _, _) = only(parse_parts(&raw));
         assert_eq!(content, "real content");
     }
 
@@ -2760,7 +2904,7 @@ mod tests {
         let raw = serde_json::json!([
             {"type":"tool_call","data":{"id":"c1","name":"","input":"{}","type":"function"}}
         ]);
-        let (_, tool_calls, _) = parse_parts(&raw);
+        let (_, tool_calls, _) = only(parse_parts(&raw));
         assert_eq!(tool_calls.len(), 1);
         assert_eq!(tool_calls[0].name, "tool_call");
     }
@@ -2770,7 +2914,7 @@ mod tests {
         let raw = serde_json::json!([
             {"type":"tool_call","data":{"name":"Bash","input":"{\"cmd\":\"ls\"}"}}
         ]);
-        let (_, tool_calls, _) = parse_parts(&raw);
+        let (_, tool_calls, _) = only(parse_parts(&raw));
         assert_eq!(tool_calls.len(), 1);
         assert!(tool_calls[0].id.is_none());
     }
@@ -2780,7 +2924,7 @@ mod tests {
         let raw = serde_json::json!([
             {"type":"tool_result","data":{"tool_call_id":"c1","content":"command failed","is_error":true}}
         ]);
-        let (_, _, tool_results) = parse_parts(&raw);
+        let (_, _, tool_results) = only(parse_parts(&raw));
         assert_eq!(tool_results.len(), 1);
         assert!(tool_results[0].is_error);
     }
@@ -3244,7 +3388,11 @@ CREATE TABLE event (id INTEGER PRIMARY KEY, type TEXT, payload TEXT);
         assert_eq!(session.metadata["opencode_version"], "1.18.23");
         assert_eq!(session.source_path, virtual_path);
 
-        assert_eq!(session.messages.len(), 2, "one user + one assistant turn");
+        assert_eq!(
+            session.messages.len(),
+            4,
+            "the prompt, the thinking, the call and the answer"
+        );
         let user = &session.messages[0];
         assert_eq!(user.idx, 0);
         assert_eq!(user.role, MessageRole::User);
@@ -3252,10 +3400,20 @@ CREATE TABLE event (id INTEGER PRIMARY KEY, type TEXT, payload TEXT);
         assert_eq!(user.timestamp, Some(1_700_000_001_000));
         assert!(user.tool_calls.is_empty());
 
-        let assistant = &session.messages[1];
-        assert_eq!(assistant.idx, 1);
+        let thinking = &session.messages[1];
+        assert_eq!(thinking.idx, 1);
+        assert_eq!(thinking.author.as_deref(), Some("reasoning"));
+        assert_eq!(thinking.content, "Need to read the file first.");
+        assert_eq!(
+            thinking.extra["opencode_parts"].as_array().map(Vec::len),
+            Some(5),
+            "raw 1.x parts are preserved in extra"
+        );
+        assert_eq!(session.messages[3].content, "Inspecting now.");
+
+        let assistant = &session.messages[2];
         assert_eq!(assistant.role, MessageRole::Assistant);
-        assert_eq!(assistant.content, "Inspecting now.");
+        assert_eq!(assistant.content, "");
         assert_eq!(assistant.author.as_deref(), Some("claude-sonnet-4"));
         assert_eq!(assistant.timestamp, Some(1_700_000_005_000));
         assert_eq!(assistant.tool_calls.len(), 1);
@@ -3267,11 +3425,25 @@ CREATE TABLE event (id INTEGER PRIMARY KEY, type TEXT, payload TEXT);
         assert_eq!(assistant.tool_results[0].content, "fn main() {}");
         assert!(!assistant.tool_results[0].is_error);
         assert_eq!(assistant.extra["opencode_message_id"], "msg_asst1");
-        assert_eq!(
-            assistant.extra["opencode_parts"].as_array().map(Vec::len),
-            Some(5),
-            "raw 1.x parts are preserved in extra"
-        );
+    }
+
+    #[test]
+    fn a_1x_message_without_anything_to_say_is_skipped() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let db_path = tmp.path().join("opencode.db");
+        create_v1_schema_db(&db_path, tmp.path());
+        let conn = Connection::open(&db_path).unwrap();
+        // As if the request had failed right away.
+        let data = r#"{"role":"assistant","error":{"name":"APIError"}}"#;
+        conn.execute(
+            "INSERT INTO message (id, session_id, time_created, time_updated, data)
+             VALUES ('msg_zz', ?1, 1700000030000, 1700000030000, ?2)",
+            rusqlite::params![V1_SESSION_ID, data],
+        )
+        .unwrap();
+        let session = OpenCode.read_session(&db_path).unwrap();
+        assert_eq!(session.messages.len(), 4);
+        assert_eq!(session.messages[3].content, "Inspecting now.");
     }
 
     #[test]
@@ -3406,7 +3578,7 @@ INSERT INTO session (id, title, time_created) VALUES ('ses_partial', 'partial', 
              "state": {"status": "completed", "input": {"command": "ls"}, "output": "a\nb", "title": "ls"}},
             {"type": "step-finish", "cost": 0.0}
         ]);
-        let (content, calls, results) = parse_v1_parts(&parts);
+        let (content, calls, results) = only(parse_v1_parts(&parts));
         assert_eq!(content, "Reading.");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "bash");
@@ -3424,7 +3596,7 @@ INSERT INTO session (id, title, time_created) VALUES ('ses_partial', 'partial', 
             {"type": "tool", "callID": "call_2", "tool": "read",
              "state": {"status": "error", "input": {"filePath": "nope"}, "error": "file not found"}}
         ]);
-        let (content, calls, results) = parse_v1_parts(&parts);
+        let (content, calls, results) = only(parse_v1_parts(&parts));
         assert_eq!(calls.len(), 1);
         assert_eq!(results.len(), 1);
         assert!(results[0].is_error);
@@ -3439,7 +3611,7 @@ INSERT INTO session (id, title, time_created) VALUES ('ses_partial', 'partial', 
             {"type": "tool", "callID": "call_4", "tool": "grep",
              "state": {"status": "running", "input": "{\"pattern\":\"x\"}"}}
         ]);
-        let (content, calls, results) = parse_v1_parts(&parts);
+        let (content, calls, results) = only(parse_v1_parts(&parts));
         assert_eq!(content, "");
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].arguments, serde_json::json!({}));
@@ -3448,22 +3620,12 @@ INSERT INTO session (id, title, time_created) VALUES ('ses_partial', 'partial', 
     }
 
     #[test]
-    fn parse_v1_parts_reasoning_only_when_no_text_and_ignored_text_skipped() {
+    fn parse_v1_parts_skips_ignored_text() {
         let parts = serde_json::json!([
             {"type": "reasoning", "text": "thinking hard"},
             {"type": "text", "text": "hidden", "ignored": true}
         ]);
-        let (content, calls, results) = parse_v1_parts(&parts);
-        assert_eq!(content, "thinking hard");
-        assert!(calls.is_empty());
-        assert!(results.is_empty());
-
-        let parts = serde_json::json!([
-            {"type": "reasoning", "text": "thinking hard"},
-            {"type": "text", "text": "visible"}
-        ]);
-        let (content, _, _) = parse_v1_parts(&parts);
-        assert_eq!(content, "visible");
+        assert_eq!(in_short(&parse_v1_parts(&parts)), ["(thinking hard)"]);
     }
 
     #[test]
@@ -3475,7 +3637,7 @@ INSERT INTO session (id, title, time_created) VALUES ('ses_partial', 'partial', 
             {"type": "agent", "name": "build"},
             {"type": "text", "text": "see attached"}
         ]);
-        let (content, calls, results) = parse_v1_parts(&parts);
+        let (content, calls, results) = only(parse_v1_parts(&parts));
         assert_eq!(content, "[file: shot.png]\nsee attached");
         assert!(calls.is_empty());
         assert!(results.is_empty());
@@ -3483,10 +3645,7 @@ INSERT INTO session (id, title, time_created) VALUES ('ses_partial', 'partial', 
 
     #[test]
     fn parse_v1_parts_non_array_returns_empty() {
-        let (content, calls, results) = parse_v1_parts(&serde_json::json!({"type": "text"}));
-        assert!(content.is_empty());
-        assert!(calls.is_empty());
-        assert!(results.is_empty());
+        assert_eq!(parse_v1_parts(&serde_json::json!({"type": "text"})), []);
     }
     #[test]
     fn schema_mismatch_none_for_legacy_schema() {
@@ -4159,6 +4318,8 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
             vec![
                 (&MessageRole::User, "user"),
                 (&MessageRole::Assistant, "assistant"),
+                (&MessageRole::Assistant, "assistant"),
+                (&MessageRole::Assistant, "assistant"),
                 (&MessageRole::Tool, "shell"),
                 (&MessageRole::Tool, "synthetic"),
                 (&MessageRole::System, "system"),
@@ -4194,8 +4355,16 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
             "screenshot.png"
         );
 
-        let assistant = &session.messages[1];
-        assert_eq!(assistant.content, "Inspecting now.");
+        let thinking = &session.messages[1];
+        assert_eq!(thinking.author.as_deref(), Some("reasoning"));
+        assert_eq!(
+            thinking.extra["opencode_message"]["model"]["variant"],
+            "max"
+        );
+        assert_eq!(session.messages[3].content, "Inspecting now.");
+
+        let assistant = &session.messages[2];
+        assert_eq!(assistant.content, "");
         assert_eq!(assistant.author.as_deref(), Some("claude-sonnet-4"));
         assert_eq!(assistant.timestamp, Some(1_700_000_005_000));
         assert_eq!(assistant.tool_calls.len(), 2);
@@ -4220,32 +4389,28 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
             "Tool.Error: cat: missing.txt: No such file"
         );
         assert!(assistant.tool_results[1].is_error);
-        assert_eq!(
-            assistant.extra["opencode_message"]["model"]["variant"],
-            "max"
-        );
 
-        let shell = &session.messages[2];
+        let shell = &session.messages[4];
         assert_eq!(
             shell.content,
             "The following shell command was executed by the user:\n\nCommand:\nls src\n\nOutput:\nmain.rs\nlib.rs"
         );
         assert_eq!(shell.extra["opencode_message"]["exit"], 0);
 
-        let synthetic = &session.messages[3];
+        let synthetic = &session.messages[5];
         assert!(
             synthetic
                 .content
                 .starts_with("User shell command failed to start:")
         );
 
-        let system = &session.messages[4];
+        let system = &session.messages[6];
         assert_eq!(
             system.content,
             "AGENTS.md changed: run cargo fmt before committing."
         );
 
-        let compaction = &session.messages[5];
+        let compaction = &session.messages[7];
         assert!(compaction.content.starts_with("Conversation checkpoint:"));
         assert!(
             compaction
@@ -4258,7 +4423,7 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
                 .contains("Recent context:\nUser asked to inspect src/main.rs.")
         );
 
-        let running_tool = &session.messages[7];
+        let running_tool = &session.messages[9];
         assert_eq!(running_tool.author.as_deref(), Some("gpt-5"));
         assert_eq!(running_tool.tool_calls.len(), 1);
         assert_eq!(running_tool.tool_calls[0].name, "edit");
@@ -4340,7 +4505,7 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
             .read_session(&OpenCode::virtual_session_path(&db_path, V2_SESSION_ID))
             .expect("2.x session must read from a migrated DB");
         assert_eq!(live.metadata["opencode_schema"], "v2");
-        assert_eq!(live.messages.len(), 8);
+        assert_eq!(live.messages.len(), 10);
 
         // Direct DB path → newest root through the 2.x tables.
         let newest = OpenCode.read_session(&db_path).expect("newest root");
@@ -4446,7 +4611,7 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
         });
         let turn = map_v2_message("user", &data).expect("attachment-only turn is kept");
         assert_eq!(turn.role, MessageRole::User);
-        assert_eq!(turn.content, "[file: image/png]");
+        assert_eq!(turn.segments[0].content, "[file: image/png]");
     }
 
     #[test]
@@ -4477,8 +4642,8 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
         let completed = serde_json::json!({"status": "completed", "summary": "s", "recent": ""});
         let turn = map_v2_message("compaction", &completed).expect("completed");
         assert_eq!(turn.role, MessageRole::System);
-        assert!(turn.content.ends_with("Summary:\ns"));
-        assert!(!turn.content.contains("Recent context"));
+        assert!(turn.segments[0].content.ends_with("Summary:\ns"));
+        assert!(!turn.segments[0].content.contains("Recent context"));
     }
 
     #[test]
@@ -4486,12 +4651,12 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
         let skill = serde_json::json!({"skill": "sk_1", "name": "deploy", "text": "how to deploy"});
         let turn = map_v2_message("skill", &skill).expect("skill");
         assert_eq!(turn.role, MessageRole::Tool);
-        assert_eq!(turn.content, "how to deploy");
+        assert_eq!(turn.segments[0].content, "how to deploy");
 
         let synthetic = serde_json::json!({"text": "injected", "description": "d"});
         let turn = map_v2_message("synthetic", &synthetic).expect("synthetic");
         assert_eq!(turn.role, MessageRole::Tool);
-        assert_eq!(turn.content, "injected");
+        assert_eq!(turn.segments[0].content, "injected");
     }
 
     #[test]
@@ -4520,7 +4685,7 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
         });
         let turn = map_v2_message("shell", &foreground).expect("foreground shell");
         assert_eq!(turn.role, MessageRole::Tool);
-        assert!(turn.content.ends_with("Output:\n/work"));
+        assert!(turn.segments[0].content.ends_with("Output:\n/work"));
     }
 
     #[test]
@@ -4541,7 +4706,7 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
             "type": "tool", "id": "c1", "name": "read",
             "state": {"status": "streaming", "input": "{\"filePath\": \"a.rs\"}"}
         }]);
-        let (text, calls, results) = parse_v2_assistant_content(&content);
+        let (text, calls, results) = only(parse_v2_assistant_content(&content));
         assert_eq!(text, "");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].arguments["filePath"], "a.rs");
@@ -4557,7 +4722,7 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
                       "content": [{"type": "text", "text": "hello"},
                                   {"type": "file", "uri": "file:///tmp/x.png", "mime": "image/png", "name": "x.png"}]}
         }]);
-        let (text, _, results) = parse_v2_assistant_content(&content);
+        let (text, _, results) = only(parse_v2_assistant_content(&content));
         assert_eq!(results[0].content, "hello\n[file: x.png]");
         assert_eq!(text, "", "the assistant didn't say this");
 
@@ -4566,7 +4731,7 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
             "type": "tool", "id": "c1", "name": "read",
             "state": {"status": "completed", "input": {}, "output": "legacy output"}
         }]);
-        let (_, _, results) = parse_v2_assistant_content(&content);
+        let (_, _, results) = only(parse_v2_assistant_content(&content));
         assert_eq!(results[0].content, "legacy output");
 
         // Empty content[] but a string result.
@@ -4574,7 +4739,7 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
             "type": "tool", "id": "c1", "name": "read",
             "state": {"status": "completed", "input": {}, "content": [], "result": "from result"}
         }]);
-        let (_, _, results) = parse_v2_assistant_content(&content);
+        let (_, _, results) = only(parse_v2_assistant_content(&content));
         assert_eq!(results[0].content, "from result");
     }
 
@@ -4586,31 +4751,25 @@ INSERT INTO project (id, worktree, name) VALUES ('prj_2', '/work', 'work');
                       "error": {"type": "Tool.Error", "message": "boom", "status": 500},
                       "content": [{"type": "text", "text": "partial stdout"}]}
         }]);
-        let (_, calls, results) = parse_v2_assistant_content(&content);
+        let (_, calls, results) = only(parse_v2_assistant_content(&content));
         assert_eq!(calls[0].arguments["command"], "x");
         assert!(results[0].is_error);
         assert_eq!(results[0].content, "Tool.Error: boom\npartial stdout");
     }
 
     #[test]
-    fn parse_v2_assistant_content_text_preferred_over_reasoning_and_unknown_parts_skipped() {
+    fn parse_v2_assistant_content_skips_unknown_parts() {
         let content = serde_json::json!([
             {"type": "reasoning", "text": "thinking"},
             {"type": "text", "text": "answer"},
             {"type": "mystery", "text": "nope"}
         ]);
-        let (text, calls, results) = parse_v2_assistant_content(&content);
-        assert_eq!(text, "answer");
-        assert!(calls.is_empty() && results.is_empty());
-
-        let (text, _, _) = parse_v2_assistant_content(
-            &serde_json::json!([{"type": "reasoning", "text": "thinking"}]),
+        assert_eq!(
+            in_short(&parse_v2_assistant_content(&content)),
+            ["(thinking)", "answer"]
         );
-        assert_eq!(text, "thinking");
-
-        let (text, calls, results) =
-            parse_v2_assistant_content(&serde_json::json!({"not": "array"}));
-        assert!(text.is_empty() && calls.is_empty() && results.is_empty());
+        let not_a_list = serde_json::json!({"not": "array"});
+        assert_eq!(parse_v2_assistant_content(&not_a_list), []);
     }
 
     #[test]
