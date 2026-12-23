@@ -1,0 +1,42 @@
+{
+  "session_id": "21c78d65-08d1-5ba9-2f1d-4d6bc8be4417",
+  "parent_session_id": null,
+  "start_time": "2026-12-23T01:09:56.647681+00:00",
+  "end_time": "2026-12-23T01:09:58.364801+00:00",
+  "git_commit": null,
+  "git_branch": null,
+  "environment": {
+    "working_directory": "/data/projects/app"
+  },
+  "origin_directory": "/data/projects/app",
+  "username": "user",
+  "child_sessions": [],
+  "loops": [],
+  "title": "Read a note",
+  "title_source": "manual",
+  "bumped_at": "2026-12-23T01:09:58.258588+00:00",
+  "pinned_at": null,
+  "archived_at": null,
+  "unseen_at": null,
+  "seen_at": null,
+  "experiments": null,
+  "config": {
+    "active_model": "example-model",
+    "models": [
+      {
+        "name": "mistral-vibe-cli-latest",
+        "alias": "mistral-medium-3.5",
+        "provider": "mistral"
+      },
+      {
+        "name": "example-model",
+        "alias": "example-model",
+        "provider": "local"
+      }
+    ]
+  },
+  "import_provenance": null,
+  "created_worktree": null,
+  "total_messages": 7,
+  "last_message_fingerprint": "e43e53da4534368ae9403309749d8b3940fd8d64bc7da14bfa363626712c17b8"
+}

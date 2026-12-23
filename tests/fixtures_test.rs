@@ -643,6 +643,26 @@ fn fixture_vibe_simple() {
     assert_session_matches(&session, &expected, "vibe_simple");
 }
 
+/// Recorded with Vibe 2.26.
+#[test]
+fn fixture_vibe_native() {
+    let path = fixtures_dir().join("vibe/session_20261223_010956_21c78d65/messages.jsonl");
+    let session = Vibe.read_session(&path).expect("vibe_native should parse");
+    let expected = load_expected("vibe_native");
+    assert_session_matches(&session, &expected, "vibe_native");
+
+    let failed: Vec<_> = session
+        .messages
+        .iter()
+        .flat_map(|m| &m.tool_results)
+        .map(|result| (result.call_id.as_deref(), result.is_error))
+        .collect();
+    assert_eq!(
+        failed,
+        [(Some("call00002"), true), (Some("call00001"), false)]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Factory fixtures
 // ---------------------------------------------------------------------------

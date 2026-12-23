@@ -893,7 +893,7 @@ pub(super) fn openai_provider(default_provider: Option<&str>, source: &str) -> &
     }
 }
 
-fn iso_time(ms: i64) -> String {
+pub(super) fn iso_time(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms)
         .unwrap_or_else(|_| jiff::Timestamp::now())
         .to_string()

@@ -985,7 +985,10 @@ if [[ -n "$vib_sid" ]]; then
 else
     fail "CC→Vibe JSON includes target_session_id" "non-empty id" "<empty>"
 fi
-assert_file_exists "Vibe messages.jsonl exists after conversion" "$VIBE_HOME/${vib_sid}/messages.jsonl"
+for vib_file in messages.jsonl meta.json; do
+    assert_file_exists "Vibe $vib_file exists after conversion" \
+        "$(echo "$VIBE_HOME"/logs/session/session_*_"${vib_sid:0:8}/$vib_file")"
+done
 
 log "TEST: Resume Vibe → CC"
 run_casr "resume vib->cc" resume cc "$vib_sid" --source vib

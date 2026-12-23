@@ -2050,6 +2050,126 @@ fn cli_resume_vibe_to_cc_works_with_source_hint() {
         .stdout(predicate::str::contains("claude-code"));
 }
 
+/// Vibe finds a session by the start of its ID in the name of the folder, and
+/// wants `meta.json` in it. That says where the session belongs, too.
+#[test]
+fn cli_vibe_sessions_are_in_the_folders_vibe_looks_for() {
+    let tmp = TempDir::new().unwrap();
+    let source_id = setup_cc_fixture_in_workspace(&tmp, "cc_simple");
+    let workspace = tmp.path().join("work");
+    let workspace = workspace.to_str().unwrap();
+    let original = casr_json(&tmp, &["info", &source_id]);
+
+    let there = casr_json(&tmp, &["resume", "vib", &source_id]);
+    let id = there["target_session_id"].as_str().unwrap();
+    assert_eq!(there["resume_command"], format!("vibe --resume {id}"));
+
+    let messages = Path::new(there["written_paths"][0].as_str().unwrap());
+    let folder = messages.parent().unwrap();
+    assert_eq!(
+        folder.parent(),
+        Some(&*tmp.path().join("vibe/logs/session"))
+    );
+    let name = folder.file_name().unwrap().to_str().unwrap();
+    let parts: Vec<&str> = name.split('_').collect();
+    assert_eq!(parts.len(), 4, "{name}");
+    assert_eq!((parts[0], parts[3]), ("session", &id[..8]));
+    assert_eq!((parts[1].len(), parts[2].len()), (8, 6), "{name}");
+
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(folder.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(metadata["session_id"], id);
+    assert_eq!(metadata["environment"]["working_directory"], workspace);
+    let lines = fs::read_to_string(messages).unwrap().lines().count();
+    assert_eq!(metadata["total_messages"], lines);
+
+    // The start of the ID and the name of the folder find it as well.
+    for wanted in [id, &id[..8], name] {
+        let info = casr_json(&tmp, &["info", wanted, "--source", "vib"]);
+        assert_eq!(info["session_id"], id, "{wanted}");
+        assert_eq!(info["title"], original["title"]);
+    }
+    let list = casr_json(
+        &tmp,
+        &["list", "--workspace", workspace, "--provider", "vib"],
+    );
+    assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list:#}");
+    assert_eq!(list["items"][0]["session_id"], id);
+
+    // And back: a new session with the same title in the same folder.
+    let back = casr_json(&tmp, &["resume", "cc", id]);
+    let back = casr_json(&tmp, &["info", back["target_session_id"].as_str().unwrap()]);
+    for field in ["title", "workspace", "messages"] {
+        assert_eq!(back[field], original[field], "{field}");
+    }
+}
+
+/// `VIBE_HOME` is Vibe's own variable for its home folder. casr used to read it
+/// as the folder with the sessions, and wrote only the messages.
+#[test]
+fn cli_vibe_sessions_of_every_age_are_read() {
+    const NATIVE: &str = "21c78d65-08d1-5ba9-2f1d-4d6bc8be4417";
+    const OLD: &str = "aaaaaaaa-1111-4222-8333-444444444441";
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixtures_dir().join("vibe/session_20261223_010956_21c78d65");
+    let place = |folder: &str| {
+        let folder = tmp.path().join("vibe").join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    let native = place("logs/session/session_20261223_010956_21c78d65");
+    for file in ["messages.jsonl", "meta.json"] {
+        fs::copy(fixture.join(file), native.join(file)).unwrap();
+    }
+    let old = [OLD, &format!("logs/session/{OLD}")[..]].map(place);
+    fs::copy(
+        fixtures_dir().join("vibe/messages.jsonl"),
+        old[0].join("messages.jsonl"),
+    )
+    .unwrap();
+    let listed = || -> Vec<(String, String, Option<String>)> {
+        let list = casr_json(&tmp, &["list", "--all", "--provider", "vib"]);
+        let text = |value: &serde_json::Value| value.as_str().map(String::from);
+        let items = list["items"].as_array().unwrap().iter();
+        let mut items: Vec<_> = items
+            .map(|item| {
+                (
+                    text(&item["session_id"]).unwrap(),
+                    text(&item["title"]).unwrap(),
+                    text(&item["workspace"]),
+                )
+            })
+            .collect();
+        items.sort();
+        items
+    };
+    let expected = [
+        (
+            NATIVE.to_string(),
+            "Read a note".to_string(),
+            Some("/data/projects/app".to_string()),
+        ),
+        (
+            OLD.to_string(),
+            "Create a simple HTTP server in Go".to_string(),
+            None,
+        ),
+    ];
+    assert_eq!(listed(), expected);
+
+    // An older casr had written there if the variable wasn't set.
+    fs::rename(old[0].join("messages.jsonl"), old[1].join("messages.jsonl")).unwrap();
+    assert_eq!(listed(), expected);
+
+    casr_json(&tmp, &["resume", "cc", OLD]);
+    let there = casr_json(&tmp, &["resume", "cc", NATIVE]);
+    let written = fs::read_to_string(there["written_paths"][0].as_str().unwrap()).unwrap();
+    for expected in ["Read the note, please.", "call00002", "missing.txt"] {
+        assert!(written.contains(expected), "{expected}");
+    }
+    assert!(!written.contains("tool_error"), "{written}");
+}
+
 // ---------------------------------------------------------------------------
 // Factory conversions
 // ---------------------------------------------------------------------------
@@ -2928,7 +3048,7 @@ fn cli_sessions_with_tool_calls_convert_to_every_target() {
 
 #[test]
 fn cli_text_only_targets_name_every_call_and_result_once() {
-    for target in ["cwb", "vib", "fac", "cur", "gpt", "aid"] {
+    for target in ["cwb", "fac", "cur", "gpt", "aid"] {
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path().join("work");
         fs::create_dir(&workspace).unwrap();
@@ -2959,7 +3079,9 @@ fn cli_text_only_targets_name_every_call_and_result_once() {
 
 #[test]
 fn cli_native_tool_blocks_survive_a_round_trip() {
-    for target in ["cod", "cln", "amp", "ocl", "gmi", "opc", "kr", "grk", "pi"] {
+    for target in [
+        "cod", "cln", "amp", "ocl", "gmi", "opc", "kr", "grk", "pi", "vib",
+    ] {
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path().join("work");
         fs::create_dir(&workspace).unwrap();

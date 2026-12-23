@@ -381,7 +381,8 @@ fn providers_that_store_tool_blocks_return_them_as_written() {
             "kiro",
             "openclaw",
             "opencode",
-            "pi-agent"
+            "pi-agent",
+            "vibe"
         ]
     );
 }
@@ -413,24 +414,31 @@ fn file_writers_name_sessions_by_uuid_and_record_the_source() {
             provider.slug(),
             written.session_id
         );
+        // Vibe names a folder after the start of the ID.
+        let id = match provider.slug() {
+            "vibe" => &written.session_id[..8],
+            _ => &written.session_id,
+        };
         assert!(
-            written.paths[0]
-                .to_string_lossy()
-                .contains(&written.session_id),
+            written.paths[0].to_string_lossy().contains(id),
             "{}: the path must carry the id",
             provider.slug()
         );
     }
 
-    // ClawdBot and Vibe files hold only messages, so they have no place for it.
-    // Pi's header has a fixed set of fields.
-    for provider in [&Factory as &dyn Provider, &OpenClaw] {
+    // ClawdBot files hold only messages, so they have no place for it. Pi's
+    // header has a fixed set of fields.
+    for (provider, id_field) in [
+        (&Factory as &dyn Provider, "id"),
+        (&OpenClaw, "id"),
+        (&Vibe, "session_id"),
+    ] {
         let written = write(provider);
-        let content = std::fs::read_to_string(&written.paths[0]).unwrap();
-        let header: serde_json::Value =
-            serde_json::from_str(content.lines().next().unwrap()).unwrap();
+        let content = std::fs::read_to_string(written.paths.last().unwrap()).unwrap();
+        let mut values = serde_json::Deserializer::from_str(&content).into_iter();
+        let header: serde_json::Value = values.next().unwrap().unwrap();
         let slug = provider.slug();
-        assert_eq!(header["id"], written.session_id.as_str(), "{slug}");
+        assert_eq!(header[id_field], written.session_id.as_str(), "{slug}");
         assert_eq!(header["casr_source_provider"], "test-source", "{slug}");
         assert_eq!(header["casr_source_session_id"], "src-simple", "{slug}");
     }
@@ -2105,12 +2113,12 @@ fn writer_vibe_roundtrip() {
         .write_session(&session, &WriteOptions { force: false })
         .expect("Vibe write_session should succeed");
 
+    let folder = written.paths[0].parent().unwrap();
     assert_eq!(
-        written.paths.len(),
-        1,
-        "Vibe should produce exactly one file"
+        written.paths,
+        [folder.join("messages.jsonl"), folder.join("meta.json")]
     );
-    assert!(written.paths[0].exists(), "Vibe output file should exist");
+    assert!(written.paths.iter().all(|path| path.is_file()));
     assert!(
         written.resume_command.contains("vibe"),
         "Vibe resume command should reference vibe"
@@ -2150,7 +2158,7 @@ fn writer_vibe_directory_structure() {
         .unwrap();
 
     let path = &written.paths[0];
-    // Should be under <VIBE_HOME>/<session_id>/messages.jsonl
+    // Should be <VIBE_HOME>/logs/session/<folder>/messages.jsonl
     let filename = path.file_name().unwrap().to_str().unwrap();
     assert_eq!(
         filename, "messages.jsonl",
@@ -2158,8 +2166,8 @@ fn writer_vibe_directory_structure() {
     );
     let session_dir = path.parent().unwrap();
     assert!(
-        session_dir.starts_with(tmp.path()),
-        "Vibe session dir should be under VIBE_HOME"
+        session_dir.starts_with(tmp.path().join("logs/session")),
+        "Vibe session dir should be in logs/session of VIBE_HOME"
     );
 }
 

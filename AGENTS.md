@@ -310,6 +310,7 @@ cross_agent_session_resumer/
   - `CODEX_HOME`
   - `GEMINI_HOME`, then `GEMINI_CLI_HOME` (Gemini CLI's own variable; the data is in `.gemini` inside it); resolved in one place, `gemini_home()` in `gemini.rs`. Antigravity follows `GEMINI_HOME` only, since `agy` reads no such variable
   - `PI_AGENT_HOME`, then Pi's own `PI_CODING_AGENT_SESSION_DIR`, `sessionDir` setting and `PI_CODING_AGENT_DIR`; resolved in `resolve_sessions_dir` in `pi_agent.rs`
+  - `VIBE_HOME`, Vibe's own variable for its home folder; sessions are in `logs/session` inside it. casr used to read it as the folder with the sessions, so that is a second place to read from (`session_roots` in `vibe.rs`), but never to write to
   - `OPENCODE_DB_PATH`, then `OPENCODE_HOME` (casr only), then `OPENCODE_DB` (OpenCode's own variable); resolved in `DbSearchRoots` in `opencode.rs`
   - OpenClaw's own `OPENCLAW_STATE_DIR`, then `OPENCLAW_HOME`; resolved in `Home::resolve` in `openclaw/store.rs`. OpenClaw reads `OPENCLAW_HOME` too, as the user's home folder. If it is none, it means casr's older use of the name: a folder with session files. The state folder comes first here, so tests that set `OPENCLAW_HOME` have to unset `OPENCLAW_STATE_DIR`
 
