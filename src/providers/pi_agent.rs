@@ -267,35 +267,31 @@ impl PiAgent {
         format!("pi --session {}", super::opencode::shell_word(path))
     }
 
-    /// Flatten Pi-Agent message content to a string.
-    ///
-    /// Handles plain string content and arrays of typed blocks: text and
-    /// thinking. Images are skipped, and [`Self::extract_tool_calls`] returns
-    /// the calls.
+    /// The text in the content of a message: a plain string, or the `text`
+    /// blocks. Images are skipped. [`Self::extract_thinking`] and
+    /// [`Self::extract_tool_calls`] return the rest.
     fn flatten_content(content: &serde_json::Value) -> String {
         if let Some(s) = content.as_str() {
             return s.to_string();
         }
-        if let Some(arr) = content.as_array() {
-            let parts: Vec<String> = arr
-                .iter()
-                .filter_map(|block| {
-                    let block_type = block.get("type").and_then(|t| t.as_str());
-                    match block_type {
-                        Some("text") => {
-                            block.get("text").and_then(|t| t.as_str()).map(String::from)
-                        }
-                        Some("thinking") => block
-                            .get("thinking")
-                            .and_then(|t| t.as_str())
-                            .map(|t| format!("[Thinking] {t}")),
-                        _ => None,
-                    }
-                })
-                .collect();
-            return parts.join("\n");
-        }
-        String::new()
+        let blocks = content.as_array().into_iter().flatten();
+        let texts: Vec<&str> = blocks
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect();
+        texts.join("\n")
+    }
+
+    /// The model's reasoning in the content of a message. Old versions of
+    /// OpenClaw have it under `text`.
+    fn extract_thinking(content: &serde_json::Value) -> String {
+        let blocks = content.as_array().into_iter().flatten();
+        let thoughts: Vec<&str> = blocks
+            .filter(|block| block["type"] == "thinking")
+            .filter_map(|block| block["thinking"].as_str().or(block["text"].as_str()))
+            .filter(|thought| !thought.trim().is_empty())
+            .collect();
+        thoughts.join("\n")
     }
 
     /// Extract tool calls from a content block array.
@@ -387,24 +383,7 @@ impl Provider for PiAgent {
             .map_err(|e| anyhow::anyhow!("failed to open {}: {e}", path.display()))?;
         let reader = std::io::BufReader::new(file);
 
-        let mut messages: Vec<CanonicalMessage> = Vec::new();
-        let mut started_at: Option<i64> = None;
-        let mut ended_at: Option<i64> = None;
-        let mut session_cwd: Option<String> = None;
-        let mut session_id_from_header: Option<String> = None;
-        let mut model_id: Option<String> = None;
-        let mut provider_name: Option<String> = None;
-
-        let mut skipped = 0;
-        let mut entries: Vec<serde_json::Value> = Vec::new();
-        for line in reader.lines() {
-            match line.map(|line| (line.trim().is_empty(), serde_json::from_str(&line))) {
-                Ok((true, _)) => {}
-                Ok((false, Ok(entry))) => entries.push(entry),
-                Ok((false, Err(_))) | Err(_) => skipped += 1,
-            }
-        }
-
+        let (entries, skipped) = parse_lines(reader);
         let (live, complete) = live_entries(&entries);
         let abandoned = live.iter().filter(|live| !**live).count();
         debug!(
@@ -427,162 +406,29 @@ impl Provider for PiAgent {
             .collect();
         apply_context_edits(&mut entries);
 
-        for val in entries {
-            if let Some(context) = entry_context(&val) {
-                // `!!` runs a command that the model isn't told about.
-                if val["message"]["excludeFromContext"] == true {
-                    continue;
-                }
-                messages.push(CanonicalMessage {
-                    idx: 0,
-                    role: MessageRole::User,
-                    content: context.plain_text(),
-                    timestamp: val.get("timestamp").and_then(parse_timestamp),
-                    author: None,
-                    tool_calls: Vec::new(),
-                    tool_results: Vec::new(),
-                    extra: val,
-                });
-                continue;
-            }
-
-            let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-
-            match entry_type {
-                "session" => {
-                    session_id_from_header =
-                        val.get("id").and_then(|v| v.as_str()).map(String::from);
-                    session_cwd = val.get("cwd").and_then(|v| v.as_str()).map(String::from);
-                    provider_name = val
-                        .get("provider")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    model_id = val
-                        .get("modelId")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    if let Some(ts) = val.get("timestamp").and_then(parse_timestamp) {
-                        started_at = Some(ts);
-                    }
-                }
-                "message" => {
-                    let msg = match val.get("message") {
-                        Some(m) => m,
-                        None => continue,
-                    };
-
-                    let role_str = msg
-                        .get("role")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown");
-                    // Normalize: toolResult → tool.
-                    let normalized = match role_str {
-                        "toolResult" => "tool",
-                        other => other,
-                    };
-                    let role = normalize_role(normalized);
-
-                    let content_val = msg.get("content");
-                    let mut content = content_val.map(Self::flatten_content).unwrap_or_default();
-                    let tool_calls = content_val
-                        .map(Self::extract_tool_calls)
-                        .unwrap_or_default();
-
-                    // Up to version 0.5, casr wrote results as text, without
-                    // the id of the call.
-                    let mut tool_results = Vec::new();
-                    if role == MessageRole::Tool
-                        && let Some(id) = msg.get("toolCallId").and_then(|v| v.as_str())
-                    {
-                        tool_results.push(ToolResult {
-                            call_id: Some(id.to_string()),
-                            content: std::mem::take(&mut content),
-                            is_error: msg["isError"] == true,
-                        });
-                    }
-
-                    if content.trim().is_empty() && tool_calls.is_empty() && tool_results.is_empty()
-                    {
-                        continue;
-                    }
-
-                    if val[CASR_CONTINUES_FIELD] == true
-                        && let Some(message) = messages.last_mut()
-                    {
-                        message.content.push_str(&content);
-                        message.tool_results.extend(tool_results);
-                        continue;
-                    }
-
-                    let ts = val.get("timestamp").and_then(parse_timestamp);
-
-                    if started_at.is_none() {
-                        started_at = ts;
-                    }
-                    if ts.is_some() {
-                        ended_at = ts;
-                    }
-
-                    // Author: message.model first, then tracked model_id for assistants.
-                    let author = if role == MessageRole::Assistant {
-                        msg.get("model")
-                            .and_then(|v| v.as_str())
-                            .filter(|model| *model != UNKNOWN)
-                            .map(String::from)
-                            .or_else(|| model_id.clone())
-                    } else {
-                        None
-                    };
-
-                    messages.push(CanonicalMessage {
-                        idx: 0,
-                        role,
-                        content,
-                        timestamp: ts,
-                        author,
-                        tool_calls,
-                        tool_results,
-                        extra: val,
-                    });
-                }
-                "model_change" => {
-                    provider_name = val
-                        .get("provider")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    model_id = val
-                        .get("modelId")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                }
-                // Skip thinking_level_change and unknown types.
-                _ => continue,
-            }
-        }
-
-        reindex_messages(&mut messages);
+        let conversation = Conversation::from_entries(entries);
+        let title = name
+            .as_deref()
+            .or_else(|| conversation.first_prompt())
+            .map(|title| truncate_title(title, 100));
+        let Conversation {
+            messages,
+            started_at,
+            ended_at,
+            cwd,
+            header_id,
+            provider: provider_name,
+            model_id,
+        } = conversation;
 
         // Session ID: prefer header id, then filename stem.
-        let session_id = session_id_from_header.unwrap_or_else(|| {
+        let session_id = header_id.unwrap_or_else(|| {
             path.file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("unknown")
                 .to_string()
         });
-
-        let title = name
-            .as_deref()
-            .or_else(|| {
-                let mut prompts = messages
-                    .iter()
-                    .filter(|m| m.role == MessageRole::User && entry_context(&m.extra).is_none());
-                prompts.next().map(|m| m.content.as_str())
-            })
-            .map(|title| truncate_title(title, 100));
-
-        let workspace = session_cwd.as_ref().map(PathBuf::from);
-        // casr writes no `model_change` for a model Pi doesn't have.
-        let model_id = model_id.or_else(|| main_model(&messages));
+        let workspace = cwd.map(PathBuf::from);
 
         let metadata = serde_json::json!({
             "source": "pi_agent",
@@ -698,6 +544,177 @@ impl Provider for PiAgent {
             target = target.slug(),
             "translated Pi's context entries"
         );
+    }
+}
+
+/// The entries in the lines of a session file, and how many lines are none.
+pub(super) fn parse_lines(reader: impl BufRead) -> (Vec<serde_json::Value>, usize) {
+    let mut skipped = 0;
+    let mut entries = Vec::new();
+    for line in reader.lines() {
+        match line.map(|line| (line.trim().is_empty(), serde_json::from_str(&line))) {
+            Ok((true, _)) => {}
+            Ok((false, Ok(entry))) => entries.push(entry),
+            Ok((false, Err(_))) | Err(_) => skipped += 1,
+        }
+    }
+    (entries, skipped)
+}
+
+/// What the entries of a session say. OpenClaw stores the same kind of entries
+/// as Pi.
+#[derive(Debug, Default)]
+pub(super) struct Conversation {
+    pub messages: Vec<CanonicalMessage>,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub cwd: Option<String>,
+    /// The session's ID in its header.
+    pub header_id: Option<String>,
+    pub provider: Option<String>,
+    pub model_id: Option<String>,
+}
+
+impl Conversation {
+    /// `entries` are the header and what is part of the conversation, in order.
+    pub fn from_entries(entries: Vec<serde_json::Value>) -> Self {
+        let mut this = Self::default();
+        for entry in entries {
+            this.add_entry(entry);
+        }
+        reindex_messages(&mut this.messages);
+        // casr writes no `model_change` for a model Pi doesn't have.
+        this.model_id = this.model_id.or_else(|| main_model(&this.messages));
+        this
+    }
+
+    /// The first text the user wrote themselves.
+    pub fn first_prompt(&self) -> Option<&str> {
+        self.messages
+            .iter()
+            .find(|m| m.role == MessageRole::User && entry_context(&m.extra).is_none())
+            .map(|m| m.content.as_str())
+    }
+
+    fn add_entry(&mut self, entry: serde_json::Value) {
+        let text = |name: &str| entry[name].as_str().map(String::from);
+
+        if let Some(context) = entry_context(&entry) {
+            // `!!` runs a command that the model isn't told about.
+            if entry["message"]["excludeFromContext"] == true {
+                return;
+            }
+            self.messages.push(CanonicalMessage {
+                idx: 0,
+                role: MessageRole::User,
+                content: context.plain_text(),
+                timestamp: entry.get("timestamp").and_then(parse_timestamp),
+                author: None,
+                tool_calls: Vec::new(),
+                tool_results: Vec::new(),
+                extra: entry,
+            });
+            return;
+        }
+
+        match entry["type"].as_str() {
+            Some("session") => {
+                self.header_id = text("id");
+                self.cwd = text("cwd");
+                self.provider = text("provider");
+                self.model_id = text("modelId");
+                if let Some(ts) = entry.get("timestamp").and_then(parse_timestamp) {
+                    self.started_at = Some(ts);
+                }
+            }
+            Some("message") => self.add_message(entry),
+            Some("model_change") => {
+                self.provider = text("provider");
+                self.model_id = text("modelId");
+            }
+            // Skip thinking_level_change and unknown types.
+            _ => {}
+        }
+    }
+
+    fn add_message(&mut self, entry: serde_json::Value) {
+        let msg = &entry["message"];
+        let role = match msg["role"].as_str().unwrap_or("unknown") {
+            "toolResult" => MessageRole::Tool,
+            other => normalize_role(other),
+        };
+        let mut content = PiAgent::flatten_content(&msg["content"]);
+        let tool_calls = PiAgent::extract_tool_calls(&msg["content"]);
+        let thinking = PiAgent::extract_thinking(&msg["content"]);
+
+        // Up to version 0.5, casr wrote results as text, without the id of the
+        // call.
+        let mut tool_results = Vec::new();
+        if role == MessageRole::Tool
+            && let Some(id) = msg["toolCallId"].as_str()
+        {
+            tool_results.push(ToolResult {
+                call_id: Some(id.to_string()),
+                content: std::mem::take(&mut content),
+                is_error: msg["isError"] == true,
+            });
+        }
+
+        let is_empty =
+            content.trim().is_empty() && tool_calls.is_empty() && tool_results.is_empty();
+        if is_empty && thinking.is_empty() {
+            return;
+        }
+
+        if entry[CASR_CONTINUES_FIELD] == true
+            && let Some(message) = self.messages.last_mut()
+        {
+            message.content.push_str(&content);
+            message.tool_results.extend(tool_results);
+            return;
+        }
+
+        let time_of = |value: &serde_json::Value| value.get("timestamp").and_then(parse_timestamp);
+        let timestamp = time_of(&entry).or_else(|| time_of(msg));
+        self.started_at = self.started_at.or(timestamp);
+        self.ended_at = timestamp.or(self.ended_at);
+
+        if !thinking.is_empty() {
+            self.messages.push(CanonicalMessage {
+                idx: 0,
+                role: MessageRole::Assistant,
+                content: thinking,
+                timestamp,
+                author: Some("reasoning".to_string()),
+                tool_calls: Vec::new(),
+                tool_results: Vec::new(),
+                extra: serde_json::json!({}),
+            });
+        }
+        if is_empty {
+            return;
+        }
+
+        // Author: message.model first, then tracked model_id for assistants.
+        let author = if role == MessageRole::Assistant {
+            msg["model"]
+                .as_str()
+                .filter(|model| *model != UNKNOWN)
+                .map(String::from)
+                .or_else(|| self.model_id.clone())
+        } else {
+            None
+        };
+        self.messages.push(CanonicalMessage {
+            idx: 0,
+            role,
+            content,
+            timestamp,
+            author,
+            tool_calls,
+            tool_results,
+            extra: entry,
+        });
     }
 }
 
@@ -962,7 +979,12 @@ fn session_entries(
         // Always blocks: Pi fails on an answer whose content is a string.
         let mut blocks = Vec::new();
         if !msg.content.is_empty() {
-            blocks.push(serde_json::json!({"type": "text", "text": msg.content}));
+            let kind = if msg.author.as_deref() == Some("reasoning") {
+                "thinking"
+            } else {
+                "text"
+            };
+            blocks.push(serde_json::json!({"type": kind, kind: msg.content}));
         }
 
         let spoken = if msg.role == MessageRole::Assistant {
@@ -1321,23 +1343,53 @@ mod tests {
     }
 
     #[test]
-    fn reader_thinking_blocks() {
-        let content = json!([
-            {"type": "thinking", "thinking": "Let me analyze..."},
-            {"type": "text", "text": "Here's my answer."}
-        ]);
-        let line = format!(
-            r#"{{"type":"message","timestamp":"2025-12-01T10:00:00Z","message":{{"role":"assistant","content":{}}}}}"#,
-            content
-        );
-        let session = read_piagent(&[&line]);
+    fn thinking_is_a_message_of_its_own_and_never_an_answer() {
+        let thinking = |text: &str| json!({"type": "thinking", "thinking": text});
+        let call = json!({"type": "toolCall", "id": "c1", "name": "read", "arguments": {}});
+        let answers = [
+            json!([thinking("Let me analyze."), {"type": "text", "text": "Here."}]),
+            json!([thinking("I need the file."), call]),
+            // Stopped before the answer.
+            json!([thinking("Hmm.")]),
+            json!([thinking("  "), {"type": "text", "text": "Done."}]),
+        ];
+        let lines = answers.map(|content| {
+            let message = json!({"role": "assistant", "model": "m", "content": content});
+            json!({"type": "message", "timestamp": "2025-12-01T10:00:00Z", "message": message})
+                .to_string()
+        });
+        let session = read_piagent(&lines.each_ref().map(String::as_str));
 
-        assert!(
-            session.messages[0]
-                .content
-                .contains("[Thinking] Let me analyze...")
+        let read: Vec<_> = session
+            .messages
+            .iter()
+            .map(|m| {
+                assert!(m.timestamp.is_some());
+                let author = m.author.as_deref().unwrap();
+                (author, m.content.as_str(), m.tool_calls.len())
+            })
+            .collect();
+        let expected = [
+            ("reasoning", "Let me analyze.", 0),
+            ("m", "Here.", 0),
+            ("reasoning", "I need the file.", 0),
+            ("m", "", 1),
+            ("reasoning", "Hmm.", 0),
+            ("m", "Done.", 0),
+        ];
+        assert_eq!(read, expected);
+
+        // Pi gets it back as thinking.
+        let readback = read_entries(&entries_of(&session));
+        let written: Vec<_> = readback
+            .messages
+            .iter()
+            .map(|m| (m.author.as_deref().unwrap(), m.content.as_str()))
+            .collect();
+        assert_eq!(
+            written,
+            expected.map(|(author, content, _)| (author, content))
         );
-        assert!(session.messages[0].content.contains("Here's my answer."));
     }
 
     #[test]

@@ -2392,6 +2392,42 @@ fn cli_listed_piagent_ids_open_their_sessions() {
     );
 }
 
+#[test]
+fn cli_resume_piagent_leaves_out_reasoning_unless_asked() {
+    const ID: &str = "019b0c4e-0000-7000-8000-00000000000e";
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("pi-agent/sessions/--data-project--");
+    fs::create_dir_all(&folder).unwrap();
+    let answer = json!([
+        {"type": "thinking", "thinking": "PRIVATE THOUGHT"},
+        {"type": "text", "text": "The answer"},
+    ]);
+    let entries = [
+        json!({"type": "session", "version": 3, "id": ID, "cwd": "/data/project"}),
+        json!({"type": "message", "message": {"role": "user", "content": "Hi"}}),
+        json!({"type": "message", "message": {"role": "assistant", "content": answer}}),
+    ];
+    fs::write(
+        folder.join(format!("2026-12-01T10-00-00-000Z_{ID}.jsonl")),
+        entries.map(|entry| entry.to_string()).join("\n"),
+    )
+    .unwrap();
+
+    for (flags, kept) in [(&[][..], false), (&["--keep-reasoning"], true)] {
+        let args = [&["resume", "cc", ID, "--source", "pi"], flags].concat();
+        let written = casr_json(&tmp, &args);
+        let file = fs::read_to_string(written["written_paths"][0].as_str().unwrap()).unwrap();
+        assert!(file.contains("The answer"));
+        assert_eq!(file.contains("PRIVATE THOUGHT"), kept, "{flags:?}");
+        let warnings = written["warnings"].to_string();
+        assert_eq!(
+            warnings.contains("Dropped 1 source reasoning"),
+            !kept,
+            "{warnings}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fresh target ids: a conversion never lands on an existing session
 // ---------------------------------------------------------------------------

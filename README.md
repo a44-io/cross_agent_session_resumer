@@ -543,7 +543,7 @@ casr resume cc <session-id> --json
 | `--enrich` | off | Prepend two synthetic system messages, a conversion notice and a snapshot of the last 4 messages. Also forces a write for same-provider conversions |
 | `--max-context-tokens <N>` | `200000` | Cap the transferred history at about N tokens (estimated at 4 characters per token). `0` means no cap |
 | `--max-tool-output <N>` | `4000` | Trim each tool result to about N characters, keeping the start and end. `0` means no trimming |
-| `--keep-reasoning` | off | Keep the source agent's reasoning traces (from Codex, Grok, Kiro and OpenCode sources). By default they are dropped, since another agent can't use them |
+| `--keep-reasoning` | off | Keep the source agent's reasoning traces (from Codex, Grok, Kiro, OpenCode and Pi sources). By default they are dropped, since another agent can't use them |
 | `--workspace <PATH>` | recorded, else current folder | Project folder to stamp into the target session. Relative paths are made absolute. casr warns, but continues, if the folder does not exist (OpenCode as the target needs one that does) |
 
 **Shorthand.** `-cc`, `-cod`, `-gmi` and `-agy` before the session ID expand to `resume <alias>`.
@@ -1246,6 +1246,7 @@ Every writer mints a new session ID for every conversion, so conflicts are rare 
 - **Reading.** Sessions of all three format versions work, and so do conversions by earlier versions of casr. Those have results as text, and lie directly in the sessions folder.
 - **Branches.** After you go back with `/tree`, Pi keeps what you left in the file. casr reads the branch that Pi would continue. If an entry on the way back is missing from the file, casr keeps everything before the gap and warns.
 - **What the model sees.** casr applies Pi's `context_edit` entries, so a message that was left out for the model isn't converted either. It leaves out `!!` commands, which Pi doesn't show the model. Messages from before a compaction are kept, next to Pi's summary of them.
+- **Reasoning.** `thinking` blocks become messages of their own, which conversions drop unless you give `--keep-reasoning`. Reasoning kept from another tool is written as `thinking` too.
 
 ### Others
 
@@ -1470,7 +1471,7 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 | Area | Current state |
 |---|---|
 | Images | Not carried over. Claude Code image blocks are dropped, and the target sees `[Image #1]`-style text with no picture. A Claude Code `[Image: source: …]` note survives as a notice, so the target learns the file path but not the pixels |
-| Thinking and reasoning | Claude Code thinking blocks are not read. Reasoning traces from Codex, Grok, Kiro and OpenCode are dropped unless `--keep-reasoning` |
+| Thinking and reasoning | Claude Code thinking blocks are not read. Reasoning traces from Codex, Grok, Kiro, OpenCode and Pi are dropped unless `--keep-reasoning` |
 | Harness translation | Implemented for Claude Code, Codex, Gemini CLI, Antigravity and Pi-Agent sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
 | Tool calls in text-only targets | ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider get tool calls and results as text. Of a call's arguments, only the most telling one is kept |
 | Antigravity CLI | Read only, so it can't be a target. Long texts that it cleared from its database stay cut, with a warning |
