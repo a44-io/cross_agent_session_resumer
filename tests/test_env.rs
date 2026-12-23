@@ -39,7 +39,13 @@ impl Drop for EnvLockGuard<'_> {
     }
 }
 
-static GLOBAL_ENV_LOCK: LazyLock<ReentrantMutex> = LazyLock::new(ReentrantMutex::new);
+static GLOBAL_ENV_LOCK: LazyLock<ReentrantMutex> = LazyLock::new(|| {
+    // Wins over `OPENCLAW_HOME`, which the tests set. A developer who uses it
+    // would get the tests' sessions in their own OpenClaw.
+    // SAFETY: This runs once, when the first test takes the lock.
+    unsafe { std::env::remove_var("OPENCLAW_STATE_DIR") };
+    ReentrantMutex::new()
+});
 
 struct ReentrantMutex {
     state: Mutex<State>,

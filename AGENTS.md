@@ -266,6 +266,8 @@ cross_agent_session_resumer/
 │       ├── clawdbot.rs               # Clawdbot reader/writer
 │       ├── factory.rs                # Factory reader/writer
 │       ├── openclaw.rs               # OpenClaw reader/writer
+│       ├── openclaw/store.rs         # OpenClaw's folders and database
+│       ├── openclaw/tree.rs          # Which entries of an OpenClaw session are live
 │       ├── pi_agent.rs               # Pi Agent reader/writer
 │       ├── kiro.rs                   # Kiro CLI reader/writer
 │       ├── grok.rs                   # Grok Build reader/writer
@@ -307,6 +309,7 @@ cross_agent_session_resumer/
   - `GEMINI_HOME`, then `GEMINI_CLI_HOME` (Gemini CLI's own variable; the data is in `.gemini` inside it); resolved in one place, `gemini_home()` in `gemini.rs`. Antigravity follows `GEMINI_HOME` only, since `agy` reads no such variable
   - `PI_AGENT_HOME`, then Pi's own `PI_CODING_AGENT_SESSION_DIR`, `sessionDir` setting and `PI_CODING_AGENT_DIR`; resolved in `resolve_sessions_dir` in `pi_agent.rs`
   - `OPENCODE_DB_PATH`, then `OPENCODE_HOME` (casr only), then `OPENCODE_DB` (OpenCode's own variable); resolved in `DbSearchRoots` in `opencode.rs`
+  - OpenClaw's own `OPENCLAW_STATE_DIR`, then `OPENCLAW_HOME`; resolved in `Home::resolve` in `openclaw/store.rs`. OpenClaw reads `OPENCLAW_HOME` too, as the user's home folder. If it is none, it means casr's older use of the name: a folder with session files. The state folder comes first here, so tests that set `OPENCLAW_HOME` have to unset `OPENCLAW_STATE_DIR`
 
 ### CLI Surface
 
@@ -364,7 +367,7 @@ Colors are automatically disabled when stderr is not a TTY (e.g., piped to file)
 - **Timestamp normalization:** Accept ISO-8601, epoch seconds, and epoch milliseconds; canonicalize to epoch millis internally.
 - **Workspace handling:** Prefer explicit workspace fields, then heuristic extraction. Never invent ungrounded paths. When a session moved between folders, use the latest one.
 - **Harness records:** Agents record notes for their own model as user messages (Claude Code: `!` command caveats and output, `<system-reminder>`s, skill bodies, slash-command echoes). The source provider translates them into `HarnessContext` in `translate_harness_records`; the target renders that natively in `render_harness_context` (plain text by default). Same-provider conversions keep them untouched.
-- **Branches:** A Claude Code session file is a tree (`parentUuid`, or `logicalParentUuid` across a compaction). A rewind or `--fork-session` leaves the abandoned branch in the file; the reader keeps the live branch (`RecordTree` in `claude_code.rs`). Branching is also routine (parallel tool calls, interrupted `!` commands, compactions), so only branches the user rewound past are dropped. Codex instead continues a rewound thread in a new rollout file whose `session_meta` points back with `history_base`; the reader joins the files (`base_segments` in `codex.rs`). Pi's file is a tree too (`parentId`), with an exact rule: the last entry is the current position, and the path from it to the root is the conversation (`live_entries` in `pi_agent.rs`).
+- **Branches:** A Claude Code session file is a tree (`parentUuid`, or `logicalParentUuid` across a compaction). A rewind or `--fork-session` leaves the abandoned branch in the file; the reader keeps the live branch (`RecordTree` in `claude_code.rs`). Branching is also routine (parallel tool calls, interrupted `!` commands, compactions), so only branches the user rewound past are dropped. Codex instead continues a rewound thread in a new rollout file whose `session_meta` points back with `history_base`; the reader joins the files (`base_segments` in `codex.rs`). Pi's file is a tree too (`parentId`), with an exact rule: the last entry is the current position, and the path from it to the root is the conversation (`live_entries` in `pi_agent.rs`). OpenClaw has Pi's entries, but its last entry is not always the current position, and a `reset` entry starts over (`openclaw/tree.rs`, a port of OpenClaw's own rules).
 - **Tests:** Prefer targeted tests in `src/providers/*.rs`, `src/model.rs`, and `src/pipeline.rs`.
   - `cargo test providers`
   - `cargo test model`
@@ -452,12 +455,13 @@ Unit tests live inline in `src/` (`cargo test --lib`). Integration suites in `te
 | `json_contract_test.rs` | Every `--json` output contract |
 | `error_paths_test.rs` | Provider read/write failures |
 | `malformed_input_test.rs` | Malformed input tolerance, all providers |
-| `corrupted_sqlite_test.rs` | Corrupted SQLite (Cursor, OpenCode) |
+| `corrupted_sqlite_test.rs` | Corrupted SQLite (Cursor, OpenCode, OpenClaw) |
 | `atomic_write_test.rs` | Atomic writes for real providers |
 | `scalability_test.rs` | Discovery + reader scalability regression |
 | `trace_event_test.rs`, `verbose_trace_test.rs` | Trace events and `--verbose`/`--trace` output |
 | `pipeline_trace_test.rs` | Trace events of a conversion, captured in process. One test only: see the note in the file |
 | `grok_test.rs`, `kiro_test.rs`, `opencode_v2_test.rs` | Provider-specific integration |
+| `openclaw_db_test.rs` | OpenClaw's databases through the CLI: every agent, compressed and archived entries, older and damaged databases. Builds them itself |
 | `opencode_import_test.rs` | Handing sessions to `opencode session import`: success, every failure, and the documents (golden files in `tests/fixtures/opencode/`) |
 | `antigravity_fixture_test.rs` | Generates the synthetic Antigravity conversations and checks the committed files against it. How to regenerate: see the top of the file |
 

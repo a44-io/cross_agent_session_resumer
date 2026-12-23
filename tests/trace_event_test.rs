@@ -31,6 +31,7 @@ fn casr_cmd(tmp: &TempDir) -> Command {
         .env("VIBE_HOME", tmp.path().join("vibe"))
         .env("FACTORY_HOME", tmp.path().join("factory"))
         .env("OPENCLAW_HOME", tmp.path().join("openclaw"))
+        .env_remove("OPENCLAW_STATE_DIR")
         .env("PI_AGENT_HOME", tmp.path().join("pi-agent"))
         .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
         .env("XDG_DATA_HOME", tmp.path().join("xdg-data"))

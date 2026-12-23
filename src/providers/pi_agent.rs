@@ -531,20 +531,27 @@ impl Provider for PiAgent {
     }
 
     fn translate_harness_records(&self, session: &mut CanonicalSession, target: &dyn Provider) {
-        let mut translated = 0;
-        for msg in &mut session.messages {
-            if let Some(context) = entry_context(&msg.extra) {
-                msg.content = target.render_harness_context(&context);
-                msg.extra["synthetic"] = true.into();
-                translated += 1;
-            }
-        }
-        debug!(
-            translated,
-            target = target.slug(),
-            "translated Pi's context entries"
-        );
+        translate_context_entries(session, target);
     }
+}
+
+/// [`Provider::translate_harness_records`] for the messages of a
+/// [`Conversation`].
+pub(super) fn translate_context_entries(session: &mut CanonicalSession, target: &dyn Provider) {
+    let mut translated = 0;
+    for msg in &mut session.messages {
+        if let Some(context) = entry_context(&msg.extra) {
+            msg.content = target.render_harness_context(&context);
+            msg.extra["synthetic"] = true.into();
+            translated += 1;
+        }
+    }
+    debug!(
+        translated,
+        source = session.provider_slug,
+        target = target.slug(),
+        "translated context entries"
+    );
 }
 
 /// The entries in the lines of a session file, and how many lines are none.
@@ -552,10 +559,20 @@ pub(super) fn parse_lines(reader: impl BufRead) -> (Vec<serde_json::Value>, usiz
     let mut skipped = 0;
     let mut entries = Vec::new();
     for line in reader.lines() {
-        match line.map(|line| (line.trim().is_empty(), serde_json::from_str(&line))) {
-            Ok((true, _)) => {}
-            Ok((false, Ok(entry))) => entries.push(entry),
-            Ok((false, Err(_))) | Err(_) => skipped += 1,
+        match line {
+            Ok(line) if line.trim().is_empty() => {}
+            Ok(line) => match serde_json::from_str(&line) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => skipped += 1,
+            },
+            // A line that is not UTF-8.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => skipped += 1,
+            // The rest can't be read. Every further attempt would fail too.
+            Err(error) => {
+                debug!(%error, "stopped reading a session");
+                skipped += 1;
+                break;
+            }
         }
     }
     (entries, skipped)

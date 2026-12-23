@@ -1,42 +1,48 @@
-//! OpenClaw provider — reads/writes JSONL sessions with typed entries and content blocks.
+//! OpenClaw provider — reads sessions from OpenClaw's databases and older
+//! versions' JSONL files, and writes the files.
 //!
-//! Session files: `~/.openclaw/agents/openclaw/sessions/*.jsonl`
-//! Override root: `OPENCLAW_HOME` env var
+//! Each agent has its own sessions, in `~/.openclaw/agents/<agent>/`: in the
+//! database `agent/openclaw-agent.sqlite`, and in old versions in
+//! `sessions/<id>.jsonl`. See [`store`] for the database and for the variables
+//! that move the folder.
 //!
-//! ## JSONL format
+//! ## Entries
 //!
-//! Each line has a `type` discriminator: `"session"`, `"message"`,
-//! `"model_change"`, `"thinking_level_change"`, `"custom"`.
-//!
-//! Messages are wrapped:
-//! ```json
-//! {"type":"message","id":"m1","message":{"role":"user","content":[{"type":"text","text":"..."}]}}
-//! ```
-//!
-//! Content is an **array of blocks**:
-//! - `{"type":"text","text":"..."}` — text content
-//! - `{"type":"toolCall","name":"...","arguments":{...}}` — tool invocations
-//! - `{"type":"thinking","text":"..."}` — chain-of-thought
-//!
-//! A tool result is a message of its own, with `"role":"toolResult"`,
-//! `toolCallId`, `toolName` and `isError`.
+//! Both stores have the same entries, one for each line or row. OpenClaw took
+//! them over from Pi, so [`Conversation`] reads them, and `docs/reference/`
+//! `session-management-compaction/` in OpenClaw's own files describes them. On
+//! top of Pi's there are:
+//! - `reset`, where the user started over with `/new` or `/reset`
+//! - `leaf`, which moves the position in the conversation. See [`tree`]
+//! - `custom_message` with a `customType` that starts with `openclaw`. That is
+//!   what OpenClaw tells its model about itself, such as the tools it has.
+//!   casr leaves it out
 //!
 //! ## Session ID scheme
 //!
-//! Sessions are identified by the filename stem (e.g. `abc123` from `abc123.jsonl`).
+//! A session has the ID of its row in the database, or the filename stem (e.g.
+//! `abc123` from `abc123.jsonl`). OpenClaw's own commands use session keys such
+//! as `agent:main:main` instead, and casr accepts those for sessions in a
+//! database. The path of such a session is `<database>/<session-id>`.
+
+mod store;
+mod tree;
 
 use std::collections::HashMap;
-use std::io::BufRead;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
+use anyhow::{Context, bail};
+use serde_json::Value;
 use tracing::{debug, info, trace};
 
 use crate::discovery::DetectionResult;
-use crate::model::{
-    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, normalize_role,
-    parse_timestamp, reindex_messages, truncate_title,
-};
-use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
+use crate::model::{CanonicalSession, MessageRole, NATIVE_NAME_META_KEY, truncate_title};
+use crate::providers::opencode::OpenCode;
+use crate::providers::pi_agent::{Conversation, parse_lines, translate_context_entries};
+use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession, env_path};
+use store::{Database, Home, Place, SessionName, Store, StoredEntries};
 
 /// Marks an entry casr wrote as part of the message before it. OpenClaw and Pi
 /// have one entry for each tool result, and other tools can have several in a
@@ -47,73 +53,89 @@ pub(crate) const CASR_CONTINUES_FIELD: &str = "casr_continues";
 pub struct OpenClaw;
 
 impl OpenClaw {
-    /// Root directory for OpenClaw session storage.
-    /// Respects `OPENCLAW_HOME` env var override.
-    fn home_dir() -> PathBuf {
-        if let Ok(home) = std::env::var("OPENCLAW_HOME") {
-            return PathBuf::from(home);
-        }
-        dirs::home_dir()
-            .unwrap_or_default()
-            .join(".openclaw")
-            .join("agents")
-            .join("openclaw")
-            .join("sessions")
+    fn home() -> Home {
+        static REPORT: Once = Once::new();
+
+        let home = Home::resolve(env_path, &dirs::home_dir().unwrap_or_default());
+        REPORT.call_once(|| {
+            debug!(
+                place = ?home.place,
+                chosen_by = home.chosen_by.unwrap_or("default"),
+                "OpenClaw folder"
+            );
+        });
+        home
     }
 
-    /// Flatten OpenClaw content blocks into a single string.
-    ///
-    /// Content can be a plain string or an array of typed blocks (text,
-    /// toolCall, thinking).
-    fn flatten_content(content: &serde_json::Value) -> String {
-        match content {
-            serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Array(arr) => {
-                let parts: Vec<String> = arr
-                    .iter()
-                    .filter_map(|block| {
-                        let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                        match block_type {
-                            "text" => block.get("text").and_then(|t| t.as_str()).map(String::from),
-                            "toolCall" => None, // See `extract_tool_calls`.
-                            "thinking" => {
-                                block.get("text").and_then(|t| t.as_str()).map(String::from)
-                            }
-                            _ => block.get("text").and_then(|t| t.as_str()).map(String::from),
-                        }
-                    })
-                    .collect();
-                parts.join("\n")
-            }
-            _ => crate::model::flatten_content(content),
-        }
-    }
+    /// Build a session from its entries.
+    fn session(
+        session_id: String,
+        path: &Path,
+        entries: Vec<Value>,
+        name: SessionName,
+    ) -> CanonicalSession {
+        // The name of a session in a file is an entry.
+        let named = entries.iter().rfind(|e| e["type"] == "session_info");
+        let given = name
+            .given
+            .or_else(|| named?["name"].as_str().map(String::from))
+            .filter(|name| !name.trim().is_empty());
 
-    /// Extract tool calls from an OpenClaw content block array.
-    fn extract_tool_calls(content: &serde_json::Value) -> Vec<ToolCall> {
-        let Some(arr) = content.as_array() else {
-            return vec![];
+        let live = tree::live_entries(&entries);
+        debug!(
+            entries = entries.len(),
+            live = live.entries.len(),
+            messages_before_reset = live.messages_before_reset,
+            "followed OpenClaw's entry tree"
+        );
+        let mut entries: Vec<Option<Value>> = entries.into_iter().map(Some).collect();
+        let live_entries = live.entries.into_iter().filter_map(|n| entries[n].take());
+        let conversation = Conversation::from_entries(
+            live_entries
+                .filter(|entry| !is_about_openclaw(entry))
+                .collect(),
+        );
+
+        let title = given
+            .as_deref()
+            .or(name.generated.as_deref())
+            .or_else(|| conversation.first_prompt())
+            .map(|title| truncate_title(title, 100));
+        let mut metadata = serde_json::json!({
+            "source": "openclaw",
+            "cwd": conversation.cwd,
+        });
+        if let Some(name) = given {
+            metadata[NATIVE_NAME_META_KEY] = name.into();
+        }
+
+        let mut session = CanonicalSession {
+            session_id,
+            provider_slug: "openclaw".to_string(),
+            workspace: conversation.cwd.map(PathBuf::from),
+            title,
+            started_at: conversation.started_at,
+            ended_at: conversation.ended_at,
+            messages: conversation.messages,
+            metadata,
+            source_path: path.to_path_buf(),
+            model_name: conversation.model_id,
         };
-        arr.iter()
-            .filter_map(|block| {
-                if block.get("type").and_then(|t| t.as_str()) != Some("toolCall") {
-                    return None;
-                }
-                Some(ToolCall {
-                    id: block.get("id").and_then(|v| v.as_str()).map(String::from),
-                    name: block
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    arguments: block
-                        .get("arguments")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null),
-                })
-            })
-            .collect()
+        if live.messages_before_reset > 0 {
+            session.add_read_warning(format!(
+                "The session was started over in OpenClaw with /new or /reset. {} message(s) from \
+                 before that were left out, as OpenClaw's model doesn't get them either.",
+                live.messages_before_reset
+            ));
+        }
+        session
     }
+}
+
+/// Whether an entry only tells OpenClaw's model about OpenClaw.
+fn is_about_openclaw(entry: &Value) -> bool {
+    let kind = entry["customType"].as_str().unwrap_or_default();
+    entry["type"] == "custom_message" && kind.starts_with("openclaw")
 }
 
 impl Provider for OpenClaw {
@@ -130,25 +152,14 @@ impl Provider for OpenClaw {
     }
 
     fn detect(&self) -> DetectionResult {
-        let root = Self::home_dir();
-        let installed = root.is_dir();
-        // Also check parent dir in case sessions dir hasn't been created yet.
-        let parent_exists = if !installed {
-            root.parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .is_some_and(|p| p.is_dir())
-        } else {
-            false
-        };
-        let installed = installed || parent_exists;
-        let evidence = if root.is_dir() {
-            vec![format!("sessions directory found: {}", root.display())]
-        } else if parent_exists {
-            vec![format!(
-                "parent directory found (sessions dir not yet created): {}",
-                root.display()
-            )]
+        let home = Self::home();
+        let installed = home.dir().is_dir();
+        let evidence = if installed {
+            let kind = match home.place {
+                Place::State(_) => "state folder",
+                Place::Sessions(_) => "sessions folder",
+            };
+            vec![format!("{kind} found: {}", home.dir().display())]
         } else {
             vec![]
         };
@@ -161,209 +172,74 @@ impl Provider for OpenClaw {
     }
 
     fn session_roots(&self) -> Vec<PathBuf> {
-        let root = Self::home_dir();
+        let home = Self::home();
+        let root = match home.place {
+            Place::State(state) => state.join("agents"),
+            Place::Sessions(sessions) => sessions,
+        };
         if root.is_dir() { vec![root] } else { vec![] }
     }
 
     fn owns_session(&self, session_id: &str) -> Option<PathBuf> {
-        let root = Self::home_dir();
-        if !root.is_dir() {
-            return None;
-        }
-        let candidate = root.join(format!("{session_id}.jsonl"));
-        if candidate.is_file() {
-            debug!(
-                provider = "openclaw",
-                path = %candidate.display(),
-                session_id,
-                "owns session"
-            );
-            return Some(candidate);
-        }
-        // Walk subdirectories.
-        for entry in walkdir::WalkDir::new(&root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            if entry
-                .path()
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s == session_id)
-                && entry
-                    .path()
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e == "jsonl")
-            {
-                debug!(
-                    provider = "openclaw",
-                    path = %entry.path().display(),
-                    session_id,
-                    "owns session (subdirectory)"
-                );
-                return Some(entry.path().to_path_buf());
-            }
-        }
-        None
+        let stores = Self::home().stores();
+        stores.iter().find_map(|store| store.find(session_id))
+    }
+
+    fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
+        let stores = Self::home().stores();
+        Some(stores.iter().flat_map(Store::list).collect())
     }
 
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         debug!(path = %path.display(), "reading OpenClaw session");
 
-        let file = std::fs::File::open(path)
-            .map_err(|e| anyhow::anyhow!("failed to open {}: {e}", path.display()))?;
-        let reader = std::io::BufReader::new(file);
-
-        let mut messages: Vec<CanonicalMessage> = Vec::new();
-        let mut started_at: Option<i64> = None;
-        let mut ended_at: Option<i64> = None;
-        let mut session_cwd: Option<String> = None;
-        let mut model_name: Option<String> = None;
-
-        for line_result in reader.lines() {
-            let line = match line_result {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            if line.trim().is_empty() {
-                continue;
+        let session = if let Some((db_path, session_id)) = OpenCode::parse_virtual_path(path) {
+            let database = Database::open(&db_path)?;
+            let StoredEntries {
+                entries,
+                unreadable,
+                archive_error,
+            } = database.entries(&session_id)?;
+            let reason = archive_error.map_or_else(String::new, |error| format!(" ({error})"));
+            if entries.is_empty() {
+                bail!(
+                    "{} has no readable entries of session {session_id}{reason}",
+                    db_path.display()
+                );
             }
-
-            let val: serde_json::Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
-            let line_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-
-            match line_type {
-                "session" => {
-                    session_cwd = val.get("cwd").and_then(|v| v.as_str()).map(String::from);
-                    if let Some(ts) = val.get("timestamp").and_then(parse_timestamp) {
-                        started_at = Some(ts);
-                    }
-                }
-                "message" => {
-                    let msg = match val.get("message") {
-                        Some(m) => m,
-                        None => continue,
-                    };
-
-                    let role_str = msg
-                        .get("role")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("assistant");
-                    let content_val = msg.get("content");
-                    let text = content_val.map(Self::flatten_content).unwrap_or_default();
-                    let (role, content, tool_results) = if role_str == "toolResult" {
-                        let result = ToolResult {
-                            call_id: msg["toolCallId"].as_str().map(String::from),
-                            content: text,
-                            is_error: msg["isError"] == true,
-                        };
-                        (MessageRole::Tool, String::new(), vec![result])
-                    } else {
-                        (normalize_role(role_str), text, vec![])
-                    };
-                    let tool_calls = content_val
-                        .map(Self::extract_tool_calls)
-                        .unwrap_or_default();
-
-                    if content.trim().is_empty() && tool_calls.is_empty() && tool_results.is_empty()
-                    {
-                        continue;
-                    }
-
-                    if val[CASR_CONTINUES_FIELD] == true
-                        && let Some(message) = messages.last_mut()
-                    {
-                        message.content.push_str(&content);
-                        message.tool_results.extend(tool_results);
-                        continue;
-                    }
-
-                    // Timestamps on wrapper or inner message.
-                    let ts = val
-                        .get("timestamp")
-                        .and_then(parse_timestamp)
-                        .or_else(|| msg.get("timestamp").and_then(parse_timestamp));
-
-                    if started_at.is_none() {
-                        started_at = ts;
-                    }
-                    if ts.is_some() {
-                        ended_at = ts;
-                    }
-
-                    let author = msg.get("model").and_then(|v| v.as_str()).map(String::from);
-
-                    if author.is_some() && model_name.is_none() {
-                        model_name = author.clone();
-                    }
-
-                    messages.push(CanonicalMessage {
-                        idx: 0,
-                        role,
-                        content,
-                        timestamp: ts,
-                        author,
-                        tool_calls,
-                        tool_results,
-                        extra: val,
-                    });
-                }
-                "model_change" => {
-                    if let Some(m) = val.get("modelId").and_then(|v| v.as_str()) {
-                        model_name = Some(m.to_string());
-                    }
-                }
-                // Skip thinking_level_change, custom, etc.
-                _ => continue,
+            let name = database.name(&session_id);
+            let mut session = Self::session(session_id, path, entries, name);
+            if unreadable > 0 {
+                session.add_read_warning(format!(
+                    "{unreadable} entries of the session could not be read from OpenClaw's \
+                     database and are missing{reason}."
+                ));
             }
-        }
-
-        reindex_messages(&mut messages);
-
-        let session_id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        let title = messages
-            .iter()
-            .find(|m| m.role == MessageRole::User)
-            .map(|m| truncate_title(&m.content, 100));
-
-        let workspace = session_cwd.as_ref().map(PathBuf::from);
-
-        let metadata = serde_json::json!({
-            "source": "openclaw",
-            "cwd": session_cwd,
-        });
+            session
+        } else {
+            let file = std::fs::File::open(path)
+                .with_context(|| format!("failed to open {}", path.display()))?;
+            let mut reader = BufReader::new(file);
+            if reader.fill_buf()?.starts_with(b"SQLite format 3\0") {
+                bail!(
+                    "{0} is a database with many sessions. Name one of them as {0}/<session-id>",
+                    path.display()
+                );
+            }
+            let (entries, skipped) = parse_lines(reader);
+            let session_id = path.file_stem().and_then(|s| s.to_str());
+            let session_id = session_id.unwrap_or("unknown").to_string();
+            let mut session = Self::session(session_id, path, entries, SessionName::default());
+            session.warn_of_skipped_lines(skipped);
+            session
+        };
 
         info!(
-            session_id,
-            messages = messages.len(),
+            session_id = session.session_id,
+            messages = session.messages.len(),
             "OpenClaw session parsed"
         );
-
-        Ok(CanonicalSession {
-            session_id,
-            provider_slug: "openclaw".to_string(),
-            workspace,
-            title,
-            started_at,
-            ended_at,
-            messages,
-            metadata,
-            source_path: path.to_path_buf(),
-            model_name,
-        })
+        Ok(session)
     }
 
     fn write_session(
@@ -371,9 +247,12 @@ impl Provider for OpenClaw {
         session: &CanonicalSession,
         opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
+        // This method is public, so it can't count on the pipeline to have
+        // asked.
+        self.check_target()?;
         let session_id = uuid::Uuid::new_v4().to_string();
 
-        let target_dir = Self::home_dir();
+        let target_dir = Self::home().target().sessions;
         let target_path = target_dir.join(format!("{session_id}.jsonl"));
 
         debug!(
@@ -537,6 +416,15 @@ impl Provider for OpenClaw {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
+        if Self::home().target().database().is_some() {
+            return ProviderCapabilities {
+                write: false,
+                ..ProviderCapabilities::without_resume_by_id(
+                    "This OpenClaw keeps its sessions in a database, and casr can only add them \
+                     to older versions, which use files",
+                )
+            };
+        }
         ProviderCapabilities::without_resume_by_id(
             "casr writes the session files of older versions. Current ones use a database and \
              have no --resume",
@@ -546,11 +434,16 @@ impl Provider for OpenClaw {
     fn stores_tool_blocks(&self) -> bool {
         true
     }
+
+    fn translate_harness_records(&self, session: &mut CanonicalSession, target: &dyn Provider) {
+        translate_context_entries(session, target);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{CanonicalMessage, ToolCall, ToolResult, read_warnings_from_metadata};
     use serde_json::json;
 
     // -----------------------------------------------------------------------
@@ -637,6 +530,8 @@ mod tests {
 
         assert_eq!(session.messages.len(), 1);
         assert_eq!(session.messages[0].content, "Valid");
+        let warnings = read_warnings_from_metadata(&session.metadata);
+        assert!(warnings[0].contains("Skipped 1 line(s)"), "{warnings:?}");
     }
 
     #[test]
@@ -645,9 +540,10 @@ mod tests {
             r#"{"type":"message","id":"m1","timestamp":"2026-02-01T16:00:00Z","message":{"role":"assistant","content":[{"type":"thinking","text":"Let me reason..."},{"type":"text","text":"Here's my answer."}]}}"#,
         ]);
 
-        assert_eq!(session.messages.len(), 1);
-        assert!(session.messages[0].content.contains("Let me reason..."));
-        assert!(session.messages[0].content.contains("Here's my answer."));
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0].content, "Let me reason...");
+        assert_eq!(session.messages[0].author.as_deref(), Some("reasoning"));
+        assert_eq!(session.messages[1].content, "Here's my answer.");
     }
 
     #[test]

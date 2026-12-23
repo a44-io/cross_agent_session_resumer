@@ -667,13 +667,13 @@ fn cache_entry(cli_dir: &Path, uuid: &str) -> serde_json::Value {
         .unwrap_or_default()
 }
 
-/// Open a conversation database for reading, without leaving files behind.
+/// Open a database for reading, without leaving files behind.
 ///
-/// agy uses WAL mode. A plain read-only connection to such a database creates
-/// a `-wal` and a `-shm` file and can't remove them again. If there is no
-/// `-wal` file, no change is waiting in one, and the database can be opened as
-/// immutable, which creates nothing.
-fn open_db(path: &Path) -> anyhow::Result<Connection> {
+/// agy and OpenClaw use WAL mode. A plain read-only connection to such a
+/// database creates a `-wal` and a `-shm` file and can't remove them again. If
+/// there is no `-wal` file, no change is waiting in one, and the database can
+/// be opened as immutable, which creates nothing.
+pub(super) fn open_db(path: &Path) -> anyhow::Result<Connection> {
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;

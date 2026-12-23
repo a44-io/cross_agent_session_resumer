@@ -309,13 +309,13 @@ impl OpenCode {
     }
 
     /// Build virtual per-session path: `<db-path>/<urlencoded-session-id>`.
-    fn virtual_session_path(db_path: &Path, session_id: &str) -> PathBuf {
+    pub(super) fn virtual_session_path(db_path: &Path, session_id: &str) -> PathBuf {
         let encoded = urlencoding::encode(session_id);
         db_path.join(encoded.as_ref())
     }
 
     /// Parse virtual path back into `(db_path, session_id)`.
-    fn parse_virtual_path(path: &Path) -> Option<(PathBuf, String)> {
+    pub(super) fn parse_virtual_path(path: &Path) -> Option<(PathBuf, String)> {
         // Any name: the user can choose one, and preview builds use their own.
         let parent = path.parent()?;
         if !parent.is_file() {

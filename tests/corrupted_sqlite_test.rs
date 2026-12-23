@@ -1,4 +1,4 @@
-//! Corrupted SQLite database tests for Cursor and OpenCode providers.
+//! Corrupted SQLite database tests for Cursor, OpenCode and OpenClaw providers.
 //!
 //! Tests: (1) completely corrupted file (random bytes), (2) valid SQLite but
 //! wrong schema (missing tables), (3) valid schema but no rows, (4) valid
@@ -6,8 +6,10 @@
 
 use std::fs;
 
+use casr::model::read_warnings_from_metadata;
 use casr::providers::Provider;
 use casr::providers::cursor::Cursor;
+use casr::providers::openclaw::OpenClaw;
 use casr::providers::opencode::OpenCode;
 
 /// Create a valid SQLite database with custom SQL.
@@ -273,4 +275,70 @@ fn opencode_valid_schema_invalid_json_parts() {
             );
         }
     }
+}
+
+// ===========================================================================
+// OpenClaw
+// ===========================================================================
+
+/// The error for reading session `s1` of a database.
+fn openclaw_error(db_path: &std::path::Path) -> String {
+    let result = OpenClaw.read_session(&db_path.join("s1"));
+    format!("{:#}", result.expect_err("openclaw: should return Err"))
+}
+
+#[test]
+fn openclaw_broken_databases_name_the_file() {
+    let tmp = tempfile::TempDir::new().expect("create temp dir");
+    let db_path = tmp.path().join("openclaw-agent.sqlite");
+    for bytes in [&b"\x00\x01\x02\xff\xfegarbage"[..], b"SQLite format 3\x00"] {
+        fs::write(&db_path, bytes).expect("write garbage");
+        let error = openclaw_error(&db_path);
+        assert!(
+            error.contains("failed to read OpenClaw database"),
+            "{error}"
+        );
+        assert!(error.contains("openclaw-agent.sqlite"), "{error}");
+    }
+
+    fs::remove_file(&db_path).expect("remove garbage");
+    create_sqlite_db(&db_path, "CREATE TABLE wrong_table (id INTEGER);");
+    let error = openclaw_error(&db_path);
+    assert!(error.contains("no table session_windows"), "{error}");
+}
+
+#[test]
+fn openclaw_damaged_rows_are_errors_or_warnings() {
+    let tmp = tempfile::TempDir::new().expect("create temp dir");
+    let db_path = tmp.path().join("openclaw-agent.sqlite");
+    create_sqlite_db(
+        &db_path,
+        "CREATE TABLE session_nodes (session_key TEXT, current_session_id TEXT, label TEXT, display_name TEXT);
+         CREATE TABLE session_windows (session_id TEXT, session_key TEXT, updated_at INTEGER);
+         CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, event_json TEXT, event_zstd BLOB);",
+    );
+    assert!(openclaw_error(&db_path).contains("no readable entries"));
+
+    let conn = rusqlite::Connection::open(&db_path).expect("open db");
+    conn.execute_batch(
+        "INSERT INTO transcript_events VALUES ('s1', 0, 'NOT JSON {{{', NULL), ('s1', 1, NULL, x'00ff'), ('s1', 2, NULL, NULL);",
+    )
+    .expect("insert damaged rows");
+    assert!(openclaw_error(&db_path).contains("no readable entries"));
+
+    conn.execute(
+        "INSERT INTO transcript_events VALUES ('s1', 3, ?1, NULL)",
+        [r#"{"type":"message","id":"a","message":{"role":"user","content":"Hi"}}"#],
+    )
+    .expect("insert a good row");
+    let session = OpenClaw
+        .read_session(&db_path.join("s1"))
+        .expect("the good row is enough");
+    assert_eq!(session.messages.len(), 1);
+    let warnings = read_warnings_from_metadata(&session.metadata);
+    assert!(warnings[0].starts_with("3 entries"), "{warnings:?}");
+
+    // The database itself is no session.
+    let error = OpenClaw.read_session(&db_path).expect_err("many sessions");
+    assert!(error.to_string().contains("<session-id>"), "{error}");
 }
