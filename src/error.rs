@@ -34,7 +34,12 @@ impl std::fmt::Display for Candidate {
     }
 }
 
-fn not_found_message(session_id: &str, checked: &[String], candidates: &[Candidate]) -> String {
+fn not_found_message(
+    session_id: &str,
+    checked: &[String],
+    candidates: &[Candidate],
+    warnings: &[String],
+) -> String {
     let hint = if !candidates.is_empty() {
         format!(
             "Did you mean {}? casr needs at least the first {MIN_ID_START} characters.",
@@ -49,7 +54,12 @@ fn not_found_message(session_id: &str, checked: &[String], candidates: &[Candida
             checked.join(", ")
         )
     };
-    format!("Session '{session_id}' not found. {hint}")
+    let mut message = format!("Session '{session_id}' not found. {hint}");
+    for warning in warnings {
+        message.push(' ');
+        message.push_str(warning);
+    }
+    message
 }
 
 fn ambiguous_message(session_id: &str, candidates: &[Candidate]) -> String {
@@ -83,12 +93,17 @@ fn join(candidates: &[Candidate], separator: &str) -> String {
 #[derive(Debug, thiserror::Error)]
 pub enum CasrError {
     /// Session ID not found in any installed provider.
-    #[error("{}", not_found_message(session_id, providers_checked, candidates))]
+    #[error(
+        "{}",
+        not_found_message(session_id, providers_checked, candidates, warnings)
+    )]
     SessionNotFound {
         session_id: String,
         providers_checked: Vec<String>,
         /// Sessions whose ID starts with `session_id`, the newest first.
         candidates: Vec<Candidate>,
+        /// Where casr could not look.
+        warnings: Vec<String>,
     },
 
     /// Session ID matched in multiple providers, or is the start of several
@@ -205,6 +220,7 @@ mod tests {
                 session_id: "abc".to_string(),
                 providers_checked: checked.iter().map(ToString::to_string).collect(),
                 candidates,
+                warnings: Vec::new(),
             }
             .to_string()
         };
@@ -226,6 +242,18 @@ mod tests {
              or abc-456 (codex)? casr needs at least the first 8 characters."
         );
         assert!(message(&[], vec![]).contains("casr providers"));
+
+        let error = CasrError::SessionNotFound {
+            session_id: "abc".to_string(),
+            providers_checked: vec!["Cursor".to_string()],
+            candidates: vec![],
+            warnings: vec!["One is damaged.".to_string(), "So is another.".to_string()],
+        };
+        assert_eq!(
+            error.to_string(),
+            "Session 'abc' not found. Checked: Cursor. Run 'casr list --all' to see all \
+             sessions. One is damaged. So is another."
+        );
     }
 
     #[test]

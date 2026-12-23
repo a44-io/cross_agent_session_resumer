@@ -3979,6 +3979,116 @@ fn casr_json_error(tmp: &TempDir, args: &[&str]) -> serde_json::Value {
     serde_json::from_slice(&output.stderr).unwrap_or_else(|e| panic!("{e}: {context}"))
 }
 
+/// With `--json`, log lines are left out, so the result has to say it.
+#[test]
+fn cli_json_names_the_databases_casr_cannot_read() {
+    let tmp = TempDir::new().unwrap();
+    let id = setup_cc_fixture(&tmp, "cc_simple");
+    let foreign_db = |path: &Path| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("CREATE TABLE recipes (name TEXT)")
+            .unwrap();
+    };
+    let opencode = tmp.path().join("opencode/opencode.db");
+    foreign_db(&opencode);
+    // Cursor keeps databases without chats as well.
+    foreign_db(
+        &tmp.path()
+            .join("cursor/User/workspaceStorage/1/state.vscdb"),
+    );
+    let cursor = tmp.path().join("cursor/User/globalStorage/state.vscdb");
+    fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor,
+        "this is no database, but it is as long as a header of one".repeat(3),
+    )
+    .unwrap();
+
+    let check = |warnings: &str| {
+        for part in [
+            "Some OpenCode sessions may be missing: ",
+            opencode.to_str().unwrap(),
+            "tables present: recipes",
+            "Some Cursor sessions may be missing: ",
+            cursor.to_str().unwrap(),
+            "file is not a database",
+        ] {
+            assert!(warnings.contains(part), "no {part:?} in {warnings}");
+        }
+        assert!(!warnings.contains("workspaceStorage"), "{warnings}");
+    };
+    let list = casr_json(&tmp, &["list", "--all"]);
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["warnings"].as_array().unwrap().len(), 2);
+    check(&list["warnings"].to_string());
+
+    let error = casr_json_error(&tmp, &["info", "no-such-session"]);
+    assert_eq!(error["error_type"], "SessionNotFound");
+    check(error["message"].as_str().unwrap());
+
+    let providers = casr_json(&tmp, &["providers"]);
+    let providers = providers.as_array().unwrap();
+    let warned = providers.iter().filter(|p| p.get("warnings").is_some());
+    let warned: Vec<_> = warned.map(|p| p["warnings"].to_string()).collect();
+    assert_eq!(warned.len(), 2);
+    check(&warned.concat());
+    let text = casr_cmd(&tmp).arg("providers").output().unwrap();
+    check(&String::from_utf8(text.stdout).unwrap());
+
+    // Nothing is missing where casr didn't have to look.
+    let list = casr_json(&tmp, &["list", "--all", "--provider", "cc"]);
+    assert!(list.get("warnings").is_none(), "{list:#}");
+    let info = casr_json(&tmp, &["info", &id]);
+    assert!(info.get("warnings").is_none(), "{info:#}");
+
+    // The database of a project is only read when listing that project.
+    let project = tmp.path().join("project");
+    foreign_db(&project.join(".opencode/opencode.db"));
+    let output = casr_cmd(&tmp)
+        .env_remove("OPENCODE_HOME")
+        .args(["--json", "list", "--provider", "opc", "--workspace"])
+        .arg(&project)
+        .output()
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let warnings = list["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{list:#}");
+    assert!(warnings[0].as_str().unwrap().contains("project/.opencode"));
+}
+
+#[test]
+fn cli_copies_of_a_codex_session_are_reported() {
+    let tmp = TempDir::new().unwrap();
+    let id = setup_codex_fixture(&tmp, "codex_modern", "jsonl");
+    let info = casr_json(&tmp, &["info", &id]);
+    assert!(info.get("warnings").is_none(), "{info:#}");
+
+    let sessions = tmp.path().join("codex/sessions/2026/01");
+    let name = format!("rollout-2026-01-01T00-00-00-{id}.jsonl");
+    fs::create_dir_all(sessions.join("02")).unwrap();
+    fs::copy(
+        sessions.join("01").join(&name),
+        sessions.join("02").join(&name),
+    )
+    .unwrap();
+
+    let start = &id[..id.len() - 1];
+    for args in [
+        &["info", &id][..],
+        &["info", &id, "--source", "cod"],
+        &["info", start],
+        &["resume", "cc", &id, "--dry-run"],
+        &["resume", "cc", &id],
+    ] {
+        let warnings = casr_json(&tmp, args)["warnings"].to_string();
+        assert!(
+            warnings.contains("There are 2 copies of this Codex session"),
+            "{args:?}: {warnings}"
+        );
+    }
+}
+
 #[test]
 fn cli_the_start_of_an_id_finds_its_session() {
     const ONE: &str = "aaaaaaaa-0000-4000-8000-000000000001";

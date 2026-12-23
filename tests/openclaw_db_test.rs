@@ -642,6 +642,14 @@ fn a_damaged_database_does_not_hide_other_agents() {
     assert!(log.contains("skipping an OpenClaw database"), "{log}");
     assert!(log.contains("in_database=1"), "{log}");
     install.json(&["resume", "cc", OTHER]);
+
+    let warnings = install.json(&["list", "--all"])["warnings"].to_string();
+    let error = install.error(&["info", "no-such-session"]);
+    for text in [warnings, error] {
+        assert!(text.contains("Some OpenClaw sessions may be missing"));
+        assert!(text.contains("broken/agent/openclaw-agent.sqlite"));
+        assert!(!text.contains("work/agent"), "{text}");
+    }
 }
 
 // ---------------------------------------------------------------------------

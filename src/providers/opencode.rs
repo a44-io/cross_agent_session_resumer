@@ -312,11 +312,16 @@ impl OpenCode {
     /// finds it from inside that folder. Like there, an override rules it out.
     #[must_use]
     pub fn list_project_sessions(workspace: &Path) -> Vec<(String, PathBuf)> {
+        Self::list_sessions_in(&Self::project_db_files(workspace))
+    }
+
+    /// The database of one project, if there is one.
+    fn project_db_files(workspace: &Path) -> Vec<PathBuf> {
         if Self::env_db_path().is_some() {
             return Vec::new();
         }
         let db = workspace.join(DATA_DIRNAME).join(DB_FILENAME);
-        Self::list_sessions_in(&dedup_existing_files(vec![db]))
+        dedup_existing_files(vec![db])
     }
 
     /// Build virtual per-session path: `<db-path>/<urlencoded-session-id>`.
@@ -395,6 +400,9 @@ impl OpenCode {
     /// The silent-zero behavior this replaces was indistinguishable from
     /// "no sessions yet" (issue #26).
     fn detect_schema(conn: &Connection, db_path: &Path) -> anyhow::Result<DbSchema> {
+        // The checks below take a damaged file for one without tables.
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .with_context(|| format!("failed to read OpenCode DB {}", db_path.display()))?;
         let missing_tables = |schema: DbSchema| -> Vec<&'static str> {
             schema
                 .required_tables()
@@ -1210,18 +1218,39 @@ CREATE INDEX IF NOT EXISTS idx_files_session_id ON files (session_id);
     /// Open every database casr can read, with the schema it carries.
     fn readable_dbs(db_files: &[PathBuf]) -> impl Iterator<Item = (&Path, Connection, DbSchema)> {
         db_files.iter().filter_map(|db_path| {
-            let conn = Self::open_db(db_path).ok()?;
-            match Self::detect_schema(&conn, db_path) {
-                Ok(schema) => Some((db_path.as_path(), conn, schema)),
-                Err(mismatch) => {
+            match Self::open_readable(db_path) {
+                Ok((conn, schema)) => Some((db_path.as_path(), conn, schema)),
+                Err(problem) => {
                     // Say so instead of silently reporting 0 sessions. The
                     // default log filter shows warnings, so this is visible in
-                    // plain `casr list` output.
-                    tracing::warn!("skipping unreadable OpenCode DB: {mismatch}");
+                    // plain `casr list` output. For `--json`, there is
+                    // `problems_in`.
+                    tracing::warn!("skipping unreadable OpenCode DB: {problem:#}");
                     None
                 }
             }
         })
+    }
+
+    fn open_readable(db_path: &Path) -> anyhow::Result<(Connection, DbSchema)> {
+        let conn = Self::open_db(db_path)?;
+        let schema = Self::detect_schema(&conn, db_path)?;
+        Ok((conn, schema))
+    }
+
+    /// Why casr can't read some of `db_files`.
+    fn problems_in(db_files: &[PathBuf]) -> Vec<String> {
+        let opened = db_files.iter().map(|path| Self::open_readable(path));
+        opened
+            .filter_map(Result::err)
+            .map(|problem| format!("{problem:#}"))
+            .collect()
+    }
+
+    /// [`Provider::store_problems`] for the database of one project, which
+    /// [`OpenCode::list_project_sessions`] lists.
+    pub fn project_store_problems(workspace: &Path) -> Vec<String> {
+        Self::problems_in(&Self::project_db_files(workspace))
     }
 
     fn owns_session_in(db_files: &[PathBuf], session_id: &str) -> Option<PathBuf> {
@@ -1415,6 +1444,10 @@ impl Provider for OpenCode {
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
         Some(Self::list_sessions_in(&Self::find_db_files()))
     }
+
+    fn store_problems(&self) -> Vec<String> {
+        Self::problems_in(&Self::find_db_files())
+    }
 }
 
 impl OpenCode {
@@ -1550,7 +1583,7 @@ impl OpenCode {
                 Ok(DbSchema::Legacy) => {}
                 // OpenCode would add its tables to somebody else's database.
                 Err(mismatch) if roots.override_db.is_some() && !Self::is_empty_db(&conn) => {
-                    return Err(mismatch.to_string());
+                    return Err(format!("{mismatch:#}"));
                 }
                 Err(_) => {}
             }

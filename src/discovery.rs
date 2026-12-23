@@ -21,7 +21,7 @@ use walkdir::WalkDir;
 
 use crate::error::{Candidate, CasrError};
 use crate::model::{CanonicalSession, MessageRole};
-use crate::providers::Provider;
+use crate::providers::{FoundSession, Provider};
 
 // ---------------------------------------------------------------------------
 // Source hint — parsed from `--source` CLI flag
@@ -230,6 +230,7 @@ impl ProviderRegistry {
                 session_id: session_id.to_string(),
                 providers_checked: vec![format!("{} (not a file)", path.display())],
                 candidates: Vec::new(),
+                warnings: Vec::new(),
             });
         }
 
@@ -351,7 +352,7 @@ impl ProviderRegistry {
                 })?;
 
         match find_in_provider(provider, session_id) {
-            Some(path) => {
+            Some(FoundSession { path, warnings }) => {
                 info!(
                     provider = provider.name(),
                     path = %path.display(),
@@ -361,7 +362,7 @@ impl ProviderRegistry {
                 Ok(ResolvedSession {
                     provider,
                     path,
-                    warnings: Vec::new(),
+                    warnings,
                 })
             }
             None => {
@@ -386,7 +387,7 @@ impl ProviderRegistry {
     fn resolve_auto(&self, session_id: &str) -> Result<ResolvedSession<'_>, CasrError> {
         debug!(session_id, "auto-resolving session across all providers");
 
-        let mut matches: Vec<(&dyn Provider, PathBuf)> = Vec::new();
+        let mut matches: Vec<(&dyn Provider, FoundSession)> = Vec::new();
         let mut providers_checked: Vec<&dyn Provider> = Vec::new();
 
         for provider in &self.providers {
@@ -399,14 +400,14 @@ impl ProviderRegistry {
             providers_checked.push(provider.as_ref());
             trace!(provider = provider.name(), session_id, "searching");
 
-            if let Some(path) = find_in_provider(provider.as_ref(), session_id) {
+            if let Some(found) = find_in_provider(provider.as_ref(), session_id) {
                 debug!(
                     provider = provider.name(),
-                    path = %path.display(),
+                    path = %found.path.display(),
                     session_id,
                     "candidate match"
                 );
-                matches.push((provider.as_ref(), path));
+                matches.push((provider.as_ref(), found));
             }
         }
 
@@ -416,7 +417,8 @@ impl ProviderRegistry {
                 resolve_by_start(session_id, &providers_checked)
             }
             1 => {
-                let (provider, path) = matches.into_iter().next().expect("checked len==1");
+                let (provider, FoundSession { path, warnings }) =
+                    matches.into_iter().next().expect("checked len==1");
                 info!(
                     provider = provider.name(),
                     path = %path.display(),
@@ -426,13 +428,13 @@ impl ProviderRegistry {
                 Ok(ResolvedSession {
                     provider,
                     path,
-                    warnings: Vec::new(),
+                    warnings,
                 })
             }
             _ => {
                 let candidates: Vec<Candidate> = matches
                     .iter()
-                    .map(|(provider, path)| candidate(*provider, session_id, path))
+                    .map(|(provider, found)| candidate(*provider, session_id, &found.path))
                     .collect();
                 warn!(
                     session_id,
@@ -461,7 +463,7 @@ impl ProviderRegistry {
 /// Providers join ids onto their session folder. An absolute id replaces that
 /// folder and `..` leaves it, so either would match any file on the machine.
 /// `--source <path>` is the way to name a file.
-fn find_in_provider(provider: &dyn Provider, session_id: &str) -> Option<PathBuf> {
+fn find_in_provider(provider: &dyn Provider, session_id: &str) -> Option<FoundSession> {
     let leaves_folder = Path::new(session_id).components().any(|part| {
         matches!(
             part,
@@ -475,7 +477,7 @@ fn find_in_provider(provider: &dyn Provider, session_id: &str) -> Option<PathBuf
         );
         return None;
     }
-    provider.owns_session(session_id)
+    provider.find_session(session_id)
 }
 
 /// How many characters of an ID casr needs to find its session. Shorter ones
@@ -515,15 +517,16 @@ fn resolve_by_start<'a>(
             session_id = found.session_id,
             "resolved session by the start of its id"
         );
-        let warning = format!(
+        let mut warnings = vec![format!(
             "Resolved '{session_id}' to {} ({}).",
             found.session_id,
             found.provider.slug()
-        );
+        )];
+        warnings.extend(found.warnings);
         return Ok(ResolvedSession {
             provider: found.provider,
             path: found.path,
-            warnings: vec![warning],
+            warnings,
         });
     }
 
@@ -542,8 +545,21 @@ fn resolve_by_start<'a>(
             session_id,
             providers_checked: providers.iter().map(|p| p.name().to_string()).collect(),
             candidates,
+            warnings: providers
+                .iter()
+                .flat_map(|p| store_warnings(*p, &p.store_problems()))
+                .collect(),
         }
     })
+}
+
+/// Tell the user about [`Provider::store_problems`].
+pub fn store_warnings(provider: &dyn Provider, problems: &[String]) -> Vec<String> {
+    let name = provider.name();
+    problems
+        .iter()
+        .map(|problem| format!("Some {name} sessions may be missing: {problem}."))
+        .collect()
 }
 
 /// Describe a session for an error. Reads it for its project folder.
@@ -564,6 +580,7 @@ struct PrefixMatch<'a> {
     provider: &'a dyn Provider,
     session_id: String,
     path: PathBuf,
+    warnings: Vec<String>,
 }
 
 /// The sessions whose ID starts with `prefix`, in any case, the newest first.
@@ -593,6 +610,7 @@ fn sessions_starting_with<'a>(
                         provider,
                         session_id,
                         path,
+                        warnings: Vec::new(),
                     },
                 ));
             }
@@ -609,8 +627,12 @@ fn sessions_starting_with<'a>(
     // Sessions in one database share a time and keep the order of its list.
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     found.into_iter().filter_map(|(_, found)| {
-        let path = found.provider.owns_session(&found.session_id)?;
-        Some(PrefixMatch { path, ..found })
+        let FoundSession { path, warnings } = found.provider.find_session(&found.session_id)?;
+        Some(PrefixMatch {
+            path,
+            warnings,
+            ..found
+        })
     })
 }
 

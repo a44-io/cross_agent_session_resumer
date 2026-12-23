@@ -61,6 +61,24 @@ pub struct WrittenSession {
     pub warnings: Vec<String>,
 }
 
+/// A session that a provider found by its ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundSession {
+    /// Where [`Provider::read_session`] reads it.
+    pub path: PathBuf,
+    /// What the user should know about the choice of this path.
+    pub warnings: Vec<String>,
+}
+
+impl From<PathBuf> for FoundSession {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            warnings: Vec::new(),
+        }
+    }
+}
+
 /// What casr can do with a provider's sessions, for users and tools that have
 /// to choose a target. `casr providers --json` shows it as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -196,6 +214,21 @@ pub trait Provider: Send + Sync {
     /// folder names as possible IDs.
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
         None
+    }
+
+    /// [`Provider::owns_session`], with what the user should know about the
+    /// match. The default has nothing to say.
+    fn find_session(&self, session_id: &str) -> Option<FoundSession> {
+        self.owns_session(session_id).map(FoundSession::from)
+    }
+
+    /// The databases of this provider that casr can't read, as the reason for
+    /// each. Neither [`Provider::list_sessions`] nor
+    /// [`Provider::owns_session`] knows of the sessions in them. This opens
+    /// every database again, so it is for when somebody will read the answer.
+    /// The default has no databases.
+    fn store_problems(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Rewrite this provider's own harness records in a session read from it

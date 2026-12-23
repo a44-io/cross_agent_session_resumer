@@ -26,6 +26,10 @@ pub const SCHEMA_VERSION: u32 = 2;
 pub struct ListEnvelope {
     pub schema_version: u32,
     pub items: Vec<ListItem>,
+    /// Why sessions may be missing from `items`. Left out if there is nothing
+    /// to say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl ListEnvelope {
@@ -33,6 +37,7 @@ impl ListEnvelope {
         Self {
             schema_version: SCHEMA_VERSION,
             items,
+            warnings: Vec::new(),
         }
     }
 }
@@ -118,6 +123,10 @@ pub struct ProviderInfo {
     pub version: Option<String>,
     pub evidence: Vec<String>,
     pub capabilities: ProviderCapabilities,
+    /// Which of its databases casr can't read, and why. Left out if there are
+    /// none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +343,7 @@ mod tests {
             version: Some("1.0".to_string()),
             evidence: vec!["found binary".to_string()],
             capabilities: ProviderCapabilities::without_resume_by_id("Only opens the tool"),
+            warnings: Vec::new(),
         };
         let json = serde_json::to_value(&pi).unwrap();
         assert_eq!(json["name"], "Claude Code");

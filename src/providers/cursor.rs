@@ -146,6 +146,15 @@ impl Cursor {
         Ok(conn)
     }
 
+    /// [`Cursor::open_db`], and an error if the file is damaged. Opening alone
+    /// doesn't read it.
+    fn open_readable(path: &Path) -> anyhow::Result<Connection> {
+        let conn = Self::open_db(path)?;
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .with_context(|| format!("failed to read Cursor DB {}", path.display()))?;
+        Ok(conn)
+    }
+
     /// Open a SQLite database read-write (for writer).
     fn open_db_rw(path: &Path) -> anyhow::Result<Connection> {
         private_files::ensure_file(path)
@@ -676,8 +685,12 @@ impl Provider for Cursor {
 
         let mut results = Vec::new();
         for db_path in &db_files {
-            let Ok(conn) = Self::open_db(db_path) else {
-                continue;
+            let conn = match Self::open_readable(db_path) {
+                Ok(conn) => conn,
+                Err(problem) => {
+                    warn!("skipping unreadable Cursor DB: {problem:#}");
+                    continue;
+                }
             };
 
             for id in Self::list_composer_ids(&conn) {
@@ -687,6 +700,15 @@ impl Provider for Cursor {
         }
 
         Some(results)
+    }
+
+    fn store_problems(&self) -> Vec<String> {
+        let db_files = Self::find_db_files();
+        let opened = db_files.iter().map(|path| Self::open_readable(path));
+        opened
+            .filter_map(Result::err)
+            .map(|problem| format!("{problem:#}"))
+            .collect()
     }
 }
 

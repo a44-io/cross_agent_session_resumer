@@ -630,7 +630,7 @@ Session Info
 
 ### `casr providers`
 
-Shows every provider, whether it counts as installed, its alias, and why.
+Shows every provider, whether it counts as installed, its alias, and why. It also warns about databases that casr can't read.
 
 ```text
 Detected Providers
@@ -687,11 +687,11 @@ Usage errors (exit code 2) are plain text.
 
 With `--dry-run`, `target_session_id`, `written_paths` and `resume_command` are `null` and `dry_run` is `true`.
 
-**`list --json`.** The output is an envelope `{"schema_version": 2, "items": [...]}`. Each item has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `messages`, `workspace`, `started_at`, `last_active_at` (epoch milliseconds), `file_size_bytes`, `file_size_kb`, `unique_user_messages`, `avg_agent_response_chars`, `avg_agent_response_chars_rounded`, `tool_uses`, `path`, `workspace_name`, `workspace_name_source`, and `repo_name` with `--enrich-fs`.
+**`list --json`.** The output is an envelope `{"schema_version": 2, "items": [...]}`. Each item has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `messages`, `workspace`, `started_at`, `last_active_at` (epoch milliseconds), `file_size_bytes`, `file_size_kb`, `unique_user_messages`, `avg_agent_response_chars`, `avg_agent_response_chars_rounded`, `tool_uses`, `path`, `workspace_name`, `workspace_name_source`, and `repo_name` with `--enrich-fs`. If casr can't read a database of Cursor, OpenCode or OpenClaw, the envelope also has `warnings`, which name the database and the reason. Without `--json`, a log line on stderr says so.
 
 **`info --json`.** The object has `schema_version`, `session_id`, `provider`, `title`, `native_name`, `workspace`, `messages`, `started_at`, `ended_at`, `model_name`, `source_path`, `metadata` (provider-specific), `workspace_name`, `workspace_name_source`, plus `repo_name` with `--enrich-fs`, `transcript_tail` (`[{idx, role, snippet}]`) with `--peek`, and `warnings` if there are any, for example about lines that could not be read.
 
-**`providers --json`.** The output is an array of `{name, slug, alias, installed, version, evidence, capabilities}`. `capabilities` is `{read, write, resume_by_id, notes}`: whether the provider can be a source, whether it can be a target, whether its resume command opens the session itself, and what to know before choosing it as a target (or `null`).
+**`providers --json`.** The output is an array of `{name, slug, alias, installed, version, evidence, capabilities}`. `capabilities` is `{read, write, resume_by_id, notes}`: whether the provider can be a source, whether it can be a target, whether its resume command opens the session itself, and what to know before choosing it as a target (or `null`). A provider with a database casr can't read also has `warnings`.
 
 **Errors (`--json`, on stderr).**
 
@@ -703,7 +703,7 @@ With `--dry-run`, `target_session_id`, `written_paths` and `resume_command` are 
 }
 ```
 
-If sessions match an ambiguous or too short ID, the envelope also has `candidates`: `[{session_id, provider, workspace, path}]`, where `workspace` can be `null`.
+If sessions match an ambiguous or too short ID, the envelope also has `candidates`: `[{session_id, provider, workspace, path}]`, where `workspace` can be `null`. If a session isn't found and casr couldn't read one of the databases, the message names that database.
 
 ### Exit codes
 

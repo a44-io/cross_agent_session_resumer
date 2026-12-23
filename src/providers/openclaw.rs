@@ -285,6 +285,11 @@ impl Provider for OpenClaw {
         Some(stores.iter().flat_map(Store::list).collect())
     }
 
+    fn store_problems(&self) -> Vec<String> {
+        let stores = Self::home().stores();
+        stores.iter().filter_map(Store::problem).collect()
+    }
+
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         debug!(path = %path.display(), "reading OpenClaw session");
 

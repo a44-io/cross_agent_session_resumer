@@ -52,7 +52,7 @@ use crate::model::{
     truncate_title,
 };
 use crate::providers::claude_code::{ClaudeCode, harness_context_message, tag_body, typed_title};
-use crate::providers::{Provider, WriteOptions, WrittenSession};
+use crate::providers::{FoundSession, Provider, WriteOptions, WrittenSession};
 use crate::subprocess;
 
 /// Codex provider implementation.
@@ -151,6 +151,10 @@ impl Provider for Codex {
         }
 
         find_rollout(&sessions_dir, session_id)
+    }
+
+    fn find_session(&self, session_id: &str) -> Option<FoundSession> {
+        find_thread(&Self::sessions_dir()?, session_id)
     }
 
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
@@ -2087,11 +2091,17 @@ fn rollout_files(dir: &Path, max_depth: usize) -> impl Iterator<Item = PathBuf> 
 /// Folder depth of `sessions/YYYY/MM/DD/<rollout>`, with one level to spare.
 const SESSIONS_DEPTH: usize = 5;
 
+/// The path that [`find_thread`] finds.
+fn find_rollout(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    find_thread(sessions_dir, session_id).map(|found| found.path)
+}
+
 /// Find the rollout for a session id: a path relative to the sessions folder,
 /// a rollout file name, or a whole thread id. Part of an id matches nothing.
 ///
-/// When several files belong to the thread, the newest one is returned.
-fn find_rollout(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
+/// When several files belong to the thread, the newest one is returned. If they
+/// are copies, and not parts of it, there is a warning.
+fn find_thread(sessions_dir: &Path, session_id: &str) -> Option<FoundSession> {
     // An absolute path would replace the sessions folder in `join`, and `..`
     // would leave it.
     if session_id.is_empty()
@@ -2106,7 +2116,7 @@ fn find_rollout(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
         let candidate = sessions_dir.join(format!("{session_id}{ext}"));
         if candidate.is_file() {
             debug!(path = %candidate.display(), rule = "relative path", "found Codex session");
-            return Some(candidate);
+            return Some(candidate.into());
         }
     }
 
@@ -2148,6 +2158,7 @@ fn find_rollout(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
         .iter()
         .filter(|path| segment(path) == segment(&newest))
         .count();
+    let mut warnings = Vec::new();
     if copies > 1 {
         warn!(
             session_id,
@@ -2155,8 +2166,15 @@ fn find_rollout(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
             path = %newest.display(),
             "several copies of this Codex session exist; using the newest"
         );
+        warnings.push(format!(
+            "There are {copies} copies of this Codex session. casr read the newest one: {}",
+            newest.display()
+        ));
     }
-    Some(newest)
+    Some(FoundSession {
+        path: newest,
+        warnings,
+    })
 }
 
 /// Every thread in the sessions folder, with the file that holds its current

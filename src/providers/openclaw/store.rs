@@ -222,6 +222,17 @@ impl Store {
             .ok()
     }
 
+    /// Why casr can't read the sessions in the agent's database, if it can't.
+    pub fn problem(&self) -> Option<String> {
+        let path = self.database()?;
+        let listed = Database::open(path).and_then(|database| {
+            database
+                .session_ids()
+                .with_context(|| format!("failed to read OpenClaw database {}", path.display()))
+        });
+        listed.err().map(|error| format!("{error:#}"))
+    }
+
     /// The agent's session files.
     fn files(&self) -> impl Iterator<Item = (String, PathBuf)> + use<> {
         walkdir::WalkDir::new(&self.sessions)

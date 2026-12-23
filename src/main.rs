@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use rich_rust::prelude::{Cell, Column, Console, JustifyMethod, Row, Style, Table};
 use tracing_subscriber::EnvFilter;
 
-use casr::discovery::ProviderRegistry;
+use casr::discovery::{ProviderRegistry, store_warnings};
 use casr::pipeline::{ConversionPipeline, ConvertOptions};
 use casr::providers::{Provider, gemini::Gemini, opencode::OpenCode};
 use casr::responses::{
@@ -1205,6 +1205,7 @@ fn cmd_list(
     );
 
     let mut sessions: Vec<SessionSummary> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
 
     const LIST_PARSE_PARALLEL_THRESHOLD: usize = 256;
 
@@ -1215,6 +1216,21 @@ fn cmd_list(
             && provider.cli_alias() != filter_slug
         {
             continue;
+        }
+
+        // Without --json, the log has them.
+        if json_mode {
+            let mut problems = provider.store_problems();
+            if provider.slug() == "opencode"
+                && let Some(ws) = workspace_filter.as_deref()
+            {
+                for spelling in workspace_spellings(ws) {
+                    problems.extend(OpenCode::project_store_problems(&spelling));
+                }
+                problems.sort();
+                problems.dedup();
+            }
+            warnings.extend(store_warnings(*provider, &problems));
         }
 
         // Prefer list_sessions() for providers that store multiple sessions
@@ -1385,7 +1401,8 @@ fn cmd_list(
                 items.push(session.to_list_item(enrich_fs));
             }
         }
-        let envelope = ListEnvelope::new(items);
+        let mut envelope = ListEnvelope::new(items);
+        envelope.warnings = warnings;
         println!("{}", serde_json::to_string_pretty(&envelope)?);
     } else {
         if non_empty_group_count == 0 {
@@ -1671,6 +1688,7 @@ fn cmd_providers(json_mode: bool) -> anyhow::Result<()> {
                 version: det.version.clone(),
                 evidence: det.evidence.clone(),
                 capabilities: p.capabilities(),
+                warnings: store_warnings(*p, &p.store_problems()),
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&providers)?);
@@ -1695,6 +1713,9 @@ fn cmd_providers(json_mode: bool) -> anyhow::Result<()> {
             );
             for ev in &detection.evidence {
                 println!("    {ev}");
+            }
+            for warning in store_warnings(*provider, &provider.store_problems()) {
+                println!("    {} {warning}", "⚠".yellow());
             }
         }
     }
