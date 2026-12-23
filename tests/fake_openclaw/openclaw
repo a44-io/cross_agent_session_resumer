@@ -1,0 +1,38 @@
+#!/bin/sh
+# Stands in for `openclaw` in tests/openclaw_db_test.rs, which adds this folder
+# to PATH. FAKE_OPENCLAW_MODE picks how the import fails:
+#
+#   busy     something else uses the state folder
+#   hang     it never ends
+#   nothing  it says nothing and does nothing
+#   late     it stores the session, then fails
+#   mangle   it stores other text than it was given
+#
+# Anything else imports. That needs SQLite, so the test binary does it.
+# Messages follow OpenClaw 2026.12.18.
+
+{
+  printf 'args: %s\n' "$*"
+  printf 'OPENCLAW_STATE_DIR=%s\n' "$OPENCLAW_STATE_DIR"
+} >>"$FAKE_OPENCLAW_LOG"
+
+case "$FAKE_OPENCLAW_MODE" in
+  busy)
+    echo "Cannot run session SQLite import: OpenClaw state database is busy" >&2
+    exit 2
+    ;;
+  hang)
+    exec sleep 60
+    ;;
+  nothing)
+    exit 0
+    ;;
+esac
+
+FAKE_OPENCLAW_ARGS="$(printf '%s\n' "$@")" \
+  "$FAKE_OPENCLAW_EXE" acts_as_openclaw --exact --nocapture >/dev/null || exit 1
+
+if [ "$FAKE_OPENCLAW_MODE" = late ]; then
+  echo "Error: The report could not be written" >&2
+  exit 1
+fi

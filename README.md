@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, changes 17 and 18 about tool calls and results in all others, change 19 about OpenCode as a target, change 20 about finding a session by its ID, change 21 about which targets work, and change 22 about OpenClaw as the source.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, changes 17 and 18 about tool calls and results in all others, change 19 about OpenCode as a target, change 20 about finding a session by its ID, change 21 about which targets work, and change 22 about OpenClaw, as the source and as a target.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -159,7 +159,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 19 | **OpenCode as a target** | casr created `./.opencode/opencode.db` in your project, with the layout of the archived Go version. Current OpenCode never opens that file, so no converted session could be resumed, and casr still reported success. | casr hands the session to OpenCode 2's own `opencode session import` and prints `opencode --session <id>`. If OpenCode can't take the session, the conversion fails and says why. Details in [OpenCode](#opencode). |
 | 20 | **Session lookup** | casr needed the whole ID. For anything else it said `0 sessions scanned`, whatever it had looked at. The IDs that `casr list` shows for Pi did not work at all. | The first 8 characters are enough if they fit one session. Otherwise the error names the sessions you may have meant. Details in [Session Resolution](#session-resolution). |
 | 21 | **Choosing a target** | A dry run into Antigravity passed, and the real run failed with an `InternalError`. The same went for OpenCode if it wasn't installed or the folder didn't exist. Nothing said which targets work, and the help listed `agy` but left out seven that do. | Dry runs refuse what a real run would. `casr providers --json` says what casr can do with each provider, and the help lists the targets casr can write. Details in [Supported Providers](#supported-providers). |
-| 22 | **OpenClaw reader** | casr knew only the session files of older versions, and only those of an agent named `openclaw`. Current OpenClaw keeps sessions in a database for each agent, so casr found none of them. | casr reads the databases of all agents, including compressed and archived sessions, and follows OpenClaw's resets and branches. Details in [OpenClaw](#openclaw). |
+| 22 | **OpenClaw** | casr knew only the session files of older versions, and only those of an agent named `openclaw`. Current OpenClaw keeps sessions in a database for each agent. So casr found none of them, and OpenClaw never saw a converted one. The printed `openclaw --resume` doesn't exist. | casr reads the databases of all agents, including compressed and archived sessions, and follows OpenClaw's resets and branches. It adds sessions through OpenClaw's own import, and prints a command that opens them. Details in [OpenClaw](#openclaw). |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -313,7 +313,7 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 | ClawdBot | `cwb` | `clawdbot` | Yes | Yes | No | `clawdbot --resume <session-id>` |
 | Vibe | `vib` | `vibe` | Yes | Yes | No | `vibe --resume <session-id>` |
 | Factory | `fac` | `factory` | Yes | Yes | Yes | `droid --resume <session-id>` |
-| OpenClaw | `ocl` | `openclaw` | Yes | Yes | No | `openclaw --resume <session-id>` |
+| OpenClaw | `ocl` | `openclaw` | Yes | Yes, while its Gateway is stopped | Yes | `openclaw tui --local --session <session-key>` |
 | Pi-Agent | `pi` | `pi-agent` | Yes | Yes | Yes | `pi --session <path-to-session.jsonl>` |
 | Kiro CLI | `kr` | `kiro` | Yes | Yes | Yes | `kiro-cli --resume-id <session-id>` |
 | Grok Build | `grk` | `grok` | Yes | Yes | Yes | `grok --resume <session-id>` |
@@ -355,7 +355,7 @@ Overrides also let you test conversions safely. Point the provider homes at a te
 - **Grok Build** sessions are written as the native session folder (`updates.jsonl` plus `summary.json`) under `~/.grok/sessions/<percent-encoded-cwd>/<uuid>/`.
 - **Cursor, Cline** have no "resume this session ID" command, so casr prints a command that opens the tool. **Aider** loads its whole chat history file. **Amp** is resumed by referencing the thread in a new prompt, and casr writes the thread to a local file only.
 - **ChatGPT**: the command opens chatgpt.com, which doesn't have conversations that casr wrote for the macOS app.
-- **OpenClaw** sessions of current and older versions can be read. casr can only write the session files of older versions. If OpenClaw has a database, a conversion into it is refused. See [OpenClaw](#openclaw).
+- **OpenClaw** sessions of current and older versions can be read. Converting into it needs `openclaw` on `PATH`, since OpenClaw itself imports the session, and it only does that while its Gateway is stopped. See [OpenClaw](#openclaw).
 - **Vibe, ClawdBot**: casr writes the format of older versions. Current Vibe looks for other folder names, and ClawdBot has been renamed to OpenClaw. This comes from their docs and source code, not from running them.
 
 ---
@@ -759,8 +759,9 @@ export PI_CODING_AGENT_SESSION_DIR="$HOME/pi-sessions" # likewise
 export KIRO_HOME="$HOME/.kiro"
 export GROK_HOME="$HOME/.grok"
 
-# Seconds to wait for `opencode` when converting into it (default: 120)
+# Seconds to wait for `opencode` or `openclaw` when converting into it (default: 120)
 export CASR_OPENCODE_TIMEOUT=300
+export CASR_OPENCLAW_TIMEOUT=300
 
 # Logging when --verbose/--trace are not given (default: warn)
 export RUST_LOG="casr=debug"
@@ -1259,7 +1260,10 @@ Every writer mints a new session ID for every conversion, so conflicts are rare 
 - **What `casr list` leaves out.** Subagents and sessions without a transcript. A subagent can still be converted by its ID.
 - **Resets and branches.** `/new` and `/reset` start over in the same session. casr takes what came after, as OpenClaw does, and says how many messages it left out. After a rewind, it reads the branch OpenClaw would continue.
 - **Damage.** Entries that can't be read are counted in a warning. An agent's database that can't be read is skipped, with a log message, and the other agents are still searched.
-- **As a target.** casr writes the session files of older versions, into the `main` agent, or the only one there is. OpenClaw's database is OpenClaw's to write, so a conversion into an agent that has one is refused, in dry runs too.
+- **Writing.** OpenClaw derives several tables from a session, so casr never inserts any rows. It puts the session into the agent's `sessions` folder in the format of older versions, runs `openclaw doctor --session-sqlite import` for it, and reads it back from the database. The agent is `main`, or the only one there is. OpenClaw keeps the imported files in `session-sqlite-import-archive/`.
+- **When it can't work.** The conversion fails, and leaves nothing behind, if `openclaw` isn't on `PATH`, if its Gateway or another OpenClaw is running, or if the import fails or takes longer than `CASR_OPENCLAW_TIMEOUT` seconds. It also fails if the `sessions` folder has files that OpenClaw has not imported yet, because the import would take those along. A dry run reports all of this except a failed import.
+- **Opening the session.** OpenClaw opens sessions by their key, so casr prints `openclaw tui --local --session agent:main:explicit:<session-id>`. While a Gateway runs, leave out `--local`. OpenClaw works in its agent's workspace folder, not in the folder of the converted session, and casr says so in a warning.
+- **Older versions.** If OpenClaw has session files and no database, or if there is neither a database nor an `openclaw` on `PATH`, casr writes a session file. `openclaw tui` then only opens OpenClaw.
 
 ### Others
 
@@ -1328,7 +1332,7 @@ cross_agent_session_resumer/
 │       ├── gemini.rs       Gemini CLI
 │       ├── antigravity.rs  Antigravity CLI (read only)
 │       └── aider.rs, amp.rs, chatgpt.rs, clawdbot.rs, cline.rs, cursor.rs, factory.rs,
-│           grok.rs, kiro.rs, openclaw.rs (and openclaw/store.rs, tree.rs),
+│           grok.rs, kiro.rs, openclaw.rs (and openclaw/import.rs, store.rs, tree.rs),
 │           opencode.rs (and opencode/import.rs),
 │           pi_agent.rs, vibe.rs
 ├── tests/                  integration suites and fixtures (tests/fixtures/<provider>/)
@@ -1371,7 +1375,7 @@ The integration suites live in `tests/`.
 | `malformed_input_test.rs`, `corrupted_sqlite_test.rs` | Bad input and broken databases |
 | `fixtures_test.rs`, `cass_parity_test.rs` | The fixture corpus and parity with CASS readers |
 | `grok_test.rs`, `kiro_test.rs`, `opencode_v2_test.rs` | Provider-specific integration |
-| `openclaw_db_test.rs` | OpenClaw's databases as a source |
+| `openclaw_db_test.rs` | OpenClaw's databases as a source, and as a target through OpenClaw's import |
 | `opencode_import_test.rs` | Handing sessions to `opencode session import`, and what happens when that fails |
 | `antigravity_fixture_test.rs` | The generator of the Antigravity fixtures, and that the committed files match it |
 | `scalability_test.rs` | Large-session performance |
@@ -1491,8 +1495,9 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 | Tool calls in text-only targets | ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider get tool calls and results as text. Of a call's arguments, only the most telling one is kept |
 | Antigravity CLI | Read only, so it can't be a target. Long texts that it cleared from its database stay cut, with a warning |
 | OpenCode | As a target it needs OpenCode 2 on `PATH` and a workspace folder that exists. The import command is marked experimental in OpenCode, and casr was tested with 2.6.6 |
+| OpenClaw | As a target it needs `openclaw` on `PATH` and a stopped Gateway. casr was tested with 2026.12.18. If the read-back check fails, only OpenClaw can delete the session again, and casr prints the command |
 | ChatGPT | Only unencrypted v1 desktop conversations, and the default location is macOS only |
-| Resume commands | For 8 of the 16 targets, the command doesn't open the converted session itself. See "Resume by ID" in [Supported Providers](#supported-providers) |
+| Resume commands | For 7 of the 16 targets, the command doesn't open the converted session itself. See "Resume by ID" in [Supported Providers](#supported-providers) |
 | Codex thread index | Needs an existing `~/.codex/state_*.sqlite` with a schema casr can fill. Otherwise `codex resume <id>` may not find the session |
 | Claude Code output | Every written entry has `gitBranch: "main"` and `version: "casr"`, whatever the source recorded |
 | Tool side effects | Tool calls are history. The target does not re-run them and doesn't know their results beyond the recorded (possibly trimmed) output |

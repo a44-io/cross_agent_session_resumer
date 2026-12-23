@@ -164,6 +164,49 @@ impl Store {
         self.database.as_deref().filter(|path| path.is_file())
     }
 
+    /// OpenClaw's state folder, and the name of the agent in it. `None` for a
+    /// plain folder with session files.
+    pub fn agent(&self) -> Option<(&Path, &str)> {
+        let agent = self.database.as_ref()?.parent()?.parent()?;
+        let state = agent.parent()?.parent()?;
+        Some((state, agent.file_name()?.to_str()?))
+    }
+
+    /// Whether there are files of an older version that OpenClaw would import
+    /// into its database: an index, or sessions next to it.
+    pub fn has_legacy_files(&self) -> bool {
+        std::fs::read_dir(&self.sessions)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .any(|path| {
+                path.ends_with("sessions.json") || path.extension() == Some("jsonl".as_ref())
+            })
+    }
+
+    /// The path of a session in the agent's database, by its ID.
+    pub fn find_in_database(&self, session_id: &str) -> Option<PathBuf> {
+        let database = self.open_database()?;
+        let found = database.find(session_id).ok()??;
+        Some(OpenCode::virtual_session_path(&database.path, &found))
+    }
+
+    /// The session key that opens a session: the one it is the current session
+    /// of.
+    pub fn key_of(&self, session_id: &str) -> Option<String> {
+        let database = self.open_database()?;
+        database
+            .conn
+            .query_row(
+                "SELECT session_key FROM session_nodes WHERE current_session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()?
+    }
+
     /// Open the agent's database. A problem with it is reported here, since it
     /// must not hide the sessions of other agents.
     fn open_database(&self) -> Option<Database> {
@@ -594,6 +637,28 @@ mod tests {
         std::fs::create_dir_all(agents.join("main")).unwrap();
         assert_eq!(target(), agents.join("main/sessions"));
         assert_eq!(home.stores().len(), 3);
+        assert_eq!(home.target().agent(), Some((tmp.path(), "main")));
+        assert_eq!(Store::files_only(agents).agent(), None);
+    }
+
+    #[test]
+    fn legacy_files_are_an_index_and_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::of_agent(tmp.path());
+        assert!(!store.has_legacy_files());
+        let cold = store.sessions.join("cold");
+        std::fs::create_dir_all(&cold).unwrap();
+        // OpenClaw's import leaves these where they are.
+        for name in ["a.jsonl.deleted.1", "sessions.json.bak", "cold/b.jsonl"] {
+            std::fs::write(store.sessions.join(name), "").unwrap();
+        }
+        assert!(!store.has_legacy_files());
+        for name in ["sessions.json", "a.trajectory.jsonl", "a.jsonl"] {
+            let path = store.sessions.join(name);
+            std::fs::write(&path, "").unwrap();
+            assert!(store.has_legacy_files(), "{name}");
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

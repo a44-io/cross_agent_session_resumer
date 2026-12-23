@@ -10,7 +10,6 @@
 //! (the import), `core/src/session/runner/to-llm-message.ts` (what the model
 //! sees of each entry) and `packages/schema/src/identifier.ts` (ids).
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -22,7 +21,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, truncate_title,
 };
 use crate::pipeline::is_synthetic_context;
-use crate::subprocess;
+use crate::subprocess::{self, PrivateFile};
 
 /// What OpenCode's own tools say when they have nothing to show. Some model
 /// APIs reject an empty text.
@@ -288,33 +287,30 @@ pub(super) struct OpenCodeCli {
 impl OpenCodeCli {
     /// `None` when there is no `opencode` on `PATH`.
     pub fn find(db: Option<PathBuf>) -> Option<Self> {
-        let timeout = std::env::var(TIMEOUT_VAR)
-            .ok()
-            .and_then(|seconds| seconds.trim().parse().ok())
-            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-            .unwrap_or(DEFAULT_TIMEOUT);
         Some(Self {
             binary: which::which("opencode").ok()?,
             db,
-            timeout,
+            timeout: subprocess::timeout_from_env(TIMEOUT_VAR, DEFAULT_TIMEOUT),
         })
     }
 
     /// Import `document` for `directory`. Returns the id of the new session,
     /// or what went wrong.
     pub fn import(&self, document: &ImportDocument, directory: &Path) -> Result<String, String> {
-        let file = PrivateTempFile::create(&document.json)
+        let name = format!("casr-opencode-{}.json", uuid::Uuid::new_v4());
+        let json = document.json.to_string();
+        let file = PrivateFile::create(std::env::temp_dir().join(name), json.as_bytes())
             .map_err(|e| format!("could not write the session for OpenCode to a file: {e}"))?;
         debug!(
-            file = %file.0.display(),
-            bytes = std::fs::metadata(&file.0).map_or(0, |m| m.len()),
+            file = %file.path().display(),
+            bytes = json.len(),
             "wrote OpenCode import document"
         );
 
         let label = "`opencode session import`";
         let output = self.run(
             self.session_command("import")
-                .arg(&file.0)
+                .arg(file.path())
                 .arg("--directory")
                 .arg(directory),
             label,
@@ -381,33 +377,6 @@ impl OpenCodeCli {
             "opencode finished"
         );
         Ok(output)
-    }
-}
-
-/// A file only the user can read, since it holds a whole conversation. It is
-/// deleted when this is dropped.
-struct PrivateTempFile(PathBuf);
-
-impl PrivateTempFile {
-    fn create(json: &Value) -> std::io::Result<Self> {
-        let name = format!("casr-opencode-{}.json", uuid::Uuid::new_v4());
-        let path = std::env::temp_dir().join(name);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(&path)?;
-        let guard = Self(path);
-        let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer(&mut writer, json)?;
-        writer.flush()?;
-        Ok(guard)
-    }
-}
-
-impl Drop for PrivateTempFile {
-    fn drop(&mut self) {
-        std::fs::remove_file(&self.0).ok();
     }
 }
 
@@ -667,19 +636,5 @@ mod tests {
             assert_eq!(texts, [vec!["one"], vec!["two", "three"]], "{id:?}");
             assert!(!parts[0]["id"].as_str().unwrap().is_empty(), "{id:?}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_file_is_private_and_deleted_after_use() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let file = PrivateTempFile::create(&json!({"a": 1})).unwrap();
-        let path = file.0.clone();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"a":1}"#);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        drop(file);
-        assert!(!path.exists());
     }
 }

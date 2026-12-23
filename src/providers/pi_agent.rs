@@ -911,7 +911,7 @@ impl PiModel {
 /// Which of Pi's two providers for OpenAI's models to name. `openai-codex` is
 /// the service Codex uses with a ChatGPT plan. The user's default provider in
 /// Pi decides if it is one of the two, and else where the session is from.
-fn openai_provider(default_provider: Option<&str>, source: &str) -> &'static str {
+pub(super) fn openai_provider(default_provider: Option<&str>, source: &str) -> &'static str {
     match default_provider {
         Some("openai-codex") => "openai-codex",
         Some("openai") => "openai",
@@ -937,13 +937,13 @@ fn push_entry(entries: &mut Vec<serde_json::Value>, timestamp: i64, mut entry: s
     entries.push(entry);
 }
 
-/// The lines of a session file.
+/// The lines of a session file, for Pi and for OpenClaw's import.
 ///
 /// Pi wants more than casr knows about most sessions: every answer names its
 /// model with provider and API, and every result its tool. Pi has one message
 /// for each result, so what belongs to one message here can take several
 /// entries, marked with [`CASR_CONTINUES_FIELD`] from the second on.
-fn session_entries(
+pub(super) fn session_entries(
     session: &CanonicalSession,
     session_id: &str,
     workspace: &Path,

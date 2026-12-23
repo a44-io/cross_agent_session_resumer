@@ -1,7 +1,47 @@
 //! Running an agent's own CLI for the parts of a conversion only it can do.
 
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+
+/// How long to wait for a command: the seconds in `variable`, or `default`.
+pub(crate) fn timeout_from_env(variable: &str, default: Duration) -> Duration {
+    std::env::var(variable)
+        .ok()
+        .and_then(|seconds| seconds.trim().parse().ok())
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .unwrap_or(default)
+}
+
+/// A file that hands a session to a command. Only the user can read it, since
+/// it holds a whole conversation. It is deleted when this is dropped, if the
+/// command has left it there.
+pub(crate) struct PrivateFile(PathBuf);
+
+impl PrivateFile {
+    /// Write a new file. Never replaces one.
+    pub fn create(path: PathBuf, contents: &[u8]) -> std::io::Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path)?;
+        let guard = Self(path);
+        file.write_all(contents)?;
+        Ok(guard)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateFile {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).ok();
+    }
+}
 
 /// Run `command` without input and collect its output. `label` names it in
 /// errors, such as `` `codex migrate-rollouts` ``. A command that takes longer
@@ -97,6 +137,23 @@ mod tests {
             error.starts_with("could not run /nowhere/tool: "),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_private_file_is_new_and_deleted_after_use() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.json");
+        let file = PrivateFile::create(path.clone(), b"mine").unwrap();
+        assert_eq!(file.path(), path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // A second one must not replace or delete it.
+        assert!(PrivateFile::create(path.clone(), b"other").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+        drop(file);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -249,7 +249,7 @@ cross_agent_session_resumer/
 │   ├── pipeline.rs                   # Detect->read->translate->validate->write->verify orchestration
 │   ├── error.rs                      # Actionable typed errors (thiserror)
 │   ├── responses.rs                  # Typed structs for every `--json` output
-│   ├── subprocess.rs                 # Runs a target's own CLI with a time limit (Codex, OpenCode)
+│   ├── subprocess.rs                 # Runs a target's own CLI with a time limit (Codex, OpenCode, OpenClaw)
 │   └── providers/
 │       ├── mod.rs                    # Provider trait + provider wiring
 │       ├── claude_code.rs            # Claude Code reader/writer + harness record translation
@@ -266,6 +266,7 @@ cross_agent_session_resumer/
 │       ├── clawdbot.rs               # Clawdbot reader/writer
 │       ├── factory.rs                # Factory reader/writer
 │       ├── openclaw.rs               # OpenClaw reader/writer
+│       ├── openclaw/import.rs        # Hands sessions to OpenClaw's own import
 │       ├── openclaw/store.rs         # OpenClaw's folders and database
 │       ├── openclaw/tree.rs          # Which entries of an OpenClaw session are live
 │       ├── pi_agent.rs               # Pi Agent reader/writer
@@ -461,13 +462,15 @@ Unit tests live inline in `src/` (`cargo test --lib`). Integration suites in `te
 | `trace_event_test.rs`, `verbose_trace_test.rs` | Trace events and `--verbose`/`--trace` output |
 | `pipeline_trace_test.rs` | Trace events of a conversion, captured in process. One test only: see the note in the file |
 | `grok_test.rs`, `kiro_test.rs`, `opencode_v2_test.rs` | Provider-specific integration |
-| `openclaw_db_test.rs` | OpenClaw's databases through the CLI: every agent, compressed and archived entries, older and damaged databases. Builds them itself |
+| `openclaw_db_test.rs` | OpenClaw's databases through the CLI: every agent, compressed and archived entries, older and damaged databases, and the import into one with every failure. Builds the databases itself |
 | `opencode_import_test.rs` | Handing sessions to `opencode session import`: success, every failure, and the documents (golden files in `tests/fixtures/opencode/`) |
 | `antigravity_fixture_test.rs` | Generates the synthetic Antigravity conversations and checks the committed files against it. How to regenerate: see the top of the file |
 
 `test_env.rs` is a helper that serializes access to process-global environment variables, not a suite.
 
 `fake_opencode/` is a stand-in for `opencode`. A test that converts into OpenCode must put it on `PATH` (`fake_opencode::env()`) and use a workspace folder that exists. Otherwise it runs the developer's own OpenCode.
+
+`fake_openclaw/` is the same for `openclaw`. Only `openclaw_db_test.rs` uses it. All other tests set `OPENCLAW_HOME` to a folder that is no home of OpenClaw, where casr writes files and runs nothing.
 
 ### Test Fixtures
 

@@ -1,5 +1,6 @@
 //! OpenClaw provider — reads sessions from OpenClaw's databases and older
-//! versions' JSONL files, and writes the files.
+//! versions' JSONL files. It writes the files, and adds sessions to a database
+//! through OpenClaw's own [`import`].
 //!
 //! Each agent has its own sessions, in `~/.openclaw/agents/<agent>/`: in the
 //! database `agent/openclaw-agent.sqlite`, and in old versions in
@@ -25,6 +26,7 @@
 //! as `agent:main:main` instead, and casr accepts those for sessions in a
 //! database. The path of such a session is `<database>/<session-id>`.
 
+mod import;
 mod store;
 mod tree;
 
@@ -38,10 +40,17 @@ use serde_json::Value;
 use tracing::{debug, info, trace};
 
 use crate::discovery::DetectionResult;
-use crate::model::{CanonicalSession, MessageRole, NATIVE_NAME_META_KEY, truncate_title};
-use crate::providers::opencode::OpenCode;
-use crate::providers::pi_agent::{Conversation, parse_lines, translate_context_entries};
+use crate::error::CasrError;
+use crate::model::{
+    CanonicalSession, MessageRole, NATIVE_NAME_META_KEY, effective_workspace, truncate_title,
+};
+use crate::pipeline::is_synthetic_context;
+use crate::providers::opencode::{OpenCode, shell_word};
+use crate::providers::pi_agent::{
+    Conversation, openai_provider, parse_lines, session_entries, translate_context_entries,
+};
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession, env_path};
+use import::Import;
 use store::{Database, Home, Place, SessionName, Store, StoredEntries};
 
 /// Marks an entry casr wrote as part of the message before it. OpenClaw and Pi
@@ -129,6 +138,91 @@ impl OpenClaw {
             ));
         }
         session
+    }
+}
+
+/// Adding sessions to a database. Without one, [`Provider::write_session`]
+/// writes a file.
+impl OpenClaw {
+    /// OpenClaw's import for `store`, unless its sessions are files. A state
+    /// folder without any sessions tells nothing about the version, so there
+    /// the installed OpenClaw counts.
+    fn import_into(store: &Store) -> Option<Import<'_>> {
+        let (state, agent) = store.agent()?;
+        let has_database = store.database().is_some();
+        (has_database || (!store.has_legacy_files() && import::is_installed())).then_some(Import {
+            store,
+            state,
+            agent,
+        })
+    }
+
+    fn import_session(
+        session: &CanonicalSession,
+        session_id: String,
+        import: &Import,
+    ) -> anyhow::Result<WrittenSession> {
+        let write_error = |detail: String| CasrError::SessionWriteError {
+            path: import.store.sessions.clone(),
+            provider: "openclaw".to_string(),
+            detail,
+        };
+        // This is public through `write_session`, so it can't count on the
+        // pipeline to have asked.
+        import.check().map_err(write_error)?;
+
+        let workspace = effective_workspace(session);
+        let openai = openai_provider(None, &session.provider_slug);
+        let entries = session_entries(session, &session_id, &workspace, openai);
+        let title = session.title.clone().or_else(|| {
+            let mut prompts = session.messages.iter().filter(|m| !is_synthetic_context(m));
+            let task = prompts.find(|m| m.role == MessageRole::User)?;
+            Some(truncate_title(&task.content, 80))
+        });
+        let title = title.filter(|title| !title.trim().is_empty());
+        let now = jiff::Timestamp::now().as_millisecond();
+        let (path, problem) = import
+            .run(&session_id, title.as_deref(), &entries, now)
+            .map_err(write_error)?;
+
+        info!(
+            session_id,
+            path = %path.display(),
+            messages = session.messages.len(),
+            "OpenClaw imported the session"
+        );
+        let mut warnings = Vec::new();
+        if let Some(problem) = problem {
+            warnings.push(format!(
+                "OpenClaw stored the session, but its import reported a problem: {problem}"
+            ));
+        }
+        if let Some(workspace) = &session.workspace {
+            warnings.push(format!(
+                "OpenClaw works in its agent's own workspace folder, not in {}. Name that folder \
+                 in your next message if the work goes on there.",
+                workspace.display()
+            ));
+        }
+        let key = import::session_key(import.agent, &session_id);
+        Ok(WrittenSession {
+            paths: vec![path],
+            resume_command: Self::open_command(import.state, &key),
+            session_id,
+            backup_path: None,
+            warnings,
+        })
+    }
+
+    /// The command that opens a session. Without `--local` it needs a running
+    /// Gateway, and with it there must be none.
+    fn open_command(state: &Path, key: &str) -> String {
+        let runs_gateway = import::state_owner(state).as_deref() == Some("gateway");
+        let local = if runs_gateway { "" } else { " --local" };
+        format!(
+            "openclaw tui{local} --session {}",
+            shell_word(Path::new(key))
+        )
     }
 }
 
@@ -247,13 +341,13 @@ impl Provider for OpenClaw {
         session: &CanonicalSession,
         opts: &WriteOptions,
     ) -> anyhow::Result<WrittenSession> {
-        // This method is public, so it can't count on the pipeline to have
-        // asked.
-        self.check_target()?;
         let session_id = uuid::Uuid::new_v4().to_string();
+        let store = Self::home().target();
+        if let Some(import) = Self::import_into(&store) {
+            return Self::import_session(session, session_id, &import);
+        }
 
-        let target_dir = Self::home().target().sessions;
-        let target_path = target_dir.join(format!("{session_id}.jsonl"));
+        let target_path = store.sessions.join(format!("{session_id}.jsonl"));
 
         debug!(
             session_id,
@@ -412,23 +506,64 @@ impl Provider for OpenClaw {
     }
 
     fn resume_command(&self, session_id: &str) -> String {
-        format!("openclaw --resume {session_id}")
+        let stores = Self::home().stores();
+        let found = stores
+            .iter()
+            .find_map(|store| Some((store.agent()?.0, store.key_of(session_id)?)));
+        // Older sessions of a key, and those in files, can't be opened by name.
+        let Some((state, key)) = found else {
+            return "openclaw tui".to_string();
+        };
+        Self::open_command(state, &key)
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
-        if Self::home().target().database().is_some() {
+        if Self::import_into(&Self::home().target()).is_some() {
             return ProviderCapabilities {
-                write: false,
-                ..ProviderCapabilities::without_resume_by_id(
-                    "This OpenClaw keeps its sessions in a database, and casr can only add them \
-                     to older versions, which use files",
-                )
+                notes: Some(
+                    "Needs openclaw on PATH, and its Gateway has to be stopped while casr adds a \
+                     session",
+                ),
+                ..ProviderCapabilities::FULL
             };
         }
         ProviderCapabilities::without_resume_by_id(
-            "casr writes the session files of older versions. Current ones use a database and \
-             have no --resume",
+            "Without a database, casr writes the session files of older versions, and the command \
+             only opens OpenClaw",
         )
+    }
+
+    fn check_target(&self) -> Result<(), CasrError> {
+        let store = Self::home().target();
+        let Some(import) = Self::import_into(&store) else {
+            return Ok(());
+        };
+        import
+            .check()
+            .map_err(|reason| CasrError::ProviderUnavailable {
+                provider: "openclaw".to_string(),
+                reason,
+                evidence: Vec::new(),
+            })
+    }
+
+    fn rollback_write(&self, written: &WrittenSession) -> Result<(), CasrError> {
+        let path = written.paths.first();
+        let Some(path) = path.filter(|path| OpenCode::parse_virtual_path(path).is_some()) else {
+            return crate::pipeline::rollback_written_files(self.slug(), written);
+        };
+        let store = Self::home().target();
+        let agent = store.agent().map_or("main", |(_, agent)| agent);
+        let key = import::session_key(agent, &written.session_id);
+        Err(CasrError::SessionWriteError {
+            path: path.clone(),
+            provider: "openclaw".to_string(),
+            detail: format!(
+                "only OpenClaw can delete the unverified session. Start its Gateway and run \
+                 `openclaw sessions delete {}`",
+                shell_word(Path::new(&key))
+            ),
+        })
     }
 
     fn stores_tool_blocks(&self) -> bool {
@@ -828,10 +963,7 @@ mod tests {
     #[test]
     fn writer_resume_command() {
         let provider = OpenClaw;
-        assert_eq!(
-            provider.resume_command("my-session"),
-            "openclaw --resume my-session"
-        );
+        assert_eq!(provider.resume_command("my-session"), "openclaw tui");
     }
 
     // -----------------------------------------------------------------------
