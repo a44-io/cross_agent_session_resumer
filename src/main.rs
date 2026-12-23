@@ -5,9 +5,10 @@
 //! CLI entry point: parses arguments, dispatches subcommands, renders output.
 
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, IsTerminal};
+use std::io::{BufRead, BufReader, ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use colored::Colorize;
@@ -21,6 +22,54 @@ use casr::providers::{Provider, gemini::Gemini, opencode::OpenCode};
 use casr::responses::{
     self, ErrorEnvelope, InfoResponse, ListEnvelope, ListItem, ProviderInfo, ResumeSuccess,
 };
+
+/// Stdout could not be written to. If that is because its reader has seen
+/// enough, as with `casr list | head`, casr ends without a word.
+#[derive(Debug, thiserror::Error)]
+#[error("could not write the output")]
+struct OutputError(#[source] std::io::Error);
+
+/// Takes the place of the standard `println!`, which panics if it can't write.
+/// This one returns an [`OutputError`].
+macro_rules! println {
+    () => {
+        println!("")
+    };
+    ($($arg:tt)*) => {
+        writeln!(std::io::stdout(), $($arg)*).map_err(OutputError)?
+    };
+}
+
+/// Stdout for [`Console`], which ignores errors. This keeps the first one.
+#[derive(Clone, Default)]
+struct ConsoleOutput(Arc<Mutex<Option<std::io::Error>>>);
+
+impl ConsoleOutput {
+    fn note<T>(&self, result: std::io::Result<T>) -> std::io::Result<T> {
+        result.map_err(|error| {
+            let kind = error.kind();
+            if let Ok(mut first) = self.0.lock() {
+                first.get_or_insert(error);
+            }
+            kind.into()
+        })
+    }
+
+    fn check(&self) -> Result<(), OutputError> {
+        let error = self.0.lock().ok().and_then(|mut first| first.take());
+        error.map_or(Ok(()), |error| Err(OutputError(error)))
+    }
+}
+
+impl Write for ConsoleOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.note(std::io::stdout().write(bytes))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.note(std::io::stdout().flush())
+    }
+}
 
 /// Maximum characters per turn snippet in `info --peek` output.
 const PEEK_SNIPPET_MAX_CHARS: usize = 200;
@@ -212,6 +261,8 @@ fn init_tracing(cli: &Cli) {
         .with_target(true)
         .with_ansi(color_stderr())
         .with_writer(std::io::stderr)
+        // It would report a closed stderr on stderr, and panic.
+        .log_internal_errors(false)
         .init();
 }
 
@@ -351,7 +402,15 @@ fn main() -> ExitCode {
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e)
+            if e.downcast_ref::<OutputError>()
+                .is_some_and(|OutputError(cause)| cause.kind() == ErrorKind::BrokenPipe) =>
+        {
+            ExitCode::SUCCESS
+        }
         Err(e) => {
+            // If stderr can't be written to either, only the exit code is left.
+            let mut stderr = std::io::stderr();
             if cli.json {
                 let candidates = e
                     .downcast_ref::<casr::error::CasrError>()
@@ -366,11 +425,11 @@ fn main() -> ExitCode {
                 } else {
                     serde_json::to_string(&envelope)
                 };
-                eprintln!("{}", text.unwrap_or_default());
+                writeln!(stderr, "{}", text.unwrap_or_default()).ok();
             } else {
                 // `colored` goes by stdout, and this is the last output.
                 colored::control::set_override(color_stderr());
-                eprintln!("{} {e:#}", "Error:".red().bold());
+                writeln!(stderr, "{} {e:#}", "Error:".red().bold()).ok();
             }
             ExitCode::FAILURE
         }
@@ -1339,7 +1398,8 @@ fn cmd_list(
             return Ok(());
         }
 
-        let console = Console::new();
+        let output = ConsoleOutput::default();
+        let console = Console::builder().file(Box::new(output.clone())).build();
         if all_workspaces {
             console.print("[bold cyan]Sessions[/] across [bold]all workspaces[/]");
         } else {
@@ -1478,6 +1538,7 @@ fn cmd_list(
             console.print_renderable(&table);
         }
         console.print("[dim]Tip:[/] run [bold]casr info <session-id>[/] for full metadata.");
+        output.check()?;
     }
 
     Ok(())
@@ -1650,7 +1711,12 @@ fn cmd_completions(shell: &str) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("Unknown shell '{shell}'. Use: bash, zsh, fish"))?;
 
     let mut cmd = Cli::command();
-    generate(parsed_shell, &mut cmd, "casr", &mut std::io::stdout());
+    // It panics if it can't write.
+    let mut script = Vec::new();
+    generate(parsed_shell, &mut cmd, "casr", &mut script);
+    let mut stdout = std::io::stdout();
+    let written = stdout.write_all(&script).and_then(|()| stdout.flush());
+    written.map_err(OutputError)?;
 
     Ok(())
 }

@@ -27,8 +27,12 @@ fn fixtures_dir() -> PathBuf {
 /// Sets provider home overrides to subdirs of the provided temp dir so the
 /// CLI never touches real provider data.
 fn casr_cmd(tmp: &TempDir) -> Command {
-    #[allow(deprecated)]
-    let mut cmd = Command::cargo_bin("casr").expect("casr binary should be built");
+    Command::from_std(casr_std_cmd(tmp))
+}
+
+/// [`casr_cmd`] with control over where the output goes.
+fn casr_std_cmd(tmp: &TempDir) -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_casr"));
     cmd.env("CLAUDE_HOME", tmp.path().join("claude"))
         .env_remove("CLAUDE_CONFIG_DIR")
         .env("CODEX_HOME", tmp.path().join("codex"))
@@ -3502,6 +3506,67 @@ fn cli_gemini_files_hold_nothing_from_the_sources_raw_records() {
             // Gemini CLI loses messages without an id.
             assert!(message["id"].is_string(), "{source}: {message}");
         }
+    }
+}
+
+/// `casr list | head` closes the pipe before casr has written everything.
+#[test]
+fn cli_ends_quietly_when_nobody_reads_on() {
+    let tmp = TempDir::new().unwrap();
+    let id = setup_cc_fixture(&tmp, "cc_simple");
+    let closed_pipe = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    let commands: [&[&str]; 9] = [
+        &["list", "--all"],
+        &["--json", "list", "--all"],
+        &["info", &id, "--peek"],
+        &["--json", "info", &id],
+        &["providers"],
+        &["--json", "providers"],
+        &["completions", "bash"],
+        &["resume", "cod", &id, "--dry-run"],
+        &["resume", "cod", &id],
+    ];
+    for args in commands {
+        let run = |stdout: std::process::Stdio| {
+            let output = casr_std_cmd(&tmp).args(args).stdout(stdout).output();
+            let output = output.unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            (output.status.code(), stderr)
+        };
+        assert_eq!(
+            run(closed_pipe().into()),
+            (Some(0), String::new()),
+            "{args:?}"
+        );
+        // Any other problem is reported.
+        #[cfg(target_os = "linux")]
+        {
+            let full = fs::File::options().write(true).open("/dev/full").unwrap();
+            let (code, stderr) = run(full.into());
+            assert_eq!(code, Some(1), "{args:?}");
+            assert!(
+                stderr.contains("could not write the output: No space left"),
+                "{args:?}: {stderr}"
+            );
+        }
+    }
+    // The session was there before casr said so.
+    let list = casr_json(&tmp, &["list", "--all", "--provider", "cod"]);
+    assert!(!list["items"].as_array().unwrap().is_empty());
+
+    // As with `2>&1 | head`.
+    for (args, code) in [
+        (&["info", "no-such-session"][..], 1),
+        (&["--json", "info", "no-such-session"], 1),
+        (&["--trace", "info", &id], 0),
+    ] {
+        let mut casr = casr_std_cmd(&tmp);
+        casr.args(args).stdout(closed_pipe()).stderr(closed_pipe());
+        assert_eq!(casr.status().unwrap().code(), Some(code), "{args:?}");
     }
 }
 

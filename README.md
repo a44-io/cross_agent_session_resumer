@@ -709,8 +709,8 @@ If sessions match an ambiguous or too short ID, the envelope also has `candidate
 
 | Code | Meaning | What to do |
 |---|---|---|
-| `0` | Success, including dry runs and same-provider no-ops | Read stdout |
-| `1` | casr ran and failed: not found, ambiguous, unknown alias, read, write, validation or verification failure | Read the error, fix the input, retry |
+| `0` | Success, including dry runs and same-provider no-ops. Also if the reader of stdout stops early, as in `casr list \| head` | Read stdout |
+| `1` | casr ran and failed: not found, ambiguous, unknown alias, read, write, validation or verification failure, or stdout could not be written to | Read the error, fix the input, retry |
 | `2` | Usage error from argument parsing (missing argument, unknown flag). Printed as plain text even with `--json` | Fix the command line |
 
 ### Error types
