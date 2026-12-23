@@ -661,7 +661,7 @@ impl Provider for Cline {
 
         let target_task_id = Self::generate_task_id(&storage_root);
         let task_dir = Self::tasks_root(&storage_root).join(&target_task_id);
-        std::fs::create_dir_all(&task_dir)
+        crate::private_files::create_dir(&task_dir)
             .with_context(|| format!("failed to create {}", task_dir.display()))?;
 
         // 1) api_conversation_history.json

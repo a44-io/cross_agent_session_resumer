@@ -14,6 +14,7 @@ use tracing::{debug, info, warn};
 use crate::discovery::{ProviderRegistry, SourceHint};
 use crate::error::CasrError;
 use crate::model::{CanonicalMessage, CanonicalSession, MessageRole, reindex_messages};
+use crate::private_files;
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
 /// Top-level orchestrator for session conversion.
@@ -1090,7 +1091,8 @@ fn maybe_inject_atomic_write_failure(stage: AtomicWriteFailStage) -> std::io::Re
 /// Write `content` atomically to `target_path` using temp-then-rename.
 ///
 /// Guarantees: either the old target remains intact, or the new target is
-/// fully written and fsynced. Never leaves partial writes.
+/// fully written and fsynced. Never leaves partial writes. New files and
+/// folders are private, and a file that replaces another one gets its mode.
 ///
 /// Returns `AtomicWriteOutcome` on success, or:
 /// - [`CasrError::SessionConflict`] if target exists and `force` is false.
@@ -1105,7 +1107,7 @@ pub fn atomic_write(
 
     // 1. Create parent directories.
     if let Some(parent) = target_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| CasrError::SessionWriteError {
+        private_files::create_dir(parent).map_err(|e| CasrError::SessionWriteError {
             path: target_path.to_path_buf(),
             provider: provider_slug.to_string(),
             detail: format!("failed to create parent directories: {e}"),
@@ -1155,10 +1157,15 @@ pub fn atomic_write(
     let write_result = (|| -> Result<(), std::io::Error> {
         #[cfg(test)]
         maybe_inject_atomic_write_failure(AtomicWriteFailStage::TempFileCreate)?;
-        let mut file = std::fs::File::create(&temp_path)?;
+        let mut file = private_files::create_file(&temp_path)?;
         #[cfg(test)]
         maybe_inject_atomic_write_failure(AtomicWriteFailStage::WriteAll)?;
         file.write_all(content)?;
+        // A file that is there belongs to the tool or the user, and so does
+        // who may read it.
+        if let Some(replaced) = &backup_path {
+            file.set_permissions(std::fs::metadata(replaced)?.permissions())?;
+        }
         #[cfg(test)]
         maybe_inject_atomic_write_failure(AtomicWriteFailStage::Flush)?;
         file.flush()?;
@@ -1540,6 +1547,26 @@ mod tests {
             "original"
         );
         assert!(!backup.exists(), "backup should be consumed during restore");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_is_private_and_keeps_the_mode_of_a_replaced_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let target = tmp.path().join("new/session.jsonl");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        atomic_write(&target, b"one", false, "test").expect("new file");
+        assert_eq!(mode(&target), 0o600);
+        assert_eq!(mode(target.parent().unwrap()), 0o700);
+
+        for shared in [0o640, 0o644] {
+            fs::set_permissions(&target, fs::Permissions::from_mode(shared)).unwrap();
+            let outcome = atomic_write(&target, b"two", true, "test").expect("replaced file");
+            assert_eq!(mode(&target), shared);
+            assert_eq!(mode(outcome.backup_path.as_ref().unwrap()), shared);
+        }
     }
 
     #[test]

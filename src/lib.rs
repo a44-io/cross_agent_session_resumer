@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod error;
 pub mod model;
 pub mod pipeline;
+mod private_files;
 pub mod providers;
 pub mod responses;
 mod subprocess;

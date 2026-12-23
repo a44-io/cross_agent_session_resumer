@@ -41,6 +41,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, effective_workspace,
     flatten_content, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
+use crate::private_files;
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession, env_path};
 use import::{ImportDocument, OpenCodeCli};
 
@@ -351,9 +352,11 @@ impl OpenCode {
     /// Open DB in read-write/create mode.
     fn open_db_rw(path: &Path) -> anyhow::Result<Connection> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
+            private_files::create_dir(parent)
                 .with_context(|| format!("failed to create directory: {}", parent.display()))?;
         }
+        private_files::ensure_file(path)
+            .with_context(|| format!("failed to create OpenCode DB: {}", path.display()))?;
 
         let conn = Connection::open_with_flags(
             path,
@@ -1474,7 +1477,7 @@ impl OpenCode {
         let directory = Self::import_directory(session).map_err(error)?;
         // OpenCode creates the database, but not its folder.
         if let Some(folder) = override_db.as_deref().and_then(Path::parent) {
-            std::fs::create_dir_all(folder)
+            private_files::create_dir(folder)
                 .with_context(|| format!("failed to create directory: {}", folder.display()))?;
         }
 

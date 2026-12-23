@@ -3505,6 +3505,35 @@ fn cli_gemini_files_hold_nothing_from_the_sources_raw_records() {
     }
 }
 
+/// The tools keep their sessions to themselves, so casr does, too.
+#[cfg(unix)]
+#[test]
+fn cli_nobody_else_can_read_a_converted_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let id = setup_cc_fixture_in_workspace(&tmp, "cc_simple");
+    let everything = || -> Vec<PathBuf> {
+        let entries = walkdir::WalkDir::new(tmp.path()).min_depth(1).into_iter();
+        entries.map(|entry| entry.unwrap().into_path()).collect()
+    };
+    let codex = casr_json(&tmp, &["resume", "cod", &id]);
+    let codex_id = codex["target_session_id"].as_str().unwrap();
+    // OpenCode, here its stand-in, creates its files itself.
+    for target in WRITABLE_TARGETS.iter().filter(|t| **t != "opc") {
+        let before = everything();
+        // Nothing is written if a session is in the target already.
+        let id = if *target == "cc" { codex_id } else { &id };
+        casr_json(&tmp, &["resume", target, id]);
+        let mut new = everything();
+        new.retain(|path| !before.contains(path));
+        assert!(!new.is_empty(), "{target}");
+        for path in new {
+            let mode = path.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{target}: {mode:o} {}", path.display());
+        }
+    }
+}
+
 #[test]
 fn cli_same_provider_enrich_force_leaves_the_source_session_alone() {
     let tmp = TempDir::new().unwrap();

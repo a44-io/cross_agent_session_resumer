@@ -39,6 +39,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, flatten_content, normalize_role,
     parse_timestamp, reindex_messages, truncate_title,
 };
+use crate::private_files;
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// Cursor AI provider implementation.
@@ -147,6 +148,8 @@ impl Cursor {
 
     /// Open a SQLite database read-write (for writer).
     fn open_db_rw(path: &Path) -> anyhow::Result<Connection> {
+        private_files::ensure_file(path)
+            .with_context(|| format!("failed to create Cursor DB: {}", path.display()))?;
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -543,7 +546,7 @@ impl Provider for Cursor {
             .parent()
             .ok_or_else(|| anyhow::anyhow!("invalid Cursor DB path"))?;
 
-        std::fs::create_dir_all(db_dir)
+        private_files::create_dir(db_dir)
             .with_context(|| format!("failed to create directory: {}", db_dir.display()))?;
 
         // Check for conflict.

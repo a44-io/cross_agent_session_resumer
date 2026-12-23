@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use tracing::debug;
 
 use super::store::Store;
+use crate::private_files;
 use crate::subprocess::{self, PrivateFile};
 
 /// Overrides how many seconds casr waits for the import.
@@ -128,7 +129,7 @@ impl Import<'_> {
         let folder = &self.store.sessions;
         let staging_error =
             |e| format!("could not write the session for OpenClaw to {folder:?}: {e}");
-        std::fs::create_dir_all(folder).map_err(staging_error)?;
+        private_files::create_dir(folder).map_err(staging_error)?;
 
         let mut lines = String::new();
         for entry in entries {

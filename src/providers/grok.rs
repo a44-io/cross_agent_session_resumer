@@ -77,6 +77,7 @@
 //! grok --resume <session-id>
 //! ```
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use tracing::{debug, info, trace};
@@ -1076,9 +1077,11 @@ impl Provider for Grok {
         if needs_cwd_marker {
             let cwd_marker = group_dir.join(".cwd");
             if !cwd_marker.exists() {
-                std::fs::write(&cwd_marker, format!("{workspace_str}\n")).map_err(|e| {
-                    anyhow::anyhow!("failed to write {}: {e}", cwd_marker.display())
-                })?;
+                crate::private_files::create_file(&cwd_marker)
+                    .and_then(|mut file| writeln!(file, "{workspace_str}"))
+                    .map_err(|e| {
+                        anyhow::anyhow!("failed to write {}: {e}", cwd_marker.display())
+                    })?;
             }
         }
 

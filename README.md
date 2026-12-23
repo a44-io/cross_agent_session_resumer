@@ -90,7 +90,7 @@ codex exec resume <new-session-id> "Review the approach in this session. What wo
 | **Native output** | Writes the target's real format: Claude Code JSONL, Codex rollout JSONL plus its thread index row, Gemini chat JSON, Cursor's SQLite store, and so on. |
 | **Automatic source detection** | You give a session ID, and casr asks every installed provider whether it owns that ID. It stops with a clear error if two do. |
 | **Read-back verification** | Every write is read back with the target's own reader and compared message by message. A mismatch rolls the write back. |
-| **Safe writes** | Session files are written to a temp file, fsynced and renamed into place. Existing files are never overwritten without `--force`, and `--force` keeps a `.bak`. The source session is only ever read. |
+| **Safe writes** | Session files are written to a temp file, fsynced and renamed into place. Existing files are never overwritten without `--force`, and `--force` keeps a `.bak`. Only you can read the new files. The source session is only ever read. |
 | **Harness translation** | `!` commands, folder changes and background notices from Claude Code and Codex, and Antigravity's system messages, become context records the target understands. Reminders, skill bodies, project instructions and local slash-command output are dropped. |
 | **Context budget** | Cross-provider conversions drop the source agent's hidden reasoning, trim tool output to 4,000 characters each and cap history at about 200,000 tokens, while keeping the original task and the latest turns. |
 | **Built for scripts and agents** | `--json` output for `resume`, `list`, `info` and `providers`, stable exit codes, typed error names. |
@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, changes 17 and 18 about tool calls and results in all others, change 19 about OpenCode as a target, change 20 about finding a session by its ID, change 21 about which targets work, and change 22 about OpenClaw, as the source and as a target.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, changes 17 and 18 about tool calls and results in all others, change 19 about OpenCode as a target, change 20 about finding a session by its ID, change 21 about which targets work, changes 22 and 23 about OpenClaw and Vibe, as the source and as a target, and change 24 about who can read what casr writes.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -161,6 +161,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 21 | **Choosing a target** | A dry run into Antigravity passed, and the real run failed with an `InternalError`. The same went for OpenCode if it wasn't installed or the folder didn't exist. Nothing said which targets work, and the help listed `agy` but left out seven that do. | Dry runs refuse what a real run would. `casr providers --json` says what casr can do with each provider, and the help lists the targets casr can write. Details in [Supported Providers](#supported-providers). |
 | 22 | **OpenClaw** | casr knew only the session files of older versions, and only those of an agent named `openclaw`. Current OpenClaw keeps sessions in a database for each agent. So casr found none of them, and OpenClaw never saw a converted one. The printed `openclaw --resume` doesn't exist. | casr reads the databases of all agents, including compressed and archived sessions, and follows OpenClaw's resets and branches. It adds sessions through OpenClaw's own import, and prints a command that opens them. Details in [OpenClaw](#openclaw). |
 | 23 | **Vibe** | casr wrote folders that `vibe --resume` doesn't look into, and described tool calls in the text. Vibe's own sessions were listed under the name of their folder, without title and workspace, and those of current versions not at all. `VIBE_HOME` meant another folder than it does for Vibe. | casr writes Vibe's folders with `meta.json`, native calls and results. It reads title, workspace, model, calls and reasoning from them and from the store of current versions. `VIBE_HOME` is Vibe's home folder. Sessions that casr wrote before are still read. |
+| 24 | **File permissions** | With the usual settings, every user of the machine could read a converted session. | New files and folders are only open to you. A file that casr replaces keeps its permissions. |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -1164,9 +1165,9 @@ On a mismatch or a read failure, casr removes the written files, restores the `-
 
 Every writer that produces session files goes through `pipeline::atomic_write` (Cursor sessions are inserted into its SQLite database, and OpenCode imports its own). It takes four steps.
 
-1. Create parent folders.
+1. Create missing parent folders, open only to you (`0700`).
 2. If the target exists, fail with `SessionConflict` unless `--force` is given. With `--force`, rename it to `<name>.bak`, or to `<name>.bak.1` … `<name>.bak.99` if that is taken.
-3. Write the content to `.casr-tmp-<uuid>` in the same folder, flush and `fsync`.
+3. Write the content to `.casr-tmp-<uuid>` in the same folder, flush and `fsync`. Only you can read it (`0600`), unless it replaces a file: then it gets that file's mode. Sessions converted with an older casr keep the mode they have, which usually lets every user of the machine read them.
 4. Rename the temp file onto the target path.
 
 If any step fails, the temp file is deleted and the backup is renamed back. Errors name the provider and the path.
@@ -1327,6 +1328,7 @@ cross_agent_session_resumer/
 │   ├── responses.rs        typed JSON response structs (schema_version 2)
 │   ├── error.rs            CasrError variants
 │   ├── subprocess.rs       running a target's own CLI with a time limit
+│   ├── private_files.rs    files and folders that only their owner can open
 │   └── providers/
 │       ├── mod.rs          Provider trait
 │       ├── json_lines.rs   reading files with a JSON value on each line

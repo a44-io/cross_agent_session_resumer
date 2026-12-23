@@ -250,6 +250,7 @@ cross_agent_session_resumer/
 │   ├── error.rs                      # Actionable typed errors (thiserror)
 │   ├── responses.rs                  # Typed structs for every `--json` output
 │   ├── subprocess.rs                 # Runs a target's own CLI with a time limit (Codex, OpenCode, OpenClaw)
+│   ├── private_files.rs              # Creates files and folders that only their owner can open
 │   └── providers/
 │       ├── mod.rs                    # Provider trait + provider wiring
 │       ├── json_lines.rs             # Reads files with a JSON value on each line
@@ -391,6 +392,7 @@ casr runs in interactive CLI loops, so latency matters:
 ### Key Design Decisions
 
 - **Canonical IR** as the central pivot format — all providers read into and write from `CanonicalSession`
+- **Private files** — conversations can hold secrets, so writers create files with `atomic_write` or `private_files.rs`, never with `std::fs` directly
 - **Read-back verification** — after writing, re-read the output and compare to catch serialization bugs
 - **Actionable errors** — every error type includes remediation hints for the user
 - **Provider auto-detection** — probes filesystem in priority order, short-circuits on first match

@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::private_files;
+
 /// How long to wait for a command: the seconds in `variable`, or `default`.
 pub(crate) fn timeout_from_env(variable: &str, default: Duration) -> Duration {
     std::env::var(variable)
@@ -22,11 +24,7 @@ pub(crate) struct PrivateFile(PathBuf);
 impl PrivateFile {
     /// Write a new file. Never replaces one.
     pub fn create(path: PathBuf, contents: &[u8]) -> std::io::Result<Self> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&path)?;
+        let mut file = private_files::create_file(&path)?;
         let guard = Self(path);
         file.write_all(contents)?;
         Ok(guard)
