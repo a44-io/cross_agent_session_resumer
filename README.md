@@ -359,7 +359,7 @@ Overrides also let you test conversions safely. Point the provider homes at a te
 - **ChatGPT**: the command opens chatgpt.com, which doesn't have conversations that casr wrote for the macOS app.
 - **OpenClaw** sessions of current and older versions can be read. Converting into it needs `openclaw` on `PATH`, since OpenClaw itself imports the session, and it only does that while its Gateway is stopped. See [OpenClaw](#openclaw).
 - **Vibe** (tested with 2.16, 2.22, 2.26 and 3.2) opens the sessions casr writes, with tool calls and results. Current versions go to the session's folder themselves. 2.22 and older stay where you start them, so start those in the project. Since 2.26, and for some users since 2.25, Vibe keeps its own sessions in a new store (`logs/session/unified/`). casr reads that too, tested with 3.2.8, but never writes there. When Vibe resumes an older session, it goes on in the new store under a new ID. casr then lists only the new one, and finds it by the whole older ID as well. Subagents' sessions are not listed.
-- **ClawdBot** has been renamed to OpenClaw, and casr writes the format of the older versions. This comes from its docs, not from running it.
+- **ClawdBot** has been renamed to OpenClaw. Don't convert into it: neither its last release (2026.1.24) nor OpenClaw opens the files casr writes for it, and casr warns about that. Use `ocl` instead. The sessions of a real ClawdBot have OpenClaw's format, so casr reads them as OpenClaw's: `OPENCLAW_STATE_DIR=~/.clawdbot casr list --all --provider ocl`.
 
 ---
 

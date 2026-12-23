@@ -1974,6 +1974,45 @@ fn cli_resume_cc_to_clawdbot_works_and_is_discoverable() {
     assert!(!written_paths.is_empty(), "should have written paths");
     let path = std::path::Path::new(written_paths[0].as_str().unwrap());
     assert!(path.exists(), "ClawdBot output file should exist on disk");
+    let warnings = parsed["warnings"].to_string();
+    let instead = format!("casr resume ocl {session_id}");
+    assert!(warnings.contains(&instead), "{warnings}");
+}
+
+/// ClawdBot had the format of OpenClaw before it got that name.
+#[test]
+fn cli_a_real_clawdbot_folder_is_read_as_openclaws() {
+    const ID: &str = "33333333-0000-4000-8000-000000000001";
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("home/.clawdbot");
+    let sessions = state.join("agents/main/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let time = "2026-01-20T10:00:00.000Z";
+    let message = |id: &str, parent: Option<&str>, role: &str| {
+        serde_json::json!({"type": "message", "id": id, "parentId": parent, "timestamp": time,
+            "message": {"role": role, "content": [{"type": "text", "text": id}]}})
+    };
+    let lines = [
+        serde_json::json!({"type": "session", "version": 3, "id": ID, "timestamp": time,
+            "cwd": "/data/app"}),
+        message("ask", None, "user"),
+        message("answer", Some("ask"), "assistant"),
+    ];
+    let text = lines.map(|line| line.to_string()).join("\n");
+    fs::write(sessions.join(format!("{ID}.jsonl")), text).unwrap();
+
+    let output = casr_cmd(&tmp)
+        .env_remove("OPENCLAW_HOME")
+        .env("OPENCLAW_STATE_DIR", &state)
+        .args(["--json", "resume", "cc", ID])
+        .output()
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["source_provider"], "openclaw");
+    let id = result["target_session_id"].as_str().unwrap();
+    let info = casr_json(&tmp, &["info", id, "--source", "cc"]);
+    assert_eq!(info["messages"], 2);
+    assert_eq!(info["workspace"], "/data/app");
 }
 
 #[test]

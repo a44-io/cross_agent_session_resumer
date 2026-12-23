@@ -14,6 +14,15 @@
 //!
 //! No wrapper objects, no content blocks, no session metadata header.
 //!
+//! ## Not what ClawdBot itself has
+//!
+//! The last release under this name (2026.1.24) keeps its sessions in
+//! `agents/<agent>/sessions/`, in the format that OpenClaw has too: with a
+//! header, and an entry in `sessions.json`. It has no `--resume`. OpenClaw
+//! (tried with 2026.12.18) lists nothing after it took over a folder with a
+//! file that casr wrote. The OpenClaw provider reads the sessions of a real
+//! ClawdBot, with `OPENCLAW_STATE_DIR` set to its folder.
+//!
 //! ## Session ID scheme
 //!
 //! Sessions are identified by the filename stem (e.g. `my-session` from
@@ -272,7 +281,11 @@ impl Provider for ClawdBot {
             session_id: session_id.clone(),
             resume_command: self.resume_command(&session_id),
             backup_path: outcome.backup_path,
-            warnings: Vec::new(),
+            warnings: vec![format!(
+                "Neither ClawdBot nor OpenClaw, as it is called now, opens this file. To \
+                 continue in OpenClaw, run: casr resume ocl {}",
+                session.session_id
+            )],
         })
     }
 
@@ -282,7 +295,8 @@ impl Provider for ClawdBot {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities::without_resume_by_id(
-            "ClawdBot is now called OpenClaw, whose program has another name and no --resume",
+            "ClawdBot is now called OpenClaw, and neither opens the files casr writes for it. \
+             Choose OpenClaw (ocl) instead",
         )
     }
 }
