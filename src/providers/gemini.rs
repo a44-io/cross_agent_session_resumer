@@ -1,36 +1,53 @@
-//! Gemini CLI provider — reads/writes JSON sessions under `~/.gemini/tmp/`.
+//! Gemini CLI provider: reads and writes sessions under `~/.gemini/tmp/`.
 //!
-//! Session files: `<hash>/chats/session-<id>.json`
-//! Resume command: `gemini --resume <session-id>`
+//! Session files: `<project>/chats/session-<YYYY-MM-DDThh-mm>-<first 8 of id>`,
+//! ending in `.jsonl`, or in `.json` in older versions.
+//! Resume command: `gemini --resume <session-id>`, which looks only in the
+//! folder of the project it runs in.
 //!
-//! ## JSON format
+//! ## Project folders
 //!
-//! Single JSON object per file:
+//! Gemini CLI gives a project a short name and writes the project's path to
+//! `.project_root` in the folder. Older versions named the folder after the
+//! SHA-256 of the path. When Gemini CLI first runs in a project, it copies such
+//! a folder to the new one, and never again after that.
+//!
+//! ## `.json`
+//!
 //! ```json
 //! {
 //!   "sessionId": "…",
+//!   "projectHash": "…",
 //!   "startTime": "…",
 //!   "lastUpdated": "…",
 //!   "messages": [
-//!     { "type": "user"|"gemini"|"model", "content": "…"|[…], "timestamp": "…" }
+//!     { "id": "…", "type": "user"|"gemini", "content": "…"|[…], "timestamp": "…" }
 //!   ]
 //! }
 //! ```
 //!
-//! Note: Gemini may use `"gemini"` or `"model"` for assistant responses.
+//! Every version reads this, so it is what casr writes. Gemini CLI continues
+//! such a session in a `.jsonl` next to it.
+//!
+//! ## `.jsonl`
+//!
+//! A log: the fields above without `messages`, then messages and changes to
+//! what came before. See [`SessionFile::apply`].
 
+use std::collections::{HashMap, HashSet};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
 use anyhow::Context;
 use tracing::{debug, info, trace};
-use walkdir::WalkDir;
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
-    main_model, normalize_role, parse_timestamp, reindex_messages, truncate_title,
+    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
+    flatten_content, main_model, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
+use crate::providers::claude_code::typed_title;
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession, env_path};
 
 /// Gemini CLI provider implementation.
@@ -97,11 +114,126 @@ fn resolve_gemini_home(
     Some((home.join(".gemini"), name))
 }
 
+/// The file in a project's folder that holds the project's path.
+const PROJECT_ROOT_FILE: &str = ".project_root";
+
+/// The path of the project that a folder in `tmp` belongs to, if it says so.
+fn project_root(folder: &Path) -> Option<PathBuf> {
+    let root = std::fs::read_to_string(folder.join(PROJECT_ROOT_FILE)).ok()?;
+    let root = root.trim();
+    (!root.is_empty()).then(|| PathBuf::from(root))
+}
+
+/// Whether a text is a [`project_hash`], going by its form.
+fn is_project_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether a session file is in the folder of a project with one of these
+/// paths. `None` if the folder doesn't tell.
+#[must_use]
+pub fn is_session_of(session_file: &Path, workspaces: &[PathBuf]) -> Option<bool> {
+    // <folder>/chats/<file>
+    let folder = session_file.parent()?.parent()?;
+    if let Some(root) = project_root(folder) {
+        return Some(workspaces.contains(&root));
+    }
+    let name = folder.file_name()?.to_str()?;
+    is_project_hash(name).then(|| workspaces.iter().any(|ws| project_hash(ws) == name))
+}
+
+/// The folder in `tmp` where Gemini CLI looks for the sessions of a project.
+fn project_folder(tmp: &Path, workspace: &Path) -> PathBuf {
+    let named = std::fs::read_dir(tmp)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|folder| project_root(folder).is_some_and(|root| root == workspace));
+    let used_before = named.is_some();
+    // Gemini CLI takes over the sessions in this one when it first runs in the
+    // project. Older versions use it as it is.
+    let folder = named.unwrap_or_else(|| tmp.join(project_hash(workspace)));
+    debug!(
+        folder = %folder.display(),
+        workspace = %workspace.display(),
+        used_before,
+        "chose the Gemini project folder"
+    );
+    folder
+}
+
 impl Gemini {
-    /// Tmp directory where session hashes live.
+    /// The folder with a folder for each project.
     fn tmp_dir() -> Option<PathBuf> {
         gemini_home().map(|h| h.join("tmp"))
     }
+
+    /// The sessions of the project with one of these paths. `None` if there
+    /// are none, but a folder doesn't tell which project it belongs to.
+    #[must_use]
+    pub fn list_project_sessions(&self, workspaces: &[PathBuf]) -> Option<Vec<(String, PathBuf)>> {
+        let mut unclear = false;
+        let files: Vec<_> = session_files(self.session_roots())
+            .filter(|(_, path)| {
+                let is_theirs = is_session_of(path, workspaces);
+                unclear |= is_theirs.is_none();
+                is_theirs == Some(true)
+            })
+            .collect();
+        (!files.is_empty() || !unclear).then(|| current_sessions(files))
+    }
+}
+
+/// The session files in these `chats` folders, each with its name without
+/// `session-` and the extension. Subagents have theirs in folders below.
+fn session_files(chats_dirs: Vec<PathBuf>) -> impl Iterator<Item = (String, PathBuf)> {
+    chats_dirs
+        .into_iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.strip_prefix("session-")?;
+            let name = name
+                .strip_suffix(".jsonl")
+                .or_else(|| name.strip_suffix(".json"))?;
+            let name = name.to_string();
+            path.is_file().then_some((name, path))
+        })
+}
+
+/// What tells which file of a session is the current one. Gemini CLI continues
+/// a `.json` in a `.jsonl` and leaves the first where it is, and it copies the
+/// folders of older versions.
+fn currentness(path: &Path) -> (bool, Option<std::time::SystemTime>) {
+    let changed = path.metadata().and_then(|meta| meta.modified()).ok();
+    (is_log(path), changed)
+}
+
+/// The id and the current file of each session in `files`.
+fn current_sessions(files: impl IntoIterator<Item = (String, PathBuf)>) -> Vec<(String, PathBuf)> {
+    let mut sessions: Vec<(String, PathBuf)> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for (name, path) in files {
+        let header = FileHeader::read(&path).unwrap_or_default();
+        if header.is_subagent() {
+            continue;
+        }
+        let id = header.session_id.unwrap_or(name);
+        match by_id.get(&id) {
+            None => {
+                by_id.insert(id.clone(), sessions.len());
+                sessions.push((id, path));
+            }
+            Some(&known) => {
+                let known = &mut sessions[known].1;
+                if currentness(&path) > currentness(known) {
+                    *known = path;
+                }
+            }
+        }
+    }
+    sessions
 }
 
 impl Provider for Gemini {
@@ -126,10 +258,11 @@ impl Provider for Gemini {
             installed = true;
         }
 
-        if let Some(home) = gemini_home()
-            && home.is_dir()
+        // Antigravity CLI has its data in the folder above this one.
+        if let Some(tmp) = Self::tmp_dir()
+            && tmp.is_dir()
         {
-            evidence.push(format!("{} exists", home.display()));
+            evidence.push(format!("{} exists", tmp.display()));
             installed = true;
         }
 
@@ -148,7 +281,7 @@ impl Provider for Gemini {
         if !tmp.is_dir() {
             return vec![];
         }
-        // Each hash directory under tmp/ that has a chats/ subdirectory is a root.
+        // Each project's folder under tmp/ that has a chats/ folder is a root.
         std::fs::read_dir(&tmp)
             .into_iter()
             .flatten()
@@ -161,139 +294,64 @@ impl Provider for Gemini {
     }
 
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
-        let tmp = Self::tmp_dir()?;
-        if !tmp.is_dir() {
-            return Some(vec![]);
-        }
-
-        let mut sessions: Vec<(String, PathBuf)> = Vec::new();
-        for entry in WalkDir::new(&tmp)
-            .max_depth(3)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-
-            let Some(parent) = path.parent() else {
-                continue;
-            };
-            if parent.file_name().and_then(|n| n.to_str()) != Some("chats") {
-                continue;
-            }
-
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !(name.starts_with("session-") && name.ends_with(".json")) {
-                continue;
-            }
-
-            let session_id = session_id_from_file(path).unwrap_or_else(|| {
-                name.strip_prefix("session-")
-                    .and_then(|n| n.strip_suffix(".json"))
-                    .unwrap_or(name)
-                    .to_string()
-            });
-            sessions.push((session_id, path.to_path_buf()));
-        }
-
-        Some(sessions)
+        Some(current_sessions(session_files(self.session_roots())))
     }
 
     fn owns_session(&self, session_id: &str) -> Option<PathBuf> {
-        let tmp = Self::tmp_dir()?;
-        if !tmp.is_dir() {
-            return None;
-        }
+        // The name ends with the start of the id, or is the id in files that
+        // Gemini CLI didn't name.
+        let id_start: String = session_id.chars().take(8).collect();
+        let ending = format!("-{}", id_start.to_ascii_lowercase());
 
-        // Gemini sessions are at <hash>/chats/session-*.json.
-        //
-        // Real filename convention: session-YYYY-MM-DDThh-mm-<uuid_prefix8>.json
-        // so we cannot rely on exact filename == session_id.
-        let exact_name = format!("session-{session_id}.json");
-        let id_prefix = session_id
-            .chars()
-            .take(8)
-            .collect::<String>()
-            .to_ascii_lowercase();
-
-        for entry in WalkDir::new(&tmp)
-            .max_depth(3)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            let path = entry.path();
-            // Files must be in a chats/ directory.
-            if let Some(parent) = path.parent()
-                && parent.file_name().and_then(|n| n.to_str()) == Some("chats")
-                && let Some(name) = path.file_name().and_then(|n| n.to_str())
-            {
-                // Legacy-style exact filename.
-                if name == exact_name {
-                    debug!(path = %path.display(), "found Gemini session by exact filename");
-                    return Some(path.to_path_buf());
-                }
-
-                // Prefix-based lookup for modern filenames.
-                if !id_prefix.is_empty() {
-                    let name_lc = name.to_ascii_lowercase();
-                    if name_lc.ends_with(&format!("-{id_prefix}.json"))
-                        && session_id_from_file(path).as_deref() == Some(session_id)
-                    {
-                        debug!(path = %path.display(), "found Gemini session by UUID prefix + sessionId body match");
-                        return Some(path.to_path_buf());
-                    }
-                }
-            }
-        }
-        None
+        let found = session_files(self.session_roots())
+            .filter(|(name, path)| {
+                name == session_id
+                    || name.to_ascii_lowercase().ends_with(&ending)
+                        && FileHeader::read(path).is_some_and(|header| {
+                            !header.is_subagent()
+                                && header.session_id.as_deref() == Some(session_id)
+                        })
+            })
+            .map(|(_, path)| path)
+            .max_by_key(|path| currentness(path))?;
+        debug!(path = %found.display(), "found Gemini session");
+        Some(found)
     }
 
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         debug!(path = %path.display(), "reading Gemini session");
 
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("failed to open {}", path.display()))?;
-        let reader = std::io::BufReader::new(file);
-        let root: serde_json::Value = serde_json::from_reader(reader)
-            .with_context(|| format!("failed to parse JSON {}", path.display()))?;
+        let SessionFile {
+            header,
+            messages: records,
+            skipped_lines,
+            ..
+        } = SessionFile::read(path)?;
+        let text = |key: &str| {
+            let value = header.get(key)?.as_str()?;
+            (!value.trim().is_empty()).then(|| value.to_string())
+        };
 
         // Session-level fields.
-        let session_id = root
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .unwrap_or_else(|| {
-                // Derive from filename: session-<uuid>.json → <uuid>
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.strip_prefix("session-"))
-                    .unwrap_or("unknown")
-                    .to_string()
-            });
-
-        let project_hash = root
-            .get("projectHash")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let started_at = root.get("startTime").and_then(parse_timestamp);
-        let mut ended_at = root.get("lastUpdated").and_then(parse_timestamp);
-
-        // Parse messages array.
-        let msg_array = root
-            .get("messages")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let session_id = text("sessionId").unwrap_or_else(|| {
+            // Derive from filename: session-<uuid>.json → <uuid>
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("session-"))
+                .unwrap_or("unknown")
+                .to_string()
+        });
+        let project_hash = text("projectHash");
+        let started_at = header.get("startTime").and_then(parse_timestamp);
+        let mut ended_at = header.get("lastUpdated").and_then(parse_timestamp);
 
         let mut messages: Vec<CanonicalMessage> = Vec::new();
+        // The calls that have their result in the last answer.
+        let mut answered: HashSet<String> = HashSet::new();
 
-        for (i, msg) in msg_array.iter().enumerate() {
-            // Role: Gemini uses "type" field with "user" or "model".
+        for (i, msg) in records.iter().enumerate() {
+            // Gemini CLI writes "gemini" for answers. casr wrote "model" up to
+            // version 0.5.
             let role_str = msg
                 .get("type")
                 .or_else(|| msg.get("role"))
@@ -305,7 +363,17 @@ impl Provider for Gemini {
             let content_val = msg.get("content");
             let text = gemini_extract_text_content(msg, content_val);
             let tool_calls = gemini_extract_tool_calls(msg, content_val);
-            let tool_results = gemini_extract_tool_results(msg, content_val);
+            let mut tool_results = gemini_extract_tool_results(msg, content_val);
+
+            // Newer versions record results twice: with the call, and in the
+            // user message that sent them to the model.
+            if role == MessageRole::Assistant {
+                let ids = tool_results.iter().filter_map(|r| r.call_id.clone());
+                answered = ids.collect();
+            } else {
+                tool_results
+                    .retain(|r| !r.call_id.as_ref().is_some_and(|id| answered.contains(id)));
+            }
 
             if text.trim().is_empty() && tool_calls.is_empty() && tool_results.is_empty() {
                 trace!(index = i, "skipping empty Gemini message");
@@ -339,14 +407,20 @@ impl Provider for Gemini {
         reindex_messages(&mut messages);
         let model_name = main_model(&messages);
 
-        // Title from first user message.
-        let title = messages
-            .iter()
-            .find(|m| m.role == MessageRole::User)
-            .map(|m| truncate_title(&m.content, 100));
+        // Gemini CLI's own list shows the summary, too.
+        let title = text("summary")
+            .map(|summary| truncate_title(&summary, 100))
+            .or_else(|| typed_title(&messages, is_context_record));
 
-        // Workspace: try to extract from message content (project paths).
-        let workspace = extract_workspace_from_messages(&messages);
+        let folder = path.parent().and_then(Path::parent);
+        let folder_name = folder.and_then(|folder| folder.file_name()?.to_str());
+        let workspace = folder.and_then(project_root).or_else(|| {
+            let hash = project_hash.as_deref().into_iter().chain(folder_name);
+            extract_workspace_from_messages(
+                &messages,
+                hash.into_iter().find(|h| is_project_hash(h)),
+            )
+        });
 
         // Metadata.
         let mut metadata = serde_json::Map::new();
@@ -360,11 +434,13 @@ impl Provider for Gemini {
 
         debug!(
             session_id,
+            records = records.len(),
             messages = messages.len(),
+            skipped_lines,
             "Gemini session parsed"
         );
 
-        Ok(CanonicalSession {
+        let mut session = CanonicalSession {
             session_id,
             provider_slug: "gemini".to_string(),
             workspace,
@@ -375,7 +451,9 @@ impl Provider for Gemini {
             metadata: serde_json::Value::Object(metadata),
             source_path: path.to_path_buf(),
             model_name,
-        })
+        };
+        session.warn_of_skipped_lines(skipped_lines);
+        Ok(session)
     }
 
     fn write_session(
@@ -390,19 +468,13 @@ impl Provider for Gemini {
         let tmp_dir = Self::tmp_dir()
             .ok_or_else(|| anyhow::anyhow!("cannot determine Gemini tmp directory"))?;
 
-        // Use workspace hash for project directory, or a fallback hash.
         // Missing workspace falls back to the invoking cwd (never /tmp) so the
-        // session lands in the project bucket the user will resume from.
-        let workspace_buf = crate::model::effective_workspace(session);
-        let workspace_path = workspace_buf.as_path();
-        let hash = session
-            .metadata
-            .get("project_hash")
-            .or_else(|| session.metadata.get("projectHash"))
-            .and_then(serde_json::Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| project_hash(workspace_path));
-        let chats_dir = tmp_dir.join(&hash).join("chats");
+        // session lands in the project folder the user will resume from.
+        // Gemini CLI knows a project by its path without symlinks.
+        let workspace = crate::model::effective_workspace(session);
+        let workspace = workspace.canonicalize().unwrap_or(workspace);
+        let hash = project_hash(&workspace);
+        let chats_dir = project_folder(&tmp_dir, &workspace).join("chats");
         let filename = session_filename(&target_session_id, &now);
         let target_path = chats_dir.join(&filename);
 
@@ -451,12 +523,24 @@ impl Provider for Gemini {
                 entry["timestamp"] = serde_json::Value::String(t.clone());
             }
             // A native record has its own.
-            if native.is_null() && !msg.tool_calls.is_empty() {
-                entry["toolCalls"] =
-                    gemini_tool_calls(msg, ts.as_deref().unwrap_or(&start_time)).into();
+            if native.is_null() {
+                if !msg.tool_calls.is_empty() {
+                    entry["toolCalls"] =
+                        gemini_tool_calls(msg, ts.as_deref().unwrap_or(&start_time)).into();
+                }
+                if msg.role == MessageRole::Assistant
+                    && let Some(model) = msg.model()
+                {
+                    entry["model"] = model.into();
+                }
             }
 
             merge_gemini_extra_fields(&mut entry, native);
+            // Gemini CLI loses messages without an id when it goes on with the
+            // session in a log.
+            if !entry["id"].is_string() {
+                entry["id"] = uuid::Uuid::new_v4().to_string().into();
+            }
             json_messages.push(entry);
         }
 
@@ -494,13 +578,38 @@ impl Provider for Gemini {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities {
-            notes: Some(
-                "Current versions of Gemini CLI only find the session if they have not been used \
-                 in its folder before",
-            ),
-            ..ProviderCapabilities::FULL
-        }
+        ProviderCapabilities::FULL
+    }
+
+    fn translate_harness_records(&self, session: &mut CanonicalSession, target: &dyn Provider) {
+        let before = session.messages.len();
+        session.messages.retain_mut(|msg| {
+            // Messages of the program to the user. The model never sees them.
+            if matches!(&msg.role, MessageRole::Other(kind) if NOTICE_TYPES.contains(&kind.as_str()))
+            {
+                return false;
+            }
+            if msg.role != MessageRole::User || !msg.tool_results.is_empty() {
+                return true;
+            }
+            let text = msg.content.trim();
+            if let Some(context) = text.strip_prefix(HOOK_CONTEXT) {
+                let context = context.strip_suffix("</hook_context>").unwrap_or(context);
+                let notice = format!("Context from a hook:\n{}", context.trim());
+                msg.content = target.render_harness_context(&HarnessContext::Notice(notice));
+                msg.extra["synthetic"] = true.into();
+                return true;
+            }
+            // The date, the system and the files. The target adds its own.
+            !text.starts_with(SESSION_CONTEXT)
+        });
+        reindex_messages(&mut session.messages);
+        debug!(
+            before,
+            after = session.messages.len(),
+            target = target.slug(),
+            "translated Gemini harness records"
+        );
     }
 
     fn stores_tool_blocks(&self) -> bool {
@@ -516,13 +625,204 @@ impl Provider for Gemini {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn gemini_message_type(msg: &CanonicalMessage) -> String {
-    match msg.role {
-        MessageRole::User => "user".to_string(),
-        MessageRole::Assistant => "model".to_string(),
-        MessageRole::Tool => "tool".to_string(),
-        MessageRole::System => "system".to_string(),
-        MessageRole::Other(ref other) => other.clone(),
+/// Openers of the user messages that Gemini CLI writes itself.
+const SESSION_CONTEXT: &str = "<session_context>";
+const HOOK_CONTEXT: &str = "<hook_context>";
+
+/// Types of the messages that Gemini CLI shows to the user only.
+const NOTICE_TYPES: [&str; 3] = ["info", "warning", "error"];
+
+/// Whether a user message is one that Gemini CLI wrote.
+fn is_context_record(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with(SESSION_CONTEXT) || text.starts_with(HOOK_CONTEXT)
+}
+
+/// The type of a message. Gemini CLI fails to show a session with any other
+/// type, and passes only `user` and `gemini` on to the model.
+fn gemini_message_type(msg: &CanonicalMessage) -> &str {
+    match &msg.role {
+        MessageRole::Assistant => "gemini",
+        MessageRole::Other(kind) if NOTICE_TYPES.contains(&kind.as_str()) => kind,
+        _ => "user",
+    }
+}
+
+/// Whether a session file is a log (`.jsonl`) and not one object (`.json`).
+fn is_log(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+}
+
+/// The lines of a log that aren't empty.
+fn log_lines(reader: impl BufRead) -> impl Iterator<Item = std::io::Result<Vec<u8>>> {
+    reader
+        .split(b'\n')
+        .filter(|line| !line.as_ref().is_ok_and(|line| line.trim_ascii().is_empty()))
+}
+
+/// What a session file says about its session, for lookups.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileHeader {
+    session_id: Option<String>,
+    kind: Option<String>,
+}
+
+impl FileHeader {
+    fn read(path: &Path) -> Option<Self> {
+        let reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+        if !is_log(path) {
+            return serde_json::from_reader(reader).ok();
+        }
+        // It is the first line, unless that one is damaged.
+        log_lines(reader)
+            .map_while(Result::ok)
+            .take(8)
+            .filter_map(|line| serde_json::from_slice::<Self>(&line).ok())
+            .find(|header| header.session_id.is_some())
+    }
+
+    /// Gemini CLI doesn't list the sessions of subagents.
+    fn is_subagent(&self) -> bool {
+        self.kind.as_deref() == Some("subagent")
+    }
+}
+
+/// A session file, as Gemini CLI would load it.
+#[derive(Default)]
+struct SessionFile {
+    /// Everything but the messages.
+    header: serde_json::Map<String, serde_json::Value>,
+    messages: Vec<serde_json::Value>,
+    /// Where the message with an id is in `messages`. Only for logs.
+    by_id: HashMap<String, usize>,
+    skipped_lines: usize,
+}
+
+impl SessionFile {
+    fn read(path: &Path) -> anyhow::Result<Self> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        let reader = std::io::BufReader::new(file);
+        if is_log(path) {
+            let log = Self::from_log(reader)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            anyhow::ensure!(
+                !log.header.is_empty() || !log.messages.is_empty(),
+                "{} has no records of a Gemini CLI session",
+                path.display()
+            );
+            return Ok(log);
+        }
+
+        let root: serde_json::Value = serde_json::from_reader(reader)
+            .with_context(|| format!("failed to parse JSON {}", path.display()))?;
+        let mut file = Self::default();
+        if let serde_json::Value::Object(mut header) = root {
+            if let Some(serde_json::Value::Array(messages)) = header.remove("messages") {
+                file.messages = messages;
+            }
+            file.header = header;
+        }
+        Ok(file)
+    }
+
+    fn from_log(reader: impl BufRead) -> std::io::Result<Self> {
+        let mut log = Self::default();
+        for line in log_lines(reader) {
+            match serde_json::from_slice(&line?) {
+                Ok(record) => log.apply(record),
+                Err(_) => log.skipped_lines += 1,
+            }
+        }
+        Ok(log)
+    }
+
+    /// Apply one record, by the rules of `createJsonlRecordAccumulator` in
+    /// Gemini CLI 0.74 (`packages/core/src/services/chatRecordingService.ts`).
+    fn apply(&mut self, mut record: serde_json::Value) {
+        if let Some(id) = record["$rewindTo"].as_str() {
+            // The message goes, too. Everything does if there is no such one.
+            let kept = self.by_id.get(id).copied().unwrap_or(0);
+            self.messages.truncate(kept);
+            self.by_id.retain(|_, n| *n < kept);
+        } else if record["$patch"].is_object() {
+            self.patch(&record["$patch"]);
+        } else if record["id"].is_string() {
+            self.put(record);
+        } else if record["$set"].is_object() {
+            self.set(record["$set"].take());
+        } else if record["sessionId"].is_string() {
+            self.set(record);
+        }
+    }
+
+    /// Add a message, or replace the one with the same id.
+    fn put(&mut self, message: serde_json::Value) {
+        let id = message["id"].as_str().unwrap_or_default();
+        if let Some(&n) = self.by_id.get(id) {
+            self.messages[n] = message;
+        } else {
+            self.by_id.insert(id.to_string(), self.messages.len());
+            self.messages.push(message);
+        }
+    }
+
+    /// Set fields of the session, of which the messages can be one.
+    fn set(&mut self, fields: serde_json::Value) {
+        let serde_json::Value::Object(mut fields) = fields else {
+            return;
+        };
+        if let Some(serde_json::Value::Array(messages)) = fields.remove("messages") {
+            self.messages.clear();
+            self.by_id.clear();
+            for message in messages.into_iter().filter(|msg| msg["id"].is_string()) {
+                self.put(message);
+            }
+        }
+        self.header.extend(fields);
+    }
+
+    /// Change, remove and reorder messages.
+    fn patch(&mut self, patch: &serde_json::Value) {
+        let list = |key: &str| patch[key].as_array().into_iter().flatten();
+
+        for change in std::iter::once(patch).chain(list("updates")) {
+            let id = change["id"].as_str().unwrap_or_default();
+            let Some(message) = self.by_id.get(id).map(|&n| &mut self.messages[n]) else {
+                continue;
+            };
+            if let Some(content) = change.get("content") {
+                message["content"] = content.clone();
+            }
+            let Some(calls) = message
+                .get_mut("toolCalls")
+                .and_then(serde_json::Value::as_array_mut)
+            else {
+                continue;
+            };
+            for change in change["toolCalls"].as_array().into_iter().flatten() {
+                if let Some(result) = change.get("result")
+                    && let Some(call) = calls.iter_mut().find(|call| call["id"] == change["id"])
+                {
+                    call["result"] = result.clone();
+                }
+            }
+        }
+
+        let removed: HashSet<&str> = list("removeIds").filter_map(|id| id.as_str()).collect();
+        let order = list("orderIds").filter_map(|id| id.as_str()).enumerate();
+        let order: HashMap<&str, usize> = order.map(|(n, id)| (id, n)).collect();
+        if removed.is_empty() && order.is_empty() {
+            return;
+        }
+        let id = |msg: &serde_json::Value| msg["id"].as_str().unwrap_or_default().to_string();
+        self.messages
+            .retain(|msg| !removed.contains(id(msg).as_str()));
+        // Messages that aren't named stay in front.
+        self.messages
+            .sort_by_key(|msg| order.get(id(msg).as_str()).copied().map(|n| n + 1));
+        self.by_id = self.messages.iter().map(id).zip(0..).collect();
     }
 }
 
@@ -540,6 +840,9 @@ fn gemini_extract_text_content(
                         serde_json::Value::String(s) => text_parts.push(s.clone()),
                         serde_json::Value::Object(obj) => {
                             let block_type = obj.get("type").and_then(|v| v.as_str());
+                            if obj.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+                                continue;
+                            }
                             if (matches!(
                                 block_type,
                                 Some("text") | Some("input_text") | Some("output_text")
@@ -639,12 +942,25 @@ fn gemini_extract_tool_calls(
     content: Option<&serde_json::Value>,
 ) -> Vec<ToolCall> {
     let mut calls: Vec<ToolCall> = Vec::new();
+    let has_records = message["toolCalls"]
+        .as_array()
+        .is_some_and(|calls| !calls.is_empty());
 
     if let Some(serde_json::Value::Array(parts)) = content {
         for part in parts {
             let Some(obj) = part.as_object() else {
                 continue;
             };
+            // The call as it went to the API. `toolCalls` has it, too.
+            if let Some(call) = obj.get("functionCall")
+                && !has_records
+            {
+                calls.push(ToolCall {
+                    id: call["id"].as_str().map(ToString::to_string),
+                    name: call["name"].as_str().unwrap_or("unknown").to_string(),
+                    arguments: call["args"].clone(),
+                });
+            }
             if obj.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
                 continue;
             }
@@ -698,6 +1014,13 @@ fn gemini_extract_tool_results(
             let Some(obj) = part.as_object() else {
                 continue;
             };
+            if let Some(response) = obj.get("functionResponse") {
+                results.push(ToolResult {
+                    call_id: response["id"].as_str().map(ToString::to_string),
+                    content: function_response_text(response),
+                    is_error: is_failed_response(response),
+                });
+            }
             if obj.get("type").and_then(|v| v.as_str()) != Some("tool_result") {
                 continue;
             }
@@ -740,7 +1063,10 @@ fn gemini_extract_tool_results(
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string),
                 content: content_text,
-                is_error: obj.get("status").and_then(|v| v.as_str()) == Some("error"),
+                is_error: obj.get("status").and_then(|v| v.as_str()) == Some("error")
+                    || call
+                        .pointer("/result/0/functionResponse")
+                        .is_some_and(is_failed_response),
             });
         }
     }
@@ -748,44 +1074,44 @@ fn gemini_extract_tool_results(
     results
 }
 
+/// What the model got from a tool: a `functionResponse` as the Gemini API
+/// takes it.
+fn function_response_text(function_response: &serde_json::Value) -> String {
+    let response = &function_response["response"];
+    let text = response["output"].as_str().or(response["error"].as_str());
+    text.map_or_else(|| response.to_string(), ToString::to_string)
+}
+
+fn is_failed_response(function_response: &serde_json::Value) -> bool {
+    let response = &function_response["response"];
+    response["output"].is_null() && response["error"].is_string()
+}
+
+/// The result of a call as the model got it. `resultDisplay` is the one for
+/// the user, which is often only "Found 3 matching file(s)".
 fn gemini_tool_call_result_text(call: &serde_json::Value) -> String {
-    if let Some(s) = call.get("resultDisplay").and_then(|v| v.as_str())
-        && !s.trim().is_empty()
-    {
-        return s.to_string();
+    let display = || call["resultDisplay"].as_str().map(ToString::to_string);
+    let Some(result) = call.get("result").filter(|result| !result.is_null()) else {
+        return display().unwrap_or_default();
+    };
+
+    let parts = result.as_array().map_or(&[][..], Vec::as_slice);
+    let texts: Vec<String> = parts
+        .iter()
+        .filter_map(|part| match part.get("functionResponse") {
+            Some(response) => Some(function_response_text(response)),
+            None => part["text"].as_str().map(ToString::to_string),
+        })
+        .collect();
+    if !texts.is_empty() {
+        return texts.join("\n");
     }
 
-    if let Some(s) = call
-        .pointer("/result/0/functionResponse/response/output")
-        .and_then(|v| v.as_str())
-        && !s.trim().is_empty()
-    {
-        return s.to_string();
+    let flat = flatten_content(result);
+    if !flat.trim().is_empty() {
+        return flat;
     }
-
-    if let Some(s) = call
-        .pointer("/result/0/functionResponse/response/error")
-        .and_then(|v| v.as_str())
-        && !s.trim().is_empty()
-    {
-        return s.to_string();
-    }
-
-    if let Some(result) = call.get("result") {
-        // A tool that ran and said nothing.
-        if result.pointer("/0/functionResponse/response/output") == Some(&"".into()) {
-            return String::new();
-        }
-        let flat = flatten_content(result);
-        if !flat.trim().is_empty() {
-            return flat;
-        }
-        if let Ok(serialized) = serde_json::to_string(result) {
-            return serialized;
-        }
-    }
-
-    String::new()
+    display().unwrap_or_else(|| result.to_string())
 }
 
 /// The `content` of a message: the one from its `native` Gemini record if
@@ -882,8 +1208,25 @@ fn merge_gemini_extra_fields(entry: &mut serde_json::Value, extra: &serde_json::
 /// - `"# AGENTS.md instructions for /data/projects/foo"`
 /// - `"Working directory: /path/to/project"`
 /// - Any `/data/projects/X` reference
-fn extract_workspace_from_messages(messages: &[CanonicalMessage]) -> Option<PathBuf> {
+///
+/// With the project's `hash`, only the path that has it counts.
+fn extract_workspace_from_messages(
+    messages: &[CanonicalMessage],
+    hash: Option<&str>,
+) -> Option<PathBuf> {
     let scan_limit = messages.len().min(50);
+    if let Some(hash) = hash {
+        let ends_path = |c: char| c.is_whitespace() || "\"'`()<>,;".contains(c);
+        let mut seen: HashSet<&Path> = HashSet::new();
+        return messages[..scan_limit]
+            .iter()
+            .flat_map(|msg| msg.content.split(ends_path))
+            .filter(|word| word.starts_with('/'))
+            .flat_map(|word| Path::new(word.trim_end_matches(['.', ':'])).ancestors())
+            .find(|dir| seen.insert(dir) && project_hash(dir) == hash)
+            .map(Path::to_path_buf);
+    }
+
     for msg in &messages[..scan_limit] {
         // Look for /data/projects/ patterns (common convention).
         if let Some(idx) = msg.content.find("/data/projects/") {
@@ -944,24 +1287,13 @@ fn normalize_workspace_candidate(raw: &str) -> Option<PathBuf> {
     Some(candidate)
 }
 
-fn session_id_from_file(path: &Path) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct GeminiHeader {
-        #[serde(rename = "sessionId")]
-        session_id: Option<String>,
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(file);
-    let header: GeminiHeader = serde_json::from_reader(reader).ok()?;
-    header.session_id
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        Gemini, gemini_extract_tool_results, gemini_message_content, gemini_message_type,
-        gemini_tool_calls, merge_gemini_extra_fields, normalize_workspace_candidate, project_hash,
-        resolve_gemini_home, session_filename,
+        Gemini, PROJECT_ROOT_FILE, SessionFile, current_sessions, gemini_extract_tool_results,
+        gemini_message_content, gemini_message_type, gemini_tool_call_result_text,
+        gemini_tool_calls, is_session_of, merge_gemini_extra_fields, normalize_workspace_candidate,
+        project_folder, project_hash, resolve_gemini_home, session_filename, session_files,
     };
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -1134,34 +1466,29 @@ mod tests {
         assert_eq!(entry["content"], "hello");
     }
 
+    /// Gemini CLI 0.74 crashes on a session with any other type.
     #[test]
-    fn message_type_preserves_non_user_roles() {
-        let assistant = CanonicalMessage {
-            idx: 0,
-            role: MessageRole::Assistant,
-            content: String::new(),
-            timestamp: None,
-            author: None,
-            tool_calls: vec![],
-            tool_results: vec![],
-            extra: serde_json::Value::Null,
-        };
-        let tool = CanonicalMessage {
-            role: MessageRole::Tool,
-            ..assistant.clone()
-        };
-        let system = CanonicalMessage {
-            role: MessageRole::System,
-            ..assistant.clone()
-        };
-        let other = CanonicalMessage {
-            role: MessageRole::Other("reviewer".to_string()),
-            ..assistant
-        };
-
-        assert_eq!(gemini_message_type(&tool), "tool");
-        assert_eq!(gemini_message_type(&system), "system");
-        assert_eq!(gemini_message_type(&other), "reviewer");
+    fn only_types_that_gemini_knows_are_written() {
+        for (role, expected) in [
+            (MessageRole::User, "user"),
+            (MessageRole::Assistant, "gemini"),
+            (MessageRole::Tool, "user"),
+            (MessageRole::System, "user"),
+            (MessageRole::Other("reviewer".to_string()), "user"),
+            (MessageRole::Other("info".to_string()), "info"),
+        ] {
+            let msg = CanonicalMessage {
+                idx: 0,
+                role,
+                content: String::new(),
+                timestamp: None,
+                author: None,
+                tool_calls: vec![],
+                tool_results: vec![],
+                extra: serde_json::Value::Null,
+            };
+            assert_eq!(gemini_message_type(&msg), expected, "{:?}", msg.role);
+        }
     }
 
     #[test]
@@ -1533,33 +1860,304 @@ mod tests {
         assert_eq!(content.as_str().unwrap(), "Simple text");
     }
 
-    #[test]
-    fn writer_user_type_is_user() {
-        let msg = CanonicalMessage {
-            idx: 0,
-            role: MessageRole::User,
-            content: String::new(),
-            timestamp: None,
-            author: None,
-            tool_calls: vec![],
-            tool_results: vec![],
-            extra: serde_json::Value::Null,
-        };
-        assert_eq!(gemini_message_type(&msg), "user");
+    // -----------------------------------------------------------------------
+    // Logs (`.jsonl`)
+    // -----------------------------------------------------------------------
+
+    /// The ids of the messages that are left after these records.
+    fn ids_after(records: &[serde_json::Value]) -> Vec<String> {
+        let mut log = SessionFile::default();
+        for record in records {
+            log.apply(record.clone());
+            // The index has to stay right for the records after this one.
+            assert_eq!(log.by_id.len(), log.messages.len(), "{record}");
+            for (id, n) in &log.by_id {
+                assert_eq!(log.messages[*n]["id"], **id, "{record}");
+            }
+        }
+        let id = |msg: &serde_json::Value| msg["id"].as_str().unwrap().to_string();
+        log.messages.iter().map(id).collect()
     }
 
     #[test]
-    fn writer_assistant_type_is_model() {
-        let msg = CanonicalMessage {
-            idx: 0,
-            role: MessageRole::Assistant,
-            content: String::new(),
-            timestamp: None,
-            author: None,
-            tool_calls: vec![],
-            tool_results: vec![],
-            extra: serde_json::Value::Null,
+    fn a_log_is_read_by_geminis_rules() {
+        let msg = |id: &str| json!({"id": id, "type": "user", "content": id});
+        let abc = [msg("a"), msg("b"), msg("c")];
+        let after = |record: serde_json::Value| ids_after(&[&abc[..], &[record]].concat());
+
+        assert_eq!(after(msg("b")), ["a", "b", "c"], "replaced, not added");
+        assert_eq!(after(json!({"$rewindTo": "b"})), ["a"]);
+        assert!(after(json!({"$rewindTo": "a"})).is_empty());
+        assert!(after(json!({"$rewindTo": "unknown"})).is_empty());
+        assert_eq!(after(json!({"$patch": {"removeIds": ["b"]}})), ["a", "c"]);
+        let order = json!({"$patch": {"orderIds": ["c", "unknown", "a"]}});
+        assert_eq!(after(order), ["b", "c", "a"], "the others stay in front");
+        let messages = json!({"$set": {"messages": [msg("x"), {"content": "no id"}]}});
+        assert_eq!(after(messages), ["x"]);
+        assert_eq!(after(json!({"$set": {"summary": "s"}})), ["a", "b", "c"]);
+        for unknown in [json!({"$new": 1}), json!([1]), json!("a"), json!(null)] {
+            assert_eq!(after(unknown), ["a", "b", "c"]);
+        }
+
+        // A message can come again after it was taken back.
+        let again = [&abc[..], &[json!({"$rewindTo": "b"}), msg("c"), msg("b")]].concat();
+        assert_eq!(ids_after(&again), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn a_patch_changes_contents_and_results() {
+        let mut log = SessionFile::default();
+        let call = |id: &str| json!({"id": id, "result": "old"});
+        log.apply(json!({"id": "a", "content": "one", "toolCalls": [call("t1"), call("t2")]}));
+        log.apply(json!({"id": "b", "content": "two"}));
+        log.apply(json!({"$patch": {"id": "b", "content": "2"}}));
+        log.apply(json!({"$patch": {"updates": [
+            {"id": "a", "toolCalls": [{"id": "t2", "result": "new"}, {"id": "t1"}]},
+            {"id": "b", "toolCalls": [{"id": "t1", "result": "no such call"}]},
+            {"id": "unknown", "content": "3"},
+        ]}}));
+        assert_eq!(
+            log.messages,
+            [
+                json!({"id": "a", "content": "one", "toolCalls": [
+                    {"id": "t1", "result": "old"}, {"id": "t2", "result": "new"},
+                ]}),
+                json!({"id": "b", "content": "2"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_damaged_log_keeps_its_good_lines() {
+        let log = b"{\"sessionId\": \"s\", \"projectHash\": \"h\"}\n\n\xff\xfe\n{\"id\": \"a\"}\r\n{\"id\": \"b\"";
+        let log = SessionFile::from_log(&log[..]).unwrap();
+        assert_eq!(log.header["sessionId"], "s");
+        assert_eq!(log.messages, [json!({"id": "a"})]);
+        assert_eq!(log.skipped_lines, 2);
+    }
+
+    #[test]
+    fn a_log_without_any_record_of_gemini_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session-x.jsonl");
+        for content in ["", "garbage\n", "{\"other\": 1}\n"] {
+            std::fs::write(&path, content).unwrap();
+            assert!(Gemini.read_session(&path).is_err(), "{content:?}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tool results, context and folders
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_result_is_what_the_model_got() {
+        let text = |call: serde_json::Value| gemini_tool_call_result_text(&call);
+        let output = json!([{"functionResponse": {"response": {"output": "a.rs\nb.rs"}}}]);
+        assert_eq!(
+            text(json!({"resultDisplay": "Found 2 matching file(s)", "result": output})),
+            "a.rs\nb.rs"
+        );
+        let empty = json!([{"functionResponse": {"response": {"output": ""}}}]);
+        assert_eq!(text(json!({"resultDisplay": "Done", "result": empty})), "");
+        let several =
+            json!([{"functionResponse": {"response": {"output": "one"}}}, {"text": "two"}]);
+        assert_eq!(text(json!({"result": several})), "one\ntwo");
+        let other = json!([{"functionResponse": {"response": {"rows": 3}}}]);
+        assert_eq!(text(json!({"result": other})), r#"{"rows":3}"#);
+        assert_eq!(
+            text(json!({"resultDisplay": "shown", "result": null})),
+            "shown"
+        );
+        assert_eq!(text(json!({"resultDisplay": {"fileDiff": "…"}})), "");
+    }
+
+    /// Newer versions record calls and results a second time, in the form
+    /// they went to the API.
+    #[test]
+    fn calls_and_results_count_once() {
+        let response = |id: &str, response: serde_json::Value| json!({"functionResponse": {"id": id, "name": "read", "response": response}});
+        let call =
+            |id: &str| json!({"functionCall": {"id": id, "name": "read", "args": {"n": id}}});
+        let session = read_gemini_json(
+            &json!({"sessionId": "s", "messages": [
+                {"type": "user", "content": "Q"},
+                {
+                    "type": "gemini",
+                    "content": [{"text": "secret", "thought": true}, {"text": "A"}, call("t1")],
+                    "toolCalls": [{"id": "t1", "name": "read", "args": {"n": "t1"},
+                                   "result": [response("t1", json!({"output": "one"}))]}],
+                },
+                {"type": "user", "content": [response("t1", json!({"output": "one"}))]},
+                // Only in this form.
+                {"type": "gemini", "content": [call("t2")]},
+                {"type": "user", "content": [response("t2", json!({"error": "no"})), {"text": "More"}]},
+            ]})
+            .to_string(),
+        );
+
+        let summary: Vec<_> = session
+            .messages
+            .iter()
+            .map(|msg| {
+                let calls: Vec<_> = msg
+                    .tool_calls
+                    .iter()
+                    .map(|c| c.arguments["n"].clone())
+                    .collect();
+                let results: Vec<_> = msg
+                    .tool_results
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.call_id.as_deref().unwrap(),
+                            r.content.as_str(),
+                            r.is_error,
+                        )
+                    })
+                    .collect();
+                (msg.content.as_str(), calls, results)
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("Q", vec![], vec![]),
+                ("A", vec![json!("t1")], vec![("t1", "one", false)]),
+                ("", vec![json!("t2")], vec![]),
+                ("More", vec![], vec![("t2", "no", true)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_title_is_the_summary_or_what_the_user_typed() {
+        let title = |summary: &str| {
+            let session = json!({"sessionId": "s", "summary": summary, "messages": [
+                {"type": "user", "content": "<session_context>\nThis is the Gemini CLI."},
+                {"type": "user", "content": "<hook_context>from a hook</hook_context>"},
+                {"type": "user", "content": "Fix the parser"},
+            ]});
+            read_gemini_json(&session.to_string()).title.unwrap()
         };
-        assert_eq!(gemini_message_type(&msg), "model");
+        assert_eq!(title("Parser repair"), "Parser repair");
+        assert_eq!(title(" "), "Fix the parser");
+    }
+
+    #[test]
+    fn other_tools_get_only_what_the_model_saw_of_the_conversation() {
+        let mut session = read_gemini_json(
+            &json!({"sessionId": "s", "messages": [
+                {"type": "user", "content": "<session_context>\nThis is the Gemini CLI."},
+                {"type": "user", "content": "<hook_context>Use tabs.</hook_context>"},
+                {"type": "user", "content": "Fix the parser"},
+                {"type": "info", "content": "Update available"},
+                {"type": "error", "content": "Quota exceeded"},
+                {"type": "gemini", "content": "Done."},
+            ]})
+            .to_string(),
+        );
+        Gemini.translate_harness_records(&mut session, &crate::providers::vibe::Vibe);
+        let texts: Vec<_> = session
+            .messages
+            .iter()
+            .map(|m| (m.idx, m.content.as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                (0, "Context from a hook:\nUse tabs."),
+                (1, "Fix the parser"),
+                (2, "Done."),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_projects_folder_is_the_one_that_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path();
+        let hash_folder = tmp.join(project_hash(Path::new("/work/app")));
+        assert_eq!(project_folder(tmp, Path::new("/work/app")), hash_folder);
+
+        for (folder, root) in [("app", "/other/app\n"), ("app-1", "/work/app"), ("bin", "")] {
+            std::fs::create_dir(tmp.join(folder)).unwrap();
+            std::fs::write(tmp.join(folder).join(PROJECT_ROOT_FILE), root).unwrap();
+        }
+        assert_eq!(
+            project_folder(tmp, Path::new("/work/app")),
+            tmp.join("app-1")
+        );
+
+        let is_theirs = |folder: &Path| {
+            is_session_of(
+                &folder.join("chats/session-x.json"),
+                &["/x".into(), "/work/app".into()],
+            )
+        };
+        assert_eq!(is_theirs(&tmp.join("app-1")), Some(true));
+        assert_eq!(is_theirs(&tmp.join("app")), Some(false));
+        assert_eq!(is_theirs(&hash_folder), Some(true));
+        assert_eq!(
+            is_theirs(&tmp.join(project_hash(Path::new("/y")))),
+            Some(false)
+        );
+        assert_eq!(is_theirs(&tmp.join("bin")), None);
+    }
+
+    #[test]
+    fn the_projects_hash_tells_which_path_is_the_workspace() {
+        let workspace = |hash: &str, prompt: &str| {
+            let session = json!({"sessionId": "s", "projectHash": hash, "messages": [
+                {"type": "user", "content": "Compare /data/projects/tool with `/data/projects/app/src/main.rs`."},
+                {"type": "user", "content": prompt},
+            ]});
+            read_gemini_json(&session.to_string()).workspace
+        };
+        let hash = project_hash(Path::new("/data/projects/app"));
+        assert_eq!(workspace(&hash, "Go"), Some("/data/projects/app".into()));
+        // No path has this hash, so all of them are the wrong ones.
+        let unknown = project_hash(Path::new("/srv/x"));
+        assert_eq!(workspace(&unknown, "Go"), None);
+        assert_eq!(workspace(&unknown, "See /srv/x."), Some("/srv/x".into()));
+        // Nothing to check against.
+        assert_eq!(workspace("abc", "Go"), Some("/data/projects/tool".into()));
+    }
+
+    #[test]
+    fn a_session_in_several_files_is_listed_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |folder: &str, name: &str, content: &str, minute: u64| {
+            let dir = tmp.path().join(folder).join("chats");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, content).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(minute * 60);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+            path
+        };
+        let json = r#"{"sessionId": "one", "messages": []}"#;
+        let log = r#"{"sessionId": "one", "projectHash": "h"}"#;
+        file("hash", "session-1.json", json, 1);
+        file("app", "session-1.json", json, 9);
+        let current = file("app", "session-1.jsonl", log, 5);
+        file(
+            "app",
+            "session-2.jsonl",
+            r#"{"sessionId": "two", "kind": "subagent"}"#,
+            1,
+        );
+        file("app", "logs.json", json, 1);
+        let unnamed = file("app", "session-3.json", "{}", 1);
+        file("app", "session-4.jsonl.tmp", log, 99);
+
+        let chats = ["hash", "app"].map(|folder| tmp.path().join(folder).join("chats"));
+        let mut sessions = current_sessions(session_files(chats.to_vec()));
+        sessions.sort();
+        assert_eq!(
+            sessions,
+            [("3".to_string(), unnamed), ("one".to_string(), current)]
+        );
     }
 }

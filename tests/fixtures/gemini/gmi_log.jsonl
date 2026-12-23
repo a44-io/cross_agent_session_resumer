@@ -1,0 +1,21 @@
+{"sessionId":"5b9bdc33-f0f1-4605-aa84-5748ea474267","projectHash":"936c7f62faaafbabe9b346a4b28f7d6a98dd7cbc83afd2cb6a2afa392b999434","startTime":"2026-12-20T10:00:00.000Z","lastUpdated":"2026-12-20T10:00:00.000Z","kind":"main"}
+{"id":"d04923d38bb0f6017037e74183378ef4","timestamp":"2026-12-20T10:00:00.000Z","type":"user","content":[{"text":"<session_context>\nThis is the Gemini CLI. We are setting up the context for our chat.\nMy operating system is: linux\n- **Workspace Directories:**\n  - /data/projects/demo\n</session_context>"}]}
+{"$set":{"lastUpdated":"2026-12-20T10:00:00.000Z"}}
+{"id":"info-1","timestamp":"2026-12-20T10:00:00.500Z","type":"info","content":"Update available"}
+{"id":"abandoned-1","timestamp":"2026-12-20T10:00:01.000Z","type":"user","content":[{"text":"Delete the note"}]}
+{"id":"abandoned-2","timestamp":"2026-12-20T10:00:02.000Z","type":"gemini","content":"Deleted.","thoughts":[],"model":"gemini-2.5-flash"}
+{"$rewindTo":"abandoned-1"}
+{"id":"94cab881-0666-4133-83f6-4dbe43d8e630","timestamp":"2026-12-20T10:01:00.000Z","type":"user","content":[{"text":"Read the note"}]}
+{"$set":{"lastUpdated":"2026-12-20T10:01:00.000Z"}}
+{"id":"aa4ac65a-fc45-490b-ba75-cddbf3dcdcbc","timestamp":"2026-12-20T10:01:05.000Z","type":"gemini","content":"I will read it.","thoughts":[],"tokens":{"input":5,"output":3,"cached":0,"thoughts":0,"tool":0,"total":8},"model":"gemini-2.5-flash"}
+{"$set":{"lastUpdated":"2026-12-20T10:01:05.000Z"}}
+{"id":"aa4ac65a-fc45-490b-ba75-cddbf3dcdcbc","timestamp":"2026-12-20T10:01:05.000Z","type":"gemini","content":"I will read it.","thoughts":[],"tokens":{"input":5,"output":3,"cached":0,"thoughts":0,"tool":0,"total":8},"model":"gemini-2.5-flash","toolCalls":[{"id":"read_file__call-1","name":"read_file","args":{"file_path":"note.txt"},"status":"scheduled","timestamp":"2026-12-20T10:01:05.000Z","displayName":"ReadFile","description":"note.txt","renderOutputAsMarkdown":true}]}
+{"id":"aa4ac65a-fc45-490b-ba75-cddbf3dcdcbc","timestamp":"2026-12-20T10:01:05.000Z","type":"gemini","content":"I will read it.","thoughts":[],"tokens":{"input":5,"output":3,"cached":0,"thoughts":0,"tool":0,"total":8},"model":"gemini-2.5-flash","toolCalls":[{"id":"read_file__call-1","name":"read_file","args":{"file_path":"note.txt"},"status":"success","timestamp":"2026-12-20T10:01:05.100Z","displayName":"ReadFile","description":"note.txt","renderOutputAsMarkdown":true,"result":[{"functionResponse":{"id":"read_file__call-1","name":"read_file","response":{"output":"a note\n"}}}],"resultDisplay":""}]}
+{"id":"a301c6a9-0303-4d0e-8f43-ac0fb9dc7448","timestamp":"2026-12-20T10:01:06.000Z","type":"user","content":[{"functionResponse":{"id":"read_file__call-1","name":"read_file","response":{"output":"a note\n"}}}]}
+{"$set":{"lastUpdated":"2026-12-20T10:01:06.000Z"}}
+{"id":"33eef2e9-98a3-4dd0-816e-640c7834f018","timestamp":"2026-12-20T10:01:07.000Z","type":"gemini","content":"It says: a note.","thoughts":[],"tokens":{"input":5,"output":3,"cached":0,"thoughts":0,"tool":0,"total":8},"model":"gemini-2.5-flash"}
+{"$set":{"lastUpdated":"2026-12-20T10:01:07.000Z"}}
+{"$set":{"summary":"Read a note","memoryScratchpad":{"version":1,"workflowSummary":"read_file | paths note.txt","toolSequence":["read_file"],"touchedPaths":["note.txt"]}}}
+{"$set":{"sessionId":"5b9bdc33-f0f1-4605-aa84-5748ea474267"}}
+{"$patch":{"updates":[{"id":"aa4ac65a-fc45-490b-ba75-cddbf3dcdcbc","content":[{"text":"I will read it."},{"functionCall":{"id":"read_file__call-1","name":"read_file","args":{"file_path":"note.txt"}}}]},{"id":"33eef2e9-98a3-4dd0-816e-640c7834f018","content":[{"text":"It says: a note."}]}]}}
+{"$set":{"lastUpdated":"2026-12-20T10:01:08.000Z"}}

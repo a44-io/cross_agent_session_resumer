@@ -17,7 +17,7 @@ use tracing_subscriber::EnvFilter;
 
 use casr::discovery::ProviderRegistry;
 use casr::pipeline::{ConversionPipeline, ConvertOptions};
-use casr::providers::{Provider, opencode::OpenCode};
+use casr::providers::{Provider, gemini::Gemini, opencode::OpenCode};
 use casr::responses::{
     self, ErrorEnvelope, InfoResponse, ListEnvelope, ListItem, ProviderInfo, ResumeSuccess,
 };
@@ -773,34 +773,6 @@ fn cmd_list(
         count
     }
 
-    fn gemini_tool_uses_from_file(path: &Path) -> usize {
-        let Ok(content) = std::fs::read_to_string(path) else {
-            return 0;
-        };
-        let Ok(root) = serde_json::from_str::<serde_json::Value>(&content) else {
-            return 0;
-        };
-        let mut count: usize = 0;
-        if let Some(messages) = root.get("messages").and_then(|v| v.as_array()) {
-            for msg in messages {
-                if let Some(parts) = msg.get("content").and_then(|v| v.as_array()) {
-                    count = count.saturating_add(
-                        parts
-                            .iter()
-                            .filter(|part| {
-                                part.get("type").and_then(|v| v.as_str()) == Some("tool_use")
-                            })
-                            .count(),
-                    );
-                }
-                if let Some(tool_calls) = msg.get("toolCalls").and_then(|v| v.as_array()) {
-                    count = count.saturating_add(tool_calls.len());
-                }
-            }
-        }
-        count
-    }
-
     fn claude_tool_uses_from_file(path: &Path) -> usize {
         let Ok(file) = std::fs::File::open(path) else {
             return 0;
@@ -879,7 +851,6 @@ fn cmd_list(
     fn tool_uses_from_source_file(provider_slug: &str, path: &Path) -> usize {
         match provider_slug {
             "codex" => codex_tool_uses_from_file(path),
-            "gemini" => gemini_tool_uses_from_file(path),
             "claude-code" => claude_tool_uses_from_file(path),
             "factory" => factory_tool_uses_from_file(path),
             _ => 0,
@@ -1072,27 +1043,8 @@ fn cmd_list(
                 })
             }
             "gemini" => {
-                let observed_hash = path
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str());
-                match observed_hash {
-                    Some(hash)
-                        if spellings
-                            .iter()
-                            .any(|s| casr::providers::gemini::project_hash(s) == hash) =>
-                    {
-                        true
-                    }
-                    Some(hash)
-                        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) =>
-                    {
-                        false
-                    }
-                    // Keep fixture/legacy layouts permissive.
-                    _ => true,
-                }
+                // Keep fixture/legacy layouts permissive.
+                casr::providers::gemini::is_session_of(path, &spellings).unwrap_or(true)
             }
             _ => true,
         }
@@ -1156,69 +1108,7 @@ fn cmd_list(
                 }
                 Some(sessions)
             }
-            "gemini" => {
-                let tmp_root = casr::providers::gemini::gemini_home()?.join("tmp");
-                // Collect the chats dir of every workspace spelling that has
-                // one; only when none exists do the legacy fallbacks apply.
-                let mut chats_dirs: Vec<PathBuf> = Vec::new();
-                for spelling in workspace_spellings(ws.as_path()) {
-                    let dir = tmp_root
-                        .join(casr::providers::gemini::project_hash(&spelling))
-                        .join("chats");
-                    if dir.is_dir() && !chats_dirs.contains(&dir) {
-                        chats_dirs.push(dir);
-                    }
-                }
-                if chats_dirs.is_empty() {
-                    // Fallback to generic provider enumeration when tmp/ has
-                    // legacy/non-hash chat roots (fixtures or older layouts).
-                    // Otherwise, return empty early to avoid an expensive scan.
-                    let has_legacy_chat_roots =
-                        std::fs::read_dir(&tmp_root).ok().is_some_and(|entries| {
-                            entries.flatten().any(|entry| {
-                                let path = entry.path();
-                                if !path.is_dir() || !path.join("chats").is_dir() {
-                                    return false;
-                                }
-                                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                                    return true;
-                                };
-                                !(name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit()))
-                            })
-                        });
-                    return if has_legacy_chat_roots {
-                        None
-                    } else {
-                        Some(vec![])
-                    };
-                }
-
-                let mut sessions: Vec<(String, PathBuf)> = Vec::new();
-                for chats_dir in &chats_dirs {
-                    let Ok(entries) = std::fs::read_dir(chats_dir) else {
-                        continue;
-                    };
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if !path.is_file() {
-                            continue;
-                        }
-                        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                            continue;
-                        };
-                        if !(name.starts_with("session-") && name.ends_with(".json")) {
-                            continue;
-                        }
-                        let session_id = name
-                            .strip_prefix("session-")
-                            .and_then(|n| n.strip_suffix(".json"))
-                            .unwrap_or(name)
-                            .to_string();
-                        sessions.push((session_id, path));
-                    }
-                }
-                Some(sessions)
-            }
+            "gemini" => Gemini.list_project_sessions(&workspace_spellings(ws.as_path())),
             _ => None,
         }
     }

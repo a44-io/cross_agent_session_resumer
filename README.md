@@ -301,7 +301,7 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 |---|---|---|---|---|---|---|
 | Claude Code | `cc` | `claude-code` | Yes | Yes | Yes | `claude --resume <session-id>` |
 | Codex | `cod` | `codex` | Yes | Yes | Yes | `codex resume <session-id>` |
-| Gemini CLI (legacy) | `gmi` | `gemini` | Yes | Yes | Yes, in folders new to Gemini | `gemini --resume <session-id>` |
+| Gemini CLI (legacy) | `gmi` | `gemini` | Yes | Yes | Yes | `gemini --resume <session-id>` |
 | Antigravity CLI | `agy` | `antigravity` | Yes | **No** | Yes, its own sessions | `agy --conversation <uuid>` |
 | Cursor | `cur` | `cursor` | Yes | Yes | No | `cursor .` |
 | Cline | `cln` | `cline` | Yes | Yes | No | `code .` |
@@ -321,7 +321,7 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 
 Anywhere casr takes a provider (`resume <target>`, `--source`, `list --provider`), it accepts the alias, the slug, or a common spelling. Matching ignores case and treats `_` and spaces as `-`. These extra names are mapped: `claude` → `claude-code`, `codex-cli` → `codex`, `gemini-cli` → `gemini`, `antigravity-cli` → `antigravity`, `grok-build` and `grok-cli` → `grok`.
 
-A provider counts as installed when its binary is on `PATH` or its data directory exists. `casr providers` shows the evidence for each.
+A provider counts as installed when its binary is on `PATH` or its data directory exists. For Gemini CLI that is `~/.gemini/tmp`, because Antigravity CLI uses `~/.gemini`, too. `casr providers` shows the evidence for each.
 
 ### Where sessions live
 
@@ -329,7 +329,7 @@ A provider counts as installed when its binary is on `PATH` or its data director
 |---|---|---|
 | Claude Code | `~/.claude/projects/<project-key>/<session-id>.jsonl`, where `<project-key>` is the workspace path with every non-alphanumeric character replaced by `-` | `CLAUDE_HOME`, then Claude Code's own `CLAUDE_CONFIG_DIR` (each replaces `~/.claude`) |
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (compressed `.jsonl.zst` and legacy `.json` also read), and the thread index `~/.codex/state_*.sqlite` | `CODEX_HOME` (replaces `~/.codex`) |
-| Gemini CLI | `~/.gemini/tmp/<sha256-of-workspace-path>/chats/session-*.json` | `GEMINI_HOME` (replaces `~/.gemini`), then Gemini CLI's own `GEMINI_CLI_HOME` (replaces the home folder, so sessions are in `$GEMINI_CLI_HOME/.gemini`) |
+| Gemini CLI | `~/.gemini/tmp/<project>/chats/session-*.jsonl` (`.json` in older versions), where `<project>` is a short name or, in older versions, the SHA-256 of the workspace path | `GEMINI_HOME` (replaces `~/.gemini`), then Gemini CLI's own `GEMINI_CLI_HOME` (replaces the home folder, so sessions are in `$GEMINI_CLI_HOME/.gemini`) |
 | Antigravity CLI | `~/.gemini/antigravity-cli/conversations/<uuid>.db` plus `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `GEMINI_HOME` (shared with Gemini CLI). For casr only: `agy` has no variable that moves its conversations (checked with 1.6.1) |
 | Cursor | `~/.config/Cursor/User/globalStorage/state.vscdb`, or `~/Library/Application Support/Cursor/...` on macOS | `CURSOR_HOME` (the Cursor config directory) |
 | Cline | `<editor>/User/globalStorage/saoudrizwan.claude-dev/tasks/<task-id>/`, where `<editor>` is VS Code, VS Code Insiders, VSCodium or Cursor | `CLINE_HOME` (the `saoudrizwan.claude-dev` directory) |
@@ -354,7 +354,7 @@ Overrides also let you test conversions safely. Point the provider homes at a te
 - **Grok Build** sessions are written as the native session folder (`updates.jsonl` plus `summary.json`) under `~/.grok/sessions/<percent-encoded-cwd>/<uuid>/`.
 - **Cursor, Cline** have no "resume this session ID" command, so casr prints a command that opens the tool. **Aider** loads its whole chat history file. **Amp** is resumed by referencing the thread in a new prompt, and casr writes the thread to a local file only.
 - **ChatGPT**: the command opens chatgpt.com, which doesn't have conversations that casr wrote for the macOS app.
-- **Vibe, OpenClaw, ClawdBot, Gemini CLI**: casr writes the format of older versions. Current Vibe looks for other folder names. Current OpenClaw, which ClawdBot was renamed to, keeps sessions in a database and has no `--resume`. Current Gemini CLI finds the session only if it has not been used in that folder before. This comes from their docs and source code, not from running them.
+- **Vibe, OpenClaw, ClawdBot**: casr writes the format of older versions. Current Vibe looks for other folder names. Current OpenClaw, which ClawdBot was renamed to, keeps sessions in a database and has no `--resume`. This comes from their docs and source code, not from running them.
 
 ---
 
@@ -848,7 +848,7 @@ Every provider implements one trait, `Provider` in `src/providers/mod.rs`, and t
 2. **Resolve the source.** Find the provider and file that own the session ID (see [Session Resolution](#session-resolution)). Then ask the target whether it can take a session at all (`Provider::check_target`), unless the session is already its own.
 3. **Read** the source file into a `CanonicalSession`.
 4. **Settle the workspace.** `--workspace` wins and is made absolute (warning if the folder doesn't exist). Otherwise the recorded workspace is kept. If the source recorded none, casr uses the current folder and warns that cwd-keyed tools such as Claude Code must then be resumed from that folder.
-5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Claude Code, Codex, Antigravity and Pi-Agent implement this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation). Then put tool results where the target has them: with their calls for Gemini and Grok (`Provider::keeps_results_with_calls`), in a message of their own right after for all others.
+5. **Translate harness records.** For cross-provider conversions, call `source.translate_harness_records(&mut session, target)`. Claude Code, Codex, Gemini CLI, Antigravity and Pi-Agent implement this today, and for other sources it does nothing. See [Harness Record Translation](#harness-record-translation). Then put tool results where the target has them: with their calls for Gemini and Grok (`Provider::keeps_results_with_calls`), in a message of their own right after for all others.
 6. **Validate.** Errors stop the conversion with `ValidationError`, warnings are collected, and info notes are logged at debug level. See [Validation Rules](#validation-rules). Then ask the target about this session (`Provider::check_session`). Only OpenCode has a condition, that the workspace folder exists.
 7. **Enrich.** With `--enrich`, prepend a conversion notice and a recent-conversation snapshot as synthetic system messages.
 8. **Dry run stops here** and reports the message count and warnings.
@@ -895,6 +895,14 @@ fn render_harness_context(&self, context: &HarnessContext) -> String { context.p
 | Every other `isMeta` record (the `!` caveat, reminders, skill bodies, injected tool docs) | Dropped |
 
 A session that never changed folders gets no working-directory records. Same-provider conversions (Claude Code to Claude Code) keep every record as it was.
+
+### Gemini CLI source
+
+| Gemini CLI message | Becomes |
+|---|---|
+| `<session_context>` (the date, the system and the files) | Dropped |
+| `<hook_context>` in a message of its own | A `Notice` that starts with `Context from a hook:` |
+| `info`, `warning` and `error`, which Gemini CLI shows only to you | Dropped |
 
 ### Antigravity source
 
@@ -1165,7 +1173,7 @@ Every writer mints a new session ID for every conversion, so conflicts are rare 
 `list` is built to answer "what did I do in this project?"
 
 - **Scope.** Without flags it shows sessions recorded in the current folder. Most providers also match sessions recorded in its subfolders, but Claude Code and Gemini CLI, which file sessions under a per-folder key, match the exact folder. `--workspace` picks another folder, and `--all` shows everything. Workspace matching accepts several spellings of the same folder: trailing slashes, symlinks resolved by `canonicalize`, and macOS's `/private/var` vs `/var`.
-- **Fast paths.** For Claude Code and Gemini CLI, casr computes the project folder from the workspace (Claude Code's path key, Gemini's SHA-256 hash) and reads only that folder. Providers that keep many sessions in one database implement `list_sessions()`. Others fall back to a directory walk, 4 levels deep, over `.jsonl`, `.json`, `.vscdb`, `.md`, `.db` and `.sqlite` files.
+- **Fast paths.** For Claude Code and Gemini CLI, casr finds the project folder from the workspace (Claude Code's path key, Gemini's `.project_root` file or SHA-256 hash) and reads only the sessions in it. Providers that keep many sessions in one database implement `list_sessions()`. Others fall back to a directory walk, 4 levels deep, over `.jsonl`, `.json`, `.vscdb`, `.md`, `.db` and `.sqlite` files.
 - **Probe cap.** When sorting by date, casr parses only the most recently modified candidates, `max(limit × 3, 30)` of them when scoped to a workspace and `max(limit × 8, 30)` with `--all`. `--limit 0` lifts the cap.
 - **Parallel parsing.** At 256 candidates or more per provider, sessions are parsed in parallel with rayon.
 - **Last Active** is the later of the session's last timestamp and the file's modification time.
@@ -1190,9 +1198,12 @@ Every writer mints a new session ID for every conversion, so conflicts are rare 
 
 ### Gemini CLI
 
-- **Files.** Sessions live in `~/.gemini/tmp/<sha256-of-workspace-path>/chats/session-*.json`, one JSON object per session (`sessionId`, `projectHash`, `startTime`, `lastUpdated`, `messages`).
-- **Roles.** User messages are `user`, and assistant replies are `gemini` or `model`.
-- **Writing.** casr writes `session-<YYYY-MM-DDThh-mm>-<id-prefix>.json` under the workspace's hash folder. Tool calls go into the `toolCalls` of a message, each with its `result`.
+- **Files.** Sessions live in `~/.gemini/tmp/<project>/chats/`. `<project>` is a short name that Gemini CLI picks, and `.project_root` in that folder holds the workspace. Older versions used the SHA-256 of the workspace path. When Gemini CLI first runs in a workspace, it copies such a folder to the new one. A session can be in several files then, and casr takes the current one.
+- **Format.** Sessions are logs (`session-*.jsonl`): the fields of the session, then messages, and records that change, reorder or take back earlier ones. casr applies them by Gemini CLI's own rules, so what you rewound is gone. Older versions wrote one JSON object per session (`session-*.json`), which casr reads, too.
+- **Workspace.** From `.project_root`. For a folder named by a hash, casr takes the path in the first messages that has this hash.
+- **Title.** Gemini CLI's own summary, or else the first prompt you typed.
+- **Tool results.** casr takes what the model got. What Gemini CLI shows you instead is often only `Found 3 matching file(s)`.
+- **Writing.** casr writes `session-<YYYY-MM-DDThh-mm>-<id-prefix>.json`, which every version reads, into the folder that Gemini CLI uses for the workspace. If it has not run there yet, that is the hash folder, which it takes over on its first run. Tool calls go into the `toolCalls` of a message, each with its `result`. Answers have the type `gemini`: older casr versions wrote `model`, on which current versions of Gemini CLI crash. Checked with Gemini CLI 0.74.1.
 
 ### Antigravity CLI
 
@@ -1459,7 +1470,7 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 |---|---|
 | Images | Not carried over. Claude Code image blocks are dropped, and the target sees `[Image #1]`-style text with no picture. A Claude Code `[Image: source: …]` note survives as a notice, so the target learns the file path but not the pixels |
 | Thinking and reasoning | Claude Code thinking blocks are not read. Reasoning traces from Codex, Grok, Kiro and OpenCode are dropped unless `--keep-reasoning` |
-| Harness translation | Implemented for Claude Code, Codex, Antigravity and Pi-Agent sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
+| Harness translation | Implemented for Claude Code, Codex, Gemini CLI, Antigravity and Pi-Agent sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
 | Tool calls in text-only targets | ClawdBot, Vibe, Factory, Cursor, ChatGPT and Aider get tool calls and results as text. Of a call's arguments, only the most telling one is kept |
 | Antigravity CLI | Read only, so it can't be a target |
 | OpenCode | As a target it needs OpenCode 2 on `PATH` and a workspace folder that exists. The import command is marked experimental in OpenCode, and casr was tested with 2.6.6 |

@@ -3031,10 +3031,12 @@ fn cli_gemini_files_hold_nothing_from_the_sources_raw_records() {
         for message in root["messages"].as_array().expect("messages") {
             for key in message.as_object().expect("message object").keys() {
                 assert!(
-                    ["type", "content", "timestamp"].contains(&key.as_str()),
+                    ["id", "type", "content", "timestamp", "model"].contains(&key.as_str()),
                     "{source}: '{key}' was copied from the source record: {message}"
                 );
             }
+            // Gemini CLI loses messages without an id.
+            assert!(message["id"].is_string(), "{source}: {message}");
         }
     }
 }
@@ -3183,6 +3185,133 @@ fn cli_the_tools_own_variables_are_read_and_written() {
         assert_eq!(list["items"][0]["session_id"], id, "{folder}");
         casr(&["resume", "cc", id, "--source", target]);
     }
+}
+
+/// Current versions of Gemini CLI name a project's folder and say in it whose
+/// it is. Older ones use the hash of the path.
+#[test]
+fn cli_gemini_sessions_are_in_the_folder_gemini_uses() {
+    let tmp = TempDir::new().unwrap();
+    let cc_id = setup_cc_fixture_in_workspace(&tmp, "cc_simple");
+    let workspace = tmp.path().join("work").canonicalize().unwrap();
+    let workspace_arg = workspace.to_str().unwrap();
+    let folders = tmp.path().join("gemini/tmp");
+    let convert = || {
+        let resumed = casr_json(&tmp, &["resume", "gmi", &cc_id]);
+        let path = PathBuf::from(resumed["written_paths"][0].as_str().unwrap());
+        let folder = path.parent().unwrap().parent().unwrap().to_path_buf();
+        let id = resumed["target_session_id"].as_str().unwrap().to_string();
+        (folder, id)
+    };
+
+    // Gemini CLI has not run in the project. It takes this folder over then.
+    let (folder, first) = convert();
+    let hash = casr::providers::gemini::project_hash(&workspace);
+    assert_eq!(folder, folders.join(hash));
+
+    // Now it has. Another project had the name already.
+    for (name, root) in [("work", "/other/work"), ("work-1", workspace_arg)] {
+        fs::create_dir_all(folders.join(name).join("chats")).unwrap();
+        fs::write(folders.join(name).join(".project_root"), root).unwrap();
+    }
+    let (folder, second) = convert();
+    assert_eq!(folder, folders.join("work-1"));
+
+    // A session that Gemini CLI recorded itself, in each of the two.
+    let log = fs::read_to_string(fixtures_dir().join("gemini/gmi_log.jsonl")).unwrap();
+    let (id, other) = (
+        "5b9bdc33-f0f1-4605-aa84-5748ea474267",
+        "00000000-f0f1-4605-aa84-5748ea474267",
+    );
+    for (name, id, log) in [
+        ("work-1", id, log.clone()),
+        ("work", other, log.replace(id, other)),
+    ] {
+        let file = format!("session-2026-12-20T10-00-{}.jsonl", &id[..8]);
+        fs::write(folders.join(name).join("chats").join(file), log).unwrap();
+    }
+    let listed = |args: &[&str]| {
+        let list = casr_json(&tmp, &[&["list", "--provider", "gmi"], args].concat());
+        let items = list["items"].as_array().unwrap().iter();
+        let mut ids: Vec<_> = items
+            .map(|item| item["session_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let mut expected = vec![first, second, id.to_string()];
+    expected.sort();
+    assert_eq!(listed(&["--workspace", workspace_arg]), expected);
+    assert_eq!(listed(&["--workspace", "/other/work"]), [other]);
+    assert_eq!(listed(&["--workspace", "/elsewhere"]), [""; 0]);
+    assert_eq!(listed(&["--all"]).len(), 4);
+
+    let info = casr_json(&tmp, &["info", &id[..8]]);
+    assert_eq!(info["session_id"], id);
+    assert_eq!(info["workspace"], workspace_arg);
+}
+
+/// A native session of Gemini CLI, as Claude Code gets it: without what was
+/// rewound, notices, Gemini's own context, and anything twice.
+#[test]
+fn cli_a_gemini_log_becomes_a_clean_conversation() {
+    let tmp = TempDir::new().unwrap();
+    let source = fixtures_dir().join("gemini/gmi_log.jsonl");
+    let id = "5b9bdc33-f0f1-4605-aa84-5748ea474267";
+    let resumed = casr_json(
+        &tmp,
+        &["resume", "cc", id, "--source", source.to_str().unwrap()],
+    );
+    let written = fs::read_to_string(resumed["written_paths"][0].as_str().unwrap()).unwrap();
+    let blocks: Vec<(String, String)> = written
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|entry| entry["message"].is_object())
+        .flat_map(|entry| {
+            let kind = entry["type"].as_str().unwrap().to_string();
+            match &entry["message"]["content"] {
+                serde_json::Value::Array(blocks) => blocks.clone(),
+                text => vec![json!({"type": "text", "text": text})],
+            }
+            .into_iter()
+            .map(move |block| {
+                let text = ["text", "name", "content"].map(|key| block[key].as_str());
+                let text = text.into_iter().flatten().next().unwrap_or_default();
+                (kind.clone(), text.to_string())
+            })
+            .collect::<Vec<_>>()
+        })
+        .collect();
+    let blocks: Vec<_> = blocks
+        .iter()
+        .map(|(kind, text)| (kind.as_str(), text.as_str()))
+        .collect();
+    assert_eq!(
+        blocks,
+        [
+            ("user", "Read the note"),
+            ("assistant", "I will read it."),
+            ("assistant", "read_file"),
+            ("user", "a note\n"),
+            ("assistant", "It says: a note."),
+        ]
+    );
+}
+
+/// Antigravity CLI keeps its data beside Gemini CLI's.
+#[test]
+fn cli_antigravitys_folder_is_not_taken_for_gemini_cli() {
+    let tmp = TempDir::new().unwrap();
+    let evidence = || {
+        let providers = casr_json(&tmp, &["providers"]);
+        let mut providers = providers.as_array().unwrap().iter();
+        let gemini = providers.find(|provider| provider["slug"] == "gemini");
+        gemini.unwrap()["evidence"].to_string()
+    };
+    fs::create_dir_all(tmp.path().join("gemini/antigravity-cli")).unwrap();
+    assert!(!evidence().contains("exists"), "{}", evidence());
+    fs::create_dir_all(tmp.path().join("gemini/tmp")).unwrap();
+    assert!(evidence().contains("exists"), "{}", evidence());
 }
 
 /// Gemini CLI's variable moves its own sessions, not Antigravity's beside them.

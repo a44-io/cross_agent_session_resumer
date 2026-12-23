@@ -708,6 +708,10 @@ impl ProviderRegistry {
                     if value.pointer("/params/update/sessionUpdate").is_some() {
                         return self.find_by_slug("grok");
                     }
+                    // Gemini CLI: the fields of the session, then messages.
+                    if value.get("sessionId").is_some() && value.get("projectHash").is_some() {
+                        return self.find_by_slug("gemini");
+                    }
                     // Factory: JSONL with session_start typed entry.
                     if value.get("type").and_then(|v| v.as_str()) == Some("session_start") {
                         return self.find_by_slug("factory");

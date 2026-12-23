@@ -363,6 +363,20 @@ fn fixture_gmi_gemini_role() {
     assert_session_matches(&session, &expected, "gmi_gemini_role");
 }
 
+#[test]
+fn fixture_gmi_log() {
+    let path = fixtures_dir().join("gemini/gmi_log.jsonl");
+    let session = Gemini.read_session(&path).expect("gmi_log should parse");
+    let expected = load_expected("gmi_log");
+    assert_session_matches(&session, &expected, "gmi_log");
+
+    let answer = &session.messages[3];
+    assert_eq!(answer.content, "I will read it.");
+    assert_eq!(answer.tool_calls.len(), 1);
+    assert_eq!(answer.tool_results.len(), 1);
+    assert_eq!(answer.tool_results[0].content, "a note\n");
+}
+
 // ---------------------------------------------------------------------------
 // Grok Build (grk) fixtures
 // ---------------------------------------------------------------------------

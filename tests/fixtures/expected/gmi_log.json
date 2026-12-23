@@ -1,0 +1,16 @@
+{
+  "fixture_id": "gmi_log",
+  "provider_slug": "gemini",
+  "session_id": "5b9bdc33-f0f1-4605-aa84-5748ea474267",
+  "workspace": "/data/projects/demo",
+  "title": "Read a note",
+  "message_count": 5,
+  "roles": ["User", "Other(info)", "User", "Assistant", "Assistant"],
+  "started_at_present": true,
+  "ended_at_present": true,
+  "model_name": "gemini-2.5-flash",
+  "has_tool_calls": true,
+  "has_tool_results": true,
+  "known_lossy_fields": [],
+  "notes": "Session log as Gemini CLI 0.74.1 records it, shortened. Has a rewind, a message recorded three times, a tool result recorded twice and a patch. The info message and the rewind are added by hand."
+}
