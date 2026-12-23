@@ -1717,6 +1717,9 @@ fn cli_resume_cc_to_amp_works_and_is_discoverable() {
         amp_thread.exists(),
         "Amp thread file should exist after CC→Amp conversion"
     );
+    let warnings = parsed["warnings"].to_string();
+    let instead = format!("amp threads import claude {session_id}");
+    assert!(warnings.contains(&instead), "{warnings}");
 
     casr_cmd(&tmp)
         .args([

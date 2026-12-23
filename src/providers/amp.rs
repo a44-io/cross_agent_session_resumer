@@ -16,6 +16,15 @@
 //! - Where `<HOST_CONFIG>` can be VS Code (`Code`, `Code - Insiders`, `VSCodium`),
 //!   Cursor, or Windsurf.
 //!
+//! ## Current Amp has its threads on a server
+//!
+//! The CLI (checked with 0.0.1797854438 of December 2026) asks ampcode.com for
+//! every thread. It never opens the files above, not even if the server doesn't
+//! know the thread. Its own way in is `amp threads import`, which takes the
+//! sessions of Claude Code, Codex and others, uploads them and creates
+//! read-only threads. A dry run of it accepts what casr writes for Claude Code
+//! and Codex.
+//!
 //! The thread JSON format is Amp-internal but resembles Anthropic-style message
 //! blocks: messages have a `role` and an array `content` with blocks like
 //! `{type:"text", text:"..."}`, `{type:"tool_use", ...}`, `{type:"tool_result", ...}`.
@@ -465,6 +474,19 @@ impl Amp {
     }
 }
 
+/// How to get `session` into Amp with Amp's own import, which reads the
+/// sessions of a few other tools.
+fn import_command(session: &CanonicalSession) -> String {
+    let id = &session.session_id;
+    match session.provider_slug.as_str() {
+        "claude-code" => format!("amp threads import claude {id}"),
+        "codex" => format!("amp threads import codex {id}"),
+        _ => format!(
+            "casr resume cc {id}, and then: amp threads import claude <the new session's ID>"
+        ),
+    }
+}
+
 impl Provider for Amp {
     fn name(&self) -> &str {
         "Amp"
@@ -688,7 +710,11 @@ impl Provider for Amp {
             session_id: thread_id.clone(),
             resume_command: self.resume_command(&thread_id),
             backup_path: outcome.backup_path,
-            warnings: Vec::new(),
+            warnings: vec![format!(
+                "Current Amp doesn't open this file, since it has its threads on ampcode.com. To \
+                 upload the session there as a read-only thread, run: {}",
+                import_command(session)
+            )],
         })
     }
 
@@ -700,8 +726,9 @@ impl Provider for Amp {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities::without_resume_by_id(
-            "The resume command refers to the thread in a new prompt. casr writes the thread to a \
-             local file only, and Amp also keeps threads on its server",
+            "casr writes the thread to a local file, but current Amp only opens threads from its \
+             server. Convert for Claude Code (cc) instead, then run: amp threads import claude \
+             <session-id>",
         )
     }
 
@@ -712,7 +739,7 @@ impl Provider for Amp {
 
 #[cfg(test)]
 mod tests {
-    use super::Amp;
+    use super::{Amp, import_command};
     use crate::model::{CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult};
     use crate::providers::Provider;
     use std::io::Write;
@@ -1075,6 +1102,27 @@ mod tests {
     fn resume_command_contains_thread_id() {
         let cmd = <Amp as Provider>::resume_command(&Amp, "T-123");
         assert!(cmd.contains("@T-123"));
+    }
+
+    #[test]
+    fn import_command_fits_the_source() {
+        let command = |slug: &str| {
+            import_command(&CanonicalSession {
+                session_id: "s-1".to_string(),
+                provider_slug: slug.to_string(),
+                workspace: None,
+                title: None,
+                started_at: None,
+                ended_at: None,
+                messages: vec![],
+                metadata: serde_json::Value::Null,
+                source_path: PathBuf::new(),
+                model_name: None,
+            })
+        };
+        assert_eq!(command("claude-code"), "amp threads import claude s-1");
+        assert_eq!(command("codex"), "amp threads import codex s-1");
+        assert!(command("gemini").starts_with("casr resume cc s-1, and then: amp threads import"));
     }
 
     #[test]
