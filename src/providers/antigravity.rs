@@ -482,9 +482,9 @@ impl Provider for Antigravity {
     }
 }
 
-/// Put ahead of agy's own summary of the conversation, so that it doesn't read
-/// as something the user wrote.
-const CHECKPOINT_LABEL: &str = "Summary of the conversation up to this point:";
+/// Put ahead of a tool's own summary of the conversation, so that it doesn't
+/// read as something the user wrote.
+pub(crate) const CHECKPOINT_LABEL: &str = "Summary of the conversation up to this point:";
 
 // ---------------------------------------------------------------------------
 // Conversation database

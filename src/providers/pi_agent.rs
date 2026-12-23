@@ -12,10 +12,15 @@
 //!   of Pi and casr also had `provider` and `modelId` here
 //! - `"message"` — conversation message with nested `message` object
 //! - `"model_change"` — records model/provider switches
-//! - `"thinking_level_change"` — records thinking level changes (skipped)
+//! - `"custom_message"`, `"compaction"`, `"branch_summary"` — context that Pi
+//!   sends to the model, see [`entry_context`]
+//! - `"context_edit"` — changes an earlier message for the model
+//! - `"session_info"` — the name of the session
+//! - other types are skipped
 //!
-//! All but the header form a tree through `id` and `parentId`. Messages are
-//! wrapped, and answers name the model that wrote them:
+//! All but the header form a tree through `id` and `parentId`, of which casr
+//! reads the branch Pi would continue ([`live_entries`]). Messages are wrapped,
+//! and answers name the model that wrote them:
 //! ```json
 //! {"type":"message","id":"00000002","parentId":"00000001","timestamp":"...","message":{"role":"user","content":[...],"timestamp":1733234401000}}
 //! {"type":"message","id":"00000003","parentId":"00000002","timestamp":"...","message":{"role":"assistant","content":[...],"api":"...","provider":"...","model":"...","usage":{...},"stopReason":"stop","timestamp":1733234402000}}
@@ -43,9 +48,11 @@ use tracing::{debug, info, trace};
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, effective_workspace,
-    main_model, normalize_role, parse_timestamp, reindex_messages, truncate_title,
+    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
+    effective_workspace, main_model, normalize_role, parse_timestamp, reindex_messages,
+    truncate_title,
 };
+use crate::providers::antigravity::CHECKPOINT_LABEL;
 use crate::providers::claude_code::coerce_tool_input;
 use crate::providers::openclaw::CASR_CONTINUES_FIELD;
 use crate::providers::{Provider, WriteOptions, WrittenSession, env_path};
@@ -388,19 +395,56 @@ impl Provider for PiAgent {
         let mut model_id: Option<String> = None;
         let mut provider_name: Option<String> = None;
 
-        for line_result in reader.lines() {
-            let line = match line_result {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            if line.trim().is_empty() {
+        let mut skipped = 0;
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        for line in reader.lines() {
+            match line.map(|line| (line.trim().is_empty(), serde_json::from_str(&line))) {
+                Ok((true, _)) => {}
+                Ok((false, Ok(entry))) => entries.push(entry),
+                Ok((false, Err(_))) | Err(_) => skipped += 1,
+            }
+        }
+
+        let (live, complete) = live_entries(&entries);
+        let abandoned = live.iter().filter(|live| !**live).count();
+        debug!(
+            entries = entries.len(),
+            abandoned, "followed Pi's entry tree"
+        );
+
+        // Pi shows the name the user gave the session last.
+        let name = entries
+            .iter()
+            .rfind(|entry| entry["type"] == "session_info")
+            .and_then(|entry| entry["name"].as_str())
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
+
+        let mut entries: Vec<serde_json::Value> = entries
+            .into_iter()
+            .zip(live)
+            .filter_map(|(entry, live)| live.then_some(entry))
+            .collect();
+        apply_context_edits(&mut entries);
+
+        for val in entries {
+            if let Some(context) = entry_context(&val) {
+                // `!!` runs a command that the model isn't told about.
+                if val["message"]["excludeFromContext"] == true {
+                    continue;
+                }
+                messages.push(CanonicalMessage {
+                    idx: 0,
+                    role: MessageRole::User,
+                    content: context.plain_text(),
+                    timestamp: val.get("timestamp").and_then(parse_timestamp),
+                    author: None,
+                    tool_calls: Vec::new(),
+                    tool_results: Vec::new(),
+                    extra: val,
+                });
                 continue;
             }
-
-            let val: serde_json::Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
 
             let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -526,10 +570,15 @@ impl Provider for PiAgent {
                 .to_string()
         });
 
-        let title = messages
-            .iter()
-            .find(|m| m.role == MessageRole::User)
-            .map(|m| truncate_title(&m.content, 100));
+        let title = name
+            .as_deref()
+            .or_else(|| {
+                let mut prompts = messages
+                    .iter()
+                    .filter(|m| m.role == MessageRole::User && entry_context(&m.extra).is_none());
+                prompts.next().map(|m| m.content.as_str())
+            })
+            .map(|title| truncate_title(title, 100));
 
         let workspace = session_cwd.as_ref().map(PathBuf::from);
         // casr writes no `model_change` for a model Pi doesn't have.
@@ -548,7 +597,7 @@ impl Provider for PiAgent {
             "Pi-Agent session parsed"
         );
 
-        Ok(CanonicalSession {
+        let mut session = CanonicalSession {
             session_id,
             provider_slug: "pi-agent".to_string(),
             workspace,
@@ -559,7 +608,16 @@ impl Provider for PiAgent {
             metadata,
             source_path: path.to_path_buf(),
             model_name: model_id,
-        })
+        };
+        session.warn_of_skipped_lines(skipped);
+        if !complete {
+            session.add_read_warning(
+                "An entry of the Pi session follows one that is not in the file. Everything \
+                 before it was kept, so parts you had gone back from may be among it."
+                    .to_string(),
+            );
+        }
+        Ok(session)
     }
 
     fn write_session(
@@ -624,6 +682,138 @@ impl Provider for PiAgent {
 
     fn stores_tool_blocks(&self) -> bool {
         true
+    }
+
+    fn translate_harness_records(&self, session: &mut CanonicalSession, target: &dyn Provider) {
+        let mut translated = 0;
+        for msg in &mut session.messages {
+            if let Some(context) = entry_context(&msg.extra) {
+                msg.content = target.render_harness_context(&context);
+                msg.extra["synthetic"] = true.into();
+                translated += 1;
+            }
+        }
+        debug!(
+            translated,
+            target = target.slug(),
+            "translated Pi's context entries"
+        );
+    }
+}
+
+/// Which entries are part of the conversation as Pi would continue it, and
+/// whether the file has all of them.
+///
+/// Every entry names the one it follows in `parentId`. When the user goes back
+/// to an earlier one with `/tree`, what came after it stays in the file. Pi
+/// continues from the last entry of the file, so the conversation is the path
+/// from there back to an entry without a parent.
+fn live_entries(entries: &[serde_json::Value]) -> (Vec<bool>, bool) {
+    let is_header = |entry: &serde_json::Value| entry["type"] == "session";
+    let Some(last) = entries.iter().rposition(|entry| !is_header(entry)) else {
+        return (vec![true; entries.len()], true);
+    };
+    // Version 1 of the format had no tree. casr wrote it up to version 0.5.
+    if entries[last].get("parentId").is_none() {
+        return (vec![true; entries.len()], true);
+    }
+
+    let by_id: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !is_header(entry))
+        .filter_map(|(n, entry)| Some((entry["id"].as_str()?, n)))
+        .collect();
+    let mut live: Vec<bool> = entries.iter().map(is_header).collect();
+    let mut current = last;
+    loop {
+        live[current] = true;
+        let parent = &entries[current]["parentId"];
+        if parent.is_null() {
+            return (live, true);
+        }
+        match parent.as_str().and_then(|id| by_id.get(id)) {
+            Some(&parent) if parent < current => current = parent,
+            _ => {
+                live[..current].fill(true);
+                return (live, false);
+            }
+        }
+    }
+}
+
+/// Apply `context_edit` entries. They change or leave out an earlier message
+/// for the model, which is what a conversion is for.
+fn apply_context_edits(entries: &mut Vec<serde_json::Value>) {
+    let edits: HashMap<String, serde_json::Value> = entries
+        .iter()
+        .filter(|entry| entry["type"] == "context_edit")
+        .filter_map(|entry| {
+            let target = entry["targetId"].as_str()?;
+            Some((target.to_string(), entry["replacement"].clone()))
+        })
+        .collect();
+    if edits.is_empty() {
+        return;
+    }
+    entries.retain_mut(|entry| {
+        let edit = entry["id"].as_str().and_then(|id| edits.get(id));
+        edit.is_none_or(|replacement| apply_context_edit(entry, replacement))
+    });
+}
+
+/// Returns whether anything is left of the entry.
+fn apply_context_edit(entry: &mut serde_json::Value, replacement: &serde_json::Value) -> bool {
+    let message = if entry["type"] == "message" {
+        &mut entry["message"]
+    } else {
+        entry
+    };
+    if let Some(content) = replacement.get("content") {
+        message["content"] = content.clone();
+        return true;
+    }
+    // Calls and results need each other, so those stay without the text.
+    if message["role"] == "toolResult" {
+        message["content"] = "(left out in Pi)".into();
+        return true;
+    }
+    let Some(blocks) = message["content"].as_array_mut() else {
+        return false;
+    };
+    blocks.retain(|block| block["type"] == "toolCall");
+    !blocks.is_empty()
+}
+
+/// What an entry tells the model apart from the conversation itself: a `!`
+/// command, a note from an extension, or a summary by Pi.
+fn entry_context(entry: &serde_json::Value) -> Option<HarnessContext> {
+    let text = |value: &serde_json::Value| {
+        let text = PiAgent::flatten_content(value);
+        (!text.trim().is_empty()).then_some(text)
+    };
+    let summary = |label: &str| {
+        let summary = text(&entry["summary"])?;
+        Some(HarnessContext::Notice(format!("{label}\n{summary}")))
+    };
+    match entry["type"].as_str()? {
+        "message" if entry["message"]["role"] == "bashExecution" => {
+            let message = &entry["message"];
+            Some(HarnessContext::ShellCommand {
+                command: message["command"].as_str()?.to_string(),
+                output: message["output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_string(),
+            })
+        }
+        "custom_message" => text(&entry["content"]).map(HarnessContext::Notice),
+        "compaction" => summary(CHECKPOINT_LABEL),
+        "branch_summary" => {
+            summary("Summary of a part of the conversation that the user went back from:")
+        }
+        _ => None,
     }
 }
 
@@ -905,6 +1095,7 @@ fn pi_usage(raw: Option<&serde_json::Value>) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::read_warnings_from_metadata;
     use serde_json::json;
 
     #[test]
@@ -1249,6 +1440,8 @@ mod tests {
             r#"{"type":"message","timestamp":"2025-12-01T10:00:01Z","message":{"role":"user","content":"Also valid"}}"#,
         ]);
         assert_eq!(session.messages.len(), 2);
+        let warnings = read_warnings_from_metadata(&session.metadata);
+        assert!(warnings[0].contains("Skipped 1 line(s)"), "{warnings:?}");
     }
 
     #[test]
@@ -1464,6 +1657,217 @@ mod tests {
             assert_eq!(read.author, wrote.author);
             assert_eq!(read.tool_results, wrote.tool_results);
             assert_eq!(read.tool_calls.len(), wrote.tool_calls.len());
+        }
+    }
+
+    /// Entries with an ID and a parent. `text` is a prompt, unless it is JSON.
+    fn tree(entries: &[(&str, Option<&str>, &str)]) -> Vec<serde_json::Value> {
+        let mut lines = vec![json!({"type": "session", "version": 3, "id": "s", "cwd": "/w"})];
+        for (id, parent, text) in entries {
+            let mut entry = serde_json::from_str(text).unwrap_or_else(
+                |_| json!({"type": "message", "message": {"role": "user", "content": text}}),
+            );
+            entry["id"] = json!(id);
+            entry["parentId"] = json!(parent);
+            lines.push(entry);
+        }
+        lines
+    }
+
+    fn texts(session: &CanonicalSession) -> Vec<&str> {
+        session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn reader_follows_the_branch_pi_would_continue() {
+        let label = r#"{"type": "label", "targetId": "a", "label": "x"}"#;
+        for (name, entries, expected) in [
+            (
+                "went back twice",
+                vec![
+                    ("a", None, "one"),
+                    ("b", Some("a"), "old"),
+                    ("c", Some("a"), "older"),
+                    ("d", Some("c"), "older still"),
+                    ("e", Some("a"), "two"),
+                ],
+                vec!["one", "two"],
+            ),
+            (
+                "back on the first branch",
+                vec![
+                    ("a", None, "one"),
+                    ("b", Some("a"), "two"),
+                    ("c", Some("a"), "old"),
+                    ("d", Some("b"), "three"),
+                ],
+                vec!["one", "two", "three"],
+            ),
+            (
+                "went back and did nothing yet",
+                vec![
+                    ("a", None, "one"),
+                    ("b", Some("a"), "old"),
+                    ("c", Some("a"), label),
+                ],
+                vec!["one"],
+            ),
+            (
+                "started over",
+                vec![("a", None, "old"), ("b", None, "one")],
+                vec!["one"],
+            ),
+            (
+                "the path leads through other entries",
+                vec![
+                    ("a", None, "one"),
+                    ("b", Some("a"), label),
+                    ("c", Some("b"), "two"),
+                ],
+                vec!["one", "two"],
+            ),
+        ] {
+            let session = read_entries(&tree(&entries));
+            assert_eq!(texts(&session), expected, "{name}");
+            assert!(read_warnings_from_metadata(&session.metadata).is_empty());
+        }
+    }
+
+    #[test]
+    fn reader_keeps_everything_before_a_gap_in_the_tree() {
+        for (gap, warned) in [("lost", true), ("d", true), ("b", false)] {
+            let session = read_entries(&tree(&[
+                ("a", None, "one"),
+                ("b", Some("a"), "two"),
+                ("c", Some(gap), "three"),
+                ("d", Some("c"), "four"),
+            ]));
+            assert_eq!(texts(&session), ["one", "two", "three", "four"], "{gap}");
+            let warnings = read_warnings_from_metadata(&session.metadata);
+            assert_eq!(warnings.len(), usize::from(warned), "{gap}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn context_entries_reach_other_tools_as_context() {
+        let shell = |more: &str| {
+            format!(
+                r#"{{"type": "message", "message": {{"role": "bashExecution",
+                    "command": "ls", "output": "a.rs\n", "exitCode": 0{more}}}}}"#
+            )
+        };
+        let (shown, hidden) = (shell(""), shell(r#", "excludeFromContext": true"#));
+        let entries = tree(&[
+            ("a", None, &shown),
+            ("b", Some("a"), &hidden),
+            (
+                "c",
+                Some("b"),
+                r#"{"type": "custom_message", "content": "Note", "display": false}"#,
+            ),
+            (
+                "d",
+                Some("c"),
+                r#"{"type": "custom_message", "content": [{"type": "text", "text": "Blocks"}]}"#,
+            ),
+            (
+                "e",
+                Some("d"),
+                r#"{"type": "branch_summary", "summary": "Tried x."}"#,
+            ),
+            (
+                "f",
+                Some("e"),
+                r#"{"type": "compaction", "summary": "Did y."}"#,
+            ),
+            (
+                "g",
+                Some("f"),
+                r#"{"type": "custom", "data": {"content": "state"}}"#,
+            ),
+            ("h", Some("g"), "Go on"),
+        ]);
+        let mut session = read_entries(&entries);
+        assert_eq!(session.title.as_deref(), Some("Go on"));
+        let expected = [
+            "The user ran a shell command themselves (not a request):\n$ ls\na.rs",
+            "Note",
+            "Blocks",
+            "Summary of a part of the conversation that the user went back from:\nTried x.",
+            "Summary of the conversation up to this point:\nDid y.",
+            "Go on",
+        ];
+        assert_eq!(texts(&session), expected);
+
+        PiAgent.translate_harness_records(&mut session, &crate::providers::claude_code::ClaudeCode);
+        for (n, msg) in session.messages.iter().enumerate() {
+            let is_context = n < 5;
+            assert_eq!(msg.role, MessageRole::User);
+            assert_eq!(crate::pipeline::is_synthetic_context(msg), is_context);
+            assert_eq!(msg.content.starts_with("<system-reminder>"), is_context);
+            assert!(msg.content.contains(expected[n]));
+        }
+    }
+
+    #[test]
+    fn reader_applies_context_edits() {
+        let edit = |target: &str, replacement: &str| {
+            format!(
+                r#"{{"type": "context_edit", "targetId": "{target}", "replacement": {replacement}}}"#
+            )
+        };
+        let edits = [
+            edit("a", r#"{"content": "one, changed"}"#),
+            edit("b", "null"),
+            edit("c", "null"),
+            edit("d", "null"),
+        ];
+        let entries = tree(&[
+            ("a", None, "one"),
+            ("b", Some("a"), "secret prompt"),
+            (
+                "c",
+                Some("b"),
+                r#"{"type": "message", "message": {"role": "assistant", "content": [
+                    {"type": "text", "text": "secret answer"},
+                    {"type": "toolCall", "id": "t", "name": "Read", "arguments": {}}]}}"#,
+            ),
+            (
+                "d",
+                Some("c"),
+                r#"{"type": "message", "message": {"role": "toolResult", "toolCallId": "t",
+                    "content": [{"type": "text", "text": "secret result"}]}}"#,
+            ),
+            ("e", Some("d"), &edits[0]),
+            ("f", Some("e"), &edits[1]),
+            ("g", Some("f"), &edits[2]),
+            ("h", Some("g"), &edits[3]),
+        ]);
+        let session = read_entries(&entries);
+        assert_eq!(texts(&session), ["one, changed", "", ""]);
+        assert_eq!(session.messages[1].tool_calls.len(), 1);
+        assert_eq!(session.messages[2].tool_results.len(), 1);
+        assert!(!format!("{session:?}").contains("secret"));
+    }
+
+    #[test]
+    fn reader_takes_the_name_the_user_gave_last() {
+        let name = |name: &str| format!(r#"{{"type": "session_info", "name": "{name}"}}"#);
+        for (names, title) in [
+            (["First", " Parser work "], "Parser work"),
+            (["First", ""], "Prompt"),
+        ] {
+            let names = names.map(name);
+            let session = read_entries(&tree(&[
+                ("a", None, "Prompt"),
+                ("b", Some("a"), &names[0]),
+                ("c", Some("b"), &names[1]),
+            ]));
+            assert_eq!(session.title.as_deref(), Some(title));
         }
     }
 

@@ -2231,6 +2231,61 @@ fn cli_resume_cc_to_piagent_works_and_is_discoverable() {
     );
 }
 
+/// What the user went back from stays in Pi's file, but is no longer part of the
+/// conversation. A `!` command is, and not as a prompt.
+#[test]
+fn cli_resume_piagent_converts_the_live_branch() {
+    const ID: &str = "019b0c4e-0000-7000-8000-00000000000d";
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("pi-agent/sessions/--w--");
+    fs::create_dir_all(&folder).unwrap();
+    let entry = |id: &str, parent: Option<&str>, message: serde_json::Value| {
+        json!({"type": "message", "id": id, "parentId": parent,
+               "timestamp": "2026-12-01T10:00:00Z", "message": message})
+    };
+    let answer =
+        |text: &str| json!({"role": "assistant", "content": [{"type": "text", "text": text}]});
+    let entries = [
+        json!({"type": "session", "version": 3, "id": ID, "cwd": "/w"}),
+        entry("a", None, json!({"role": "user", "content": "First"})),
+        entry("b", Some("a"), answer("First answer")),
+        entry(
+            "c",
+            Some("b"),
+            json!({"role": "user", "content": "Abandoned"}),
+        ),
+        entry("d", Some("c"), answer("Abandoned answer")),
+        entry(
+            "e",
+            Some("b"),
+            json!({"role": "bashExecution", "command": "git status", "output": "clean"}),
+        ),
+        entry("f", Some("e"), json!({"role": "user", "content": "Second"})),
+        entry("g", Some("f"), answer("Second answer")),
+    ];
+    let name = format!("2026-12-01T10-00-00-000Z_{ID}.jsonl");
+    fs::write(
+        folder.join(name),
+        entries.map(|entry| entry.to_string()).join("\n"),
+    )
+    .unwrap();
+
+    assert_eq!(casr_json(&tmp, &["info", ID])["messages"], 5);
+    for (target, command) in [
+        ("cc", "\"isMeta\":true"),
+        ("cod", "<user_shell_command>"),
+        ("pi", "The user ran a shell command themselves"),
+    ] {
+        let source = if target == "pi" { "--enrich" } else { "--json" };
+        let written = casr_json(&tmp, &["resume", target, ID, "--source", "pi", source]);
+        let file = fs::read_to_string(written["written_paths"][0].as_str().unwrap()).unwrap();
+        assert!(!file.contains("Abandoned"), "{target}");
+        assert!(file.contains("Second answer"), "{target}");
+        let line = file.lines().find(|line| line.contains("git status"));
+        assert!(line.unwrap().contains(command), "{target}: {line:?}");
+    }
+}
+
 /// Pi has two providers for OpenAI's models. Its settings tell which one the
 /// user has.
 #[test]
