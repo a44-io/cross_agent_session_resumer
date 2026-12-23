@@ -2170,6 +2170,154 @@ fn cli_vibe_sessions_of_every_age_are_read() {
     assert!(!written.contains("tool_error"), "{written}");
 }
 
+const VIBE_STORED: &str = "bbbbbbbb-2222-4333-8444-555555555551";
+
+/// Put the recorded session of Vibe's store there under the given ID.
+fn place_vibe_stored(tmp: &TempDir, id: &str) -> PathBuf {
+    let source = fixtures_dir().join("vibe/unified").join(VIBE_STORED);
+    let folder = tmp.path().join("vibe/logs/session/unified").join(id);
+    for entry in walkdir::WalkDir::new(&source) {
+        let entry = entry.unwrap();
+        let path = folder.join(entry.path().strip_prefix(&source).unwrap());
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(path).unwrap();
+        } else {
+            let content = fs::read_to_string(entry.path()).unwrap();
+            fs::write(path, content.replace(VIBE_STORED, id)).unwrap();
+        }
+    }
+    folder
+}
+
+/// Change what a stored session says about where it comes from.
+fn change_vibe_runtime(folder: &Path, change: impl Fn(&mut serde_json::Value)) {
+    let path = folder.join("generations/0000000000000169/runtime-state.json");
+    let mut state = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    change(&mut state);
+    fs::write(path, state.to_string()).unwrap();
+}
+
+#[test]
+fn cli_sessions_of_vibes_store_are_read() {
+    let tmp = TempDir::new().unwrap();
+    place_vibe_stored(&tmp, VIBE_STORED);
+    let child = place_vibe_stored(&tmp, "child-1");
+    change_vibe_runtime(&child, |state| {
+        state["identity"]["kind"] = "subagent".into()
+    });
+
+    let list = casr_json(&tmp, &["list", "--all", "--provider", "vib"]);
+    assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list:#}");
+    let item = &list["items"][0];
+    for (name, expected) in [
+        ("session_id", json!(VIBE_STORED)),
+        ("title", json!("Read the note, please.")),
+        ("workspace", json!("/data/projects/app")),
+        ("messages", json!(43)),
+    ] {
+        assert_eq!(item[name], expected, "{name}");
+    }
+    let info = casr_json(&tmp, &["info", &VIBE_STORED[..8]]);
+    assert_eq!(info["session_id"], VIBE_STORED);
+    assert_eq!(info["model_name"], "example-model");
+
+    let there = casr_json(&tmp, &["resume", "cc", VIBE_STORED, "--keep-reasoning"]);
+    let written = fs::read_to_string(there["written_paths"][0].as_str().unwrap()).unwrap();
+    let records: Vec<serde_json::Value> = written
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let blocks: Vec<&serde_json::Value> = records
+        .iter()
+        .filter_map(|record| record["message"]["content"].as_array())
+        .flatten()
+        .collect();
+    let of_type = |name: &str| blocks.iter().filter(|b| b["type"] == name).count();
+    assert_eq!((of_type("tool_use"), of_type("tool_result")), (9, 9));
+    let failed = blocks.iter().filter(|b| b["is_error"] == true).count();
+    assert_eq!(failed, 3);
+    for expected in [
+        "Thinking about \\\"Run it\\\".",
+        "Summary of the conversation up to this point:",
+        "$ exit 4",
+        "client interrupt",
+        "Local answer 16.",
+    ] {
+        assert!(written.contains(expected), "{expected}");
+    }
+
+    let without = casr_json(&tmp, &["resume", "cc", VIBE_STORED]);
+    let written = fs::read_to_string(without["written_paths"][0].as_str().unwrap()).unwrap();
+    assert!(!written.contains("Thinking about"), "{written}");
+}
+
+/// Vibe gives an older session a new ID when it takes it over. The older folder
+/// stays, without the turns that follow.
+#[test]
+fn cli_a_session_that_vibe_took_over_goes_on_in_its_store() {
+    let tmp = TempDir::new().unwrap();
+    let original = setup_cc_fixture(&tmp, "cc_simple");
+    let there = casr_json(&tmp, &["resume", "vib", &original]);
+    let older = there["target_session_id"].as_str().unwrap();
+    let ids = || -> Vec<String> {
+        let list = casr_json(&tmp, &["list", "--all", "--provider", "vib"]);
+        let items = list["items"].as_array().unwrap().iter();
+        items
+            .map(|item| item["session_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(), [older]);
+
+    // The one that was taken over first is the one Vibe opens.
+    for (id, time) in [
+        ("later", "2026-12-23T02:00:00Z"),
+        (VIBE_STORED, "2026-12-23T01:00:00Z"),
+    ] {
+        let folder = place_vibe_stored(&tmp, id);
+        change_vibe_runtime(&folder, |state| {
+            state["import_provenance"] = json!({
+                "imported_at": time,
+                "source": {"backend": "legacy", "session_id": older},
+            });
+        });
+    }
+    let mut listed = ids();
+    listed.sort();
+    assert_eq!(listed, [VIBE_STORED, "later"]);
+    let info = casr_json(&tmp, &["info", older]);
+    assert_eq!(info["session_id"], VIBE_STORED);
+    assert_eq!(info["messages"], 43);
+}
+
+#[test]
+fn cli_a_store_of_vibe_that_cannot_be_read_is_reported() {
+    let tmp = TempDir::new().unwrap();
+    let folder = place_vibe_stored(&tmp, VIBE_STORED);
+    for chunk in fs::read_dir(folder.join("chunks")).unwrap() {
+        let path = chunk.unwrap().path();
+        if fs::read_to_string(&path)
+            .unwrap()
+            .contains("compaction_summary")
+        {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let there = casr_json(&tmp, &["resume", "cc", VIBE_STORED, "--dry-run"]);
+    let warnings = there["warnings"].to_string();
+    assert!(warnings.contains("chunks"), "{warnings}");
+
+    let current = folder.join("CURRENT");
+    let content = fs::read_to_string(&current).unwrap();
+    let newer = content.replace("\"store_format_minor\":10", "\"store_format_minor\":99");
+    assert_ne!(newer, content);
+    fs::write(&current, newer).unwrap();
+    let error = casr_json_error(&tmp, &["resume", "cc", VIBE_STORED]).to_string();
+    assert!(
+        error.contains("version 99") && error.contains("CURRENT"),
+        "{error}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Factory conversions
 // ---------------------------------------------------------------------------

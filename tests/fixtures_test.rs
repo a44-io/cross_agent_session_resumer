@@ -663,6 +663,30 @@ fn fixture_vibe_native() {
     );
 }
 
+/// Recorded with Vibe 3.2.8.
+#[test]
+fn fixture_vibe_unified() {
+    let path = fixtures_dir().join("vibe/unified/bbbbbbbb-2222-4333-8444-555555555551/CURRENT");
+    let session = Vibe.read_session(&path).expect("vibe_unified should parse");
+    let expected = load_expected("vibe_unified");
+    assert_session_matches(&session, &expected, "vibe_unified");
+
+    let results = session.messages.iter().flat_map(|m| &m.tool_results);
+    let failed: Vec<_> = results
+        .filter(|result| result.is_error)
+        .map(|result| result.content.lines().next().unwrap_or_default())
+        .collect();
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(failed[0].starts_with("File not found at: "), "{failed:?}");
+    assert_eq!(failed[2], "client interrupt");
+    let authors: Vec<_> = session
+        .messages
+        .iter()
+        .filter_map(|m| m.author.as_deref().filter(|author| *author != "reasoning"))
+        .collect();
+    assert_eq!(authors, ["summary"]);
+}
+
 // ---------------------------------------------------------------------------
 // Factory fixtures
 // ---------------------------------------------------------------------------

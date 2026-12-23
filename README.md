@@ -160,7 +160,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 20 | **Session lookup** | casr needed the whole ID. For anything else it said `0 sessions scanned`, whatever it had looked at. The IDs that `casr list` shows for Pi did not work at all. | The first 8 characters are enough if they fit one session. Otherwise the error names the sessions you may have meant. Details in [Session Resolution](#session-resolution). |
 | 21 | **Choosing a target** | A dry run into Antigravity passed, and the real run failed with an `InternalError`. The same went for OpenCode if it wasn't installed or the folder didn't exist. Nothing said which targets work, and the help listed `agy` but left out seven that do. | Dry runs refuse what a real run would. `casr providers --json` says what casr can do with each provider, and the help lists the targets casr can write. Details in [Supported Providers](#supported-providers). |
 | 22 | **OpenClaw** | casr knew only the session files of older versions, and only those of an agent named `openclaw`. Current OpenClaw keeps sessions in a database for each agent. So casr found none of them, and OpenClaw never saw a converted one. The printed `openclaw --resume` doesn't exist. | casr reads the databases of all agents, including compressed and archived sessions, and follows OpenClaw's resets and branches. It adds sessions through OpenClaw's own import, and prints a command that opens them. Details in [OpenClaw](#openclaw). |
-| 23 | **Vibe** | casr wrote folders that `vibe --resume` doesn't look into, and described tool calls in the text. Vibe's own sessions were listed under the name of their folder, without title and workspace. `VIBE_HOME` meant another folder than it does for Vibe. | casr writes Vibe's folders with `meta.json`, native calls and results, and reads title, workspace, model, calls and reasoning from them. `VIBE_HOME` is Vibe's home folder. Sessions that casr wrote before are still read. |
+| 23 | **Vibe** | casr wrote folders that `vibe --resume` doesn't look into, and described tool calls in the text. Vibe's own sessions were listed under the name of their folder, without title and workspace, and those of current versions not at all. `VIBE_HOME` meant another folder than it does for Vibe. | casr writes Vibe's folders with `meta.json`, native calls and results. It reads title, workspace, model, calls and reasoning from them and from the store of current versions. `VIBE_HOME` is Vibe's home folder. Sessions that casr wrote before are still read. |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -312,7 +312,7 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 | OpenCode | `opc` | `opencode` | Yes | Yes, needs OpenCode 2 | Yes | `opencode --session <session-id>` |
 | ChatGPT (desktop) | `gpt` | `chatgpt` | Yes | Yes | No | `open "https://chatgpt.com/c/<session-id>"` |
 | ClawdBot | `cwb` | `clawdbot` | Yes | Yes | No | `clawdbot --resume <session-id>` |
-| Vibe | `vib` | `vibe` | Older sessions | Yes | Yes | `vibe --resume <session-id>` |
+| Vibe | `vib` | `vibe` | Yes | Yes | Yes | `vibe --resume <session-id>` |
 | Factory | `fac` | `factory` | Yes | Yes | Yes | `droid --resume <session-id>` |
 | OpenClaw | `ocl` | `openclaw` | Yes | Yes, while its Gateway is stopped | Yes | `openclaw tui --local --session <session-key>` |
 | Pi-Agent | `pi` | `pi-agent` | Yes | Yes | Yes | `pi --session <path-to-session.jsonl>` |
@@ -340,7 +340,7 @@ A provider counts as installed when its binary is on `PATH` or its data director
 | OpenCode | `opencode.db` (or a preview build's `opencode-<channel>.db`) in `$XDG_DATA_HOME/opencode/` (default `~/.local/share/opencode/`). Older versions: `opencode.db` in `./.opencode/` (current folder and its parents), `~/.opencode/`, or a `data.directory` set in OpenCode's config | OpenCode's own `OPENCODE_DB` (replaces the ones in the data folder). `OPENCODE_DB_PATH` (a file) or `OPENCODE_HOME` replace all of them, for casr only |
 | ChatGPT | `~/Library/Application Support/com.openai.chat/conversations-<uuid>/` (unencrypted v1 files), macOS only | `CHATGPT_HOME` |
 | ClawdBot | `~/.clawdbot/sessions/*.jsonl` | `CLAWDBOT_HOME` (replaces `~/.clawdbot/sessions`) |
-| Vibe | `~/.vibe/logs/session/session_<time>_<start of the ID>/`, with `messages.jsonl` and `meta.json` | Vibe's own `VIBE_HOME` (replaces `~/.vibe`). It can also name a folder with such session folders, to read them. `save_dir` and `session_prefix` in Vibe's settings are not read |
+| Vibe | `~/.vibe/logs/session/unified/<ID>/`. Older versions, and sessions casr writes: `~/.vibe/logs/session/session_<time>_<start of the ID>/`, with `messages.jsonl` and `meta.json` | Vibe's own `VIBE_HOME` (replaces `~/.vibe`). It can also name a folder with such session folders, to read them. `save_dir` and `session_prefix` in Vibe's settings are not read |
 | Factory | `~/.factory/sessions/<workspace-slug>/<uuid>.jsonl` | `FACTORY_HOME` (replaces `~/.factory/sessions`) |
 | OpenClaw | For every agent, `~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite` with the archived sessions in `sessions/cold/`. Older versions: `~/.openclaw/agents/<agent>/sessions/*.jsonl` | OpenClaw's own `OPENCLAW_STATE_DIR` (replaces `~/.openclaw`) and `OPENCLAW_PROFILE` (`~/.openclaw-<profile>`). `OPENCLAW_HOME` is OpenClaw's replacement for `~`, and can also name the `.openclaw` folder, or a folder with session files for casr only |
 | Pi-Agent | `~/.pi/agent/sessions/--<path>--/<timestamp>_<uuid>.jsonl` | `PI_AGENT_HOME` (replaces `~/.pi/agent`), then Pi's own `PI_CODING_AGENT_SESSION_DIR`, `sessionDir` in Pi's user settings (each replaces the `sessions` folder) and `PI_CODING_AGENT_DIR` (replaces `~/.pi/agent`). A `sessionDir` in a project's settings is not read |
@@ -357,7 +357,7 @@ Overrides also let you test conversions safely. Point the provider homes at a te
 - **Cursor, Cline** have no "resume this session ID" command, so casr prints a command that opens the tool. **Aider** loads its whole chat history file. **Amp** is resumed by referencing the thread in a new prompt, and casr writes the thread to a local file only.
 - **ChatGPT**: the command opens chatgpt.com, which doesn't have conversations that casr wrote for the macOS app.
 - **OpenClaw** sessions of current and older versions can be read. Converting into it needs `openclaw` on `PATH`, since OpenClaw itself imports the session, and it only does that while its Gateway is stopped. See [OpenClaw](#openclaw).
-- **Vibe** (tested with 2.16, 2.22, 2.26 and 3.2) opens the sessions casr writes, with tool calls and results. Current versions go to the session's folder themselves. 2.22 and older stay where you start them, so start those in the project. Since 2.26, and for some users since 2.25, Vibe keeps its own sessions in a new store (`logs/session/unified/`), which casr can't read yet.
+- **Vibe** (tested with 2.16, 2.22, 2.26 and 3.2) opens the sessions casr writes, with tool calls and results. Current versions go to the session's folder themselves. 2.22 and older stay where you start them, so start those in the project. Since 2.26, and for some users since 2.25, Vibe keeps its own sessions in a new store (`logs/session/unified/`). casr reads that too, tested with 3.2.8, but never writes there. When Vibe resumes an older session, it goes on in the new store under a new ID. casr then lists only the new one, and finds it by the whole older ID as well. Subagents' sessions are not listed.
 - **ClawdBot** has been renamed to OpenClaw, and casr writes the format of the older versions. This comes from its docs, not from running it.
 
 ---
@@ -1269,7 +1269,7 @@ Every writer mints a new session ID for every conversion, so conflicts are rare 
 
 ### Others
 
-The remaining formats are Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`, and numeric IDs), ChatGPT (`mapping` tree JSON, unencrypted v1 only; casr reads the branch that ends in `current_node`, so replies to a prompt you later edited are left out), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (a folder with OpenAI-style messages in `messages.jsonl` and `meta.json`), Factory (`session_start` header plus `message` entries), OpenClaw (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Factory and OpenClaw files written by casr name the session they came from in the header, Vibe's in `meta.json` (`casr_source_provider`, `casr_source_session_id`). Each provider file in `src/providers/` opens with a description of its format.
+The remaining formats are Amp (thread JSON with Anthropic-style blocks), Cline (task folders with `api_conversation_history.json` and `ui_messages.json`, and numeric IDs), ChatGPT (`mapping` tree JSON, unencrypted v1 only; casr reads the branch that ends in `current_node`, so replies to a prompt you later edited are left out), ClawdBot (bare `{role, content, timestamp}` JSONL), Vibe (a folder with OpenAI-style messages in `messages.jsonl` and `meta.json`; in current versions a store with what the user saw, what the model gets, and a journal of the latest changes, which casr puts together), Factory (`session_start` header plus `message` entries), OpenClaw (typed entries with content blocks), Kiro (`.json` metadata, `.jsonl` journal of `Prompt`/`AssistantMessage`/`ToolResults`, optional `.history`) and Grok Build (ACP `session/update` stream in `updates.jsonl`, metadata in `summary.json`). Factory and OpenClaw files written by casr name the session they came from in the header, Vibe's in `meta.json` (`casr_source_provider`, `casr_source_session_id`). Each provider file in `src/providers/` opens with a description of its format.
 
 ---
 
@@ -1337,7 +1337,7 @@ cross_agent_session_resumer/
 │       └── aider.rs, amp.rs, chatgpt.rs, clawdbot.rs, cline.rs, cursor.rs, factory.rs,
 │           grok.rs, kiro.rs, openclaw.rs (and openclaw/import.rs, store.rs, tree.rs),
 │           opencode.rs (and opencode/import.rs),
-│           pi_agent.rs, vibe.rs
+│           pi_agent.rs, vibe.rs (and vibe/unified.rs)
 ├── tests/                  integration suites and fixtures (tests/fixtures/<provider>/)
 ├── scripts/                e2e_test.sh, real_e2e_test.sh, real_provider_smoke.sh
 └── docs/                   CASS porting notes and independence policy

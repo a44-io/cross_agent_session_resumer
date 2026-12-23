@@ -9,11 +9,12 @@
 //! ```
 //!
 //! Vibe up to 2.25 keeps its sessions like this. Since 2.26, and for some users
-//! since 2.25, there is another store next to it (`unified/`), which casr
-//! doesn't read. Vibe still lists these folders then, and takes one over when it
-//! is resumed. Checked with Vibe 2.16, 2.22, 2.26 and 3.2. In its source,
-//! `core/session/session_loader.py` and `session_logger.py` have the rules, and
-//! `LLMMessage` and `SessionMetadata` in `core/types.py` the fields.
+//! since 2.25, there is another store next to it (see [`unified`]). casr reads
+//! both, but only writes these folders: Vibe still lists them, and takes one
+//! over into its store when it is resumed. Checked with Vibe 2.16, 2.22, 2.26
+//! and 3.2. In its source, `core/session/session_loader.py` and
+//! `session_logger.py` have the rules, and `LLMMessage` and `SessionMetadata` in
+//! `core/types.py` the fields.
 //!
 //! ## Messages
 //!
@@ -31,7 +32,9 @@
 //! casr up to version 0.5 wrote folders named after the ID, without
 //! `meta.json`. It reads those too, and other names for role, content and time.
 
-use std::collections::{HashMap, VecDeque};
+mod unified;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -65,6 +68,10 @@ const CASR_ROLE_FIELD: &str = "casr_role";
 /// [`mistral_call_id`] had to change it.
 const CASR_CALL_ID_FIELD: &str = "casr_call_id";
 
+/// A command the user ran, on messages from Vibe's store. The older layout has
+/// it in `manual_shell`.
+const SHELL_COMMAND_FIELD: &str = "casr_shell_command";
+
 /// Tags around the text of a call that failed or was cancelled.
 const FAILURE_TAGS: [&str; 2] = ["tool_error", "user_cancellation"];
 
@@ -92,12 +99,29 @@ impl Vibe {
         Self::home().join("logs").join("session")
     }
 
-    /// Every folder with a session.
+    /// Every folder with a session in the older layout.
     fn session_folders() -> impl Iterator<Item = PathBuf> {
         Vibe.session_roots()
             .into_iter()
             .flat_map(|root| folders_in(&root))
     }
+
+    /// Every folder with a session in Vibe's store.
+    fn stored_sessions() -> impl Iterator<Item = PathBuf> {
+        Vibe.session_roots()
+            .into_iter()
+            .flat_map(|root| unified::folders(&root))
+    }
+}
+
+/// The session in Vibe's store that goes on with an older one. Vibe opens the
+/// first if there are several.
+fn successor(session_id: &str) -> Option<PathBuf> {
+    let candidates = Vibe::stored_sessions().filter_map(|folder| {
+        let (id, taken_over_at) = unified::origin(&folder).ok()?.took_over?;
+        (id == session_id).then_some((taken_over_at, folder))
+    });
+    Some(candidates.min()?.1)
 }
 
 /// The folders with a session in `root`.
@@ -239,7 +263,8 @@ fn note(msg: &CanonicalMessage) -> &str {
 
 /// What an injected message tells the model.
 fn injected_context(msg: &CanonicalMessage) -> HarnessContext {
-    let shell = &msg.extra["manual_shell"];
+    let shell = msg.extra.get("manual_shell");
+    let shell = shell.unwrap_or(&msg.extra[SHELL_COMMAND_FIELD]);
     let Some(command) = shell["command"].as_str() else {
         return HarnessContext::Notice(note(msg).trim().to_string());
     };
@@ -586,8 +611,14 @@ impl Provider for Vibe {
         roots
     }
 
-    /// Like Vibe, this takes the last used of several folders with the same ID.
+    /// Like Vibe, this takes the last used of several folders with the same ID,
+    /// and the session in Vibe's store that goes on with it, if there is one.
     fn owns_session(&self, session_id: &str) -> Option<PathBuf> {
+        let stored = Self::stored_sessions().find(|folder| folder_name(folder) == Some(session_id));
+        if let Some(folder) = stored {
+            debug!(provider = "vibe", folder = %folder.display(), session_id, "owns session");
+            return Some(folder.join(unified::CURRENT_FILE));
+        }
         let modified = |path: &PathBuf| -> Option<SystemTime> {
             path.metadata()
                 .and_then(|metadata| metadata.modified())
@@ -603,34 +634,72 @@ impl Provider for Vibe {
             })
             .map(|folder| folder.join(MESSAGES_FILE))
             .max_by_key(modified)?;
+        let path = match successor(session_id) {
+            Some(folder) => folder.join(unified::CURRENT_FILE),
+            None => path,
+        };
         debug!(provider = "vibe", path = %path.display(), session_id, "owns session");
         Some(path)
     }
 
+    /// Leaves out subagents, and older sessions that Vibe's store goes on with.
     fn list_sessions(&self) -> Option<Vec<(String, PathBuf)>> {
-        let sessions = Self::session_folders().filter_map(|folder| {
+        let mut sessions = Vec::new();
+        let mut taken_over = HashSet::new();
+        for folder in Self::stored_sessions() {
+            // If this fails, so does reading the session, with a reason.
+            let origin = unified::origin(&folder).unwrap_or_default();
+            taken_over.extend(origin.took_over.map(|(id, _)| id));
+            if let Some(id) = folder_name(&folder).filter(|_| !origin.is_subagent) {
+                sessions.push((id.to_string(), folder.join(unified::CURRENT_FILE)));
+            }
+        }
+        sessions.extend(Self::session_folders().filter_map(|folder| {
             let id = metadata_id(&folder).or_else(|| folder_name(&folder).map(String::from))?;
-            Some((id, folder.join(MESSAGES_FILE)))
-        });
-        Some(sessions.collect())
+            (!taken_over.contains(&id)).then(|| (id, folder.join(MESSAGES_FILE)))
+        }));
+        Some(sessions)
     }
 
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         debug!(path = %path.display(), "reading Vibe session");
+        let folder = path.parent().unwrap_or(Path::new(""));
+        let (mut info, mut warnings) = match read_metadata(folder) {
+            Ok(info) => (info.unwrap_or_default(), Vec::new()),
+            Err(error) => {
+                let warning =
+                    format!("The folder and the title of the Vibe session are unknown: {error:#}");
+                (Value::Null, vec![warning])
+            }
+        };
 
-        let mut lines = JsonLines::open(path)?;
-        let mut conversation = Conversation::default();
-        for line in lines.by_ref() {
-            conversation.add_line(line);
-        }
-        let mut messages = conversation.messages;
+        let is_stored = path
+            .file_name()
+            .is_some_and(|name| name == unified::CURRENT_FILE);
+        let (mut messages, lines) = if is_stored {
+            let contents = unified::read(folder)?;
+            // The store has these itself, so a damaged file is no loss.
+            warnings.clear();
+            let missing = "A part of the Vibe session is missing";
+            let problems = contents.problems.iter();
+            warnings.extend(problems.map(|problem| format!("{missing}: {problem}")));
+            for (name, value) in contents.info.as_object().into_iter().flatten() {
+                let is_known = name == "config" && !info[name].is_null();
+                if !value.is_null() && !is_known {
+                    info[name] = value.clone();
+                }
+            }
+            (contents.messages, contents.journal)
+        } else {
+            let mut lines = JsonLines::open(path)?;
+            let mut conversation = Conversation::default();
+            for line in lines.by_ref() {
+                conversation.add_line(line);
+            }
+            (conversation.messages, Some(lines))
+        };
         reindex_messages(&mut messages);
 
-        let folder = path.parent().unwrap_or(Path::new(""));
-        let (info, problem) = match read_metadata(folder) {
-            Ok(info) => (info.unwrap_or_default(), None),
-            Err(error) => (Value::Null, Some(format!("{error:#}"))),
-        };
         let text = |value: &Value| {
             let text = value.as_str().filter(|text| !text.trim().is_empty());
             text.map(String::from)
@@ -682,12 +751,16 @@ impl Provider for Vibe {
             source_path: path.to_path_buf(),
             model_name: model_name(&info),
         };
-        if let Some(problem) = problem {
-            session.add_read_warning(format!(
-                "The folder and the title of the Vibe session are unknown: {problem}"
-            ));
+        if session.messages.is_empty() && is_stored && !warnings.is_empty() {
+            anyhow::bail!(warnings.join(". "));
         }
-        lines.finish(session)
+        for warning in warnings {
+            session.add_read_warning(warning);
+        }
+        match lines {
+            Some(lines) => lines.finish(session),
+            None => Ok(session),
+        }
     }
 
     fn write_session(

@@ -273,7 +273,8 @@ cross_agent_session_resumer/
 │       ├── pi_agent.rs               # Pi Agent reader/writer
 │       ├── kiro.rs                   # Kiro CLI reader/writer
 │       ├── grok.rs                   # Grok Build reader/writer
-│       └── vibe.rs                   # Vibe reader/writer
+│       ├── vibe.rs                   # Vibe reader/writer
+│       └── vibe/unified.rs           # Reads the store of current Vibe
 ├── tests/                            # Integration tests
 ├── scripts/                          # E2E and smoke test scripts
 └── docs/                             # Design docs and porting notes
@@ -567,6 +568,7 @@ We only use **Cargo** in this project, NEVER any other package manager.
 | `rich_rust` | Terminal table for `list` output |
 | `rayon` | Parallel session scanning |
 | `zstd` | Reading Codex's compressed rollouts (`.jsonl.zst`) |
+| `flate2` | Reading compressed parts of Vibe's store (`.json.gz`) |
 | `vergen-gitcl` | Build metadata embedding (build.rs) |
 
 ### Release Profile
