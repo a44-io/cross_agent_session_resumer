@@ -178,6 +178,14 @@
       "category": "synthetic",
       "intent": "Basic Amp centralized thread fixture with workspace and timestamp metadata."
     },
+    "amp_exported": {
+      "provider": "amp",
+      "format": "json",
+      "path": "amp/exported_thread.json",
+      "expected": "expected/amp_exported.json",
+      "category": "synthetic",
+      "intent": "A thread as `amp threads export` prints it: reasoning, calls with every kind of result, commands of the user (one hidden) and a summary."
+    },
     "aider_simple": {
       "provider": "aider",
       "format": "md",

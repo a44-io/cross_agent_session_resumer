@@ -1,0 +1,16 @@
+{
+  "fixture_id": "amp_exported",
+  "provider_slug": "amp",
+  "session_id": "T-cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+  "workspace": "/data/projects/notes",
+  "title": "Notes file",
+  "message_count": 9,
+  "roles": ["User", "User", "Assistant", "Assistant", "User", "Assistant", "User", "Other(info)", "Assistant"],
+  "started_at_present": true,
+  "ended_at_present": true,
+  "model_name": null,
+  "has_tool_calls": true,
+  "has_tool_results": true,
+  "known_lossy_fields": [],
+  "notes": "Made-up content in the format of Amp 0.0.1797854438. The hidden command is left out."
+}

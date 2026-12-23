@@ -25,9 +25,25 @@
 //! read-only threads. A dry run of it accepts what casr writes for Claude Code
 //! and Codex.
 //!
-//! The thread JSON format is Amp-internal but resembles Anthropic-style message
-//! blocks: messages have a `role` and an array `content` with blocks like
-//! `{type:"text", text:"..."}`, `{type:"tool_use", ...}`, `{type:"tool_result", ...}`.
+//! `amp threads export` prints a thread the way the files above have it, so
+//! casr reads that output with `--source <file>`.
+//!
+//! ## Messages
+//!
+//! The format is Amp-internal. The blocks below are what `amp threads import`
+//! uploads and `amp threads markdown` shows, seen with a server that stands in
+//! for Amp's. No thread from a real account was at hand.
+//!
+//! - A message has a `role` (`user`, `assistant`, `info`) and an array
+//!   `content`. The time is in `meta.sentAt`, if there is one
+//! - `{"type":"text","text":…}`, `{"type":"thinking","thinking":…}`
+//! - `{"type":"tool_use","id":…,"name":…,"input":…}`
+//! - `{"type":"tool_result","toolUseID":…,"run":…}` with
+//!   `{"status":"done","result":…}` or `{"status":"error","error":{"message":…}}`.
+//!   Commands have the result `{"output":…,"exitCode":…}`. In older threads the
+//!   text can be in `progress`, where casr writes it too
+//! - `{"type":"manual_bash_invocation","args":{"cmd":…},"toolRun":…}` in an
+//!   `info` message: a command the user ran. `toolRun` is like `run`
 
 use std::path::{Path, PathBuf};
 
@@ -36,8 +52,8 @@ use tracing::{debug, trace};
 
 use crate::discovery::DetectionResult;
 use crate::model::{
-    CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
-    flatten_text, normalize_role, reindex_messages, truncate_title,
+    CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
+    flatten_content, flatten_text, normalize_role, reindex_messages, truncate_title,
 };
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
@@ -235,6 +251,62 @@ impl Amp {
         }
     }
 
+    /// What a finished tool returned: text, a list, or an object.
+    fn result_text(result: &serde_json::Value) -> String {
+        // Commands have their output in `output`, files their text in `content`.
+        let text = match result["output"].as_str().or(result["content"].as_str()) {
+            Some(text) => text.to_string(),
+            None => match flatten_content(result) {
+                text if text.is_empty() && !result.is_string() => result.to_string(),
+                text => text,
+            },
+        };
+        match result["exitCode"].as_i64() {
+            None | Some(0) => text,
+            Some(code) => format!("Exit code {code}\n{text}").trim_end().to_string(),
+        }
+    }
+
+    /// The text of a `run`, which is what became of a tool call.
+    fn run_text(run: &serde_json::Value) -> String {
+        let result = run.get("result").filter(|result| !result.is_null());
+        let error = &run["error"];
+        result
+            .map(Self::result_text)
+            .or_else(|| error["message"].as_str().or(error.as_str()).map(Into::into))
+            .or_else(|| run.get("progress").and_then(Self::render_tool_progress))
+            .unwrap_or_else(|| match run["status"].as_str() {
+                None | Some("") => String::new(),
+                Some(status) => format!("[tool_result status: {status}]"),
+            })
+    }
+
+    /// The model's reasoning in the content of a message.
+    fn extract_thinking(content: &serde_json::Value) -> String {
+        let thinking: Vec<&str> = content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "thinking")
+            .filter_map(|block| block["thinking"].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        thinking.join("\n")
+    }
+
+    /// The block of a shell command the user ran themselves.
+    fn manual_command(msg: &serde_json::Value) -> Option<&serde_json::Value> {
+        let mut blocks = msg["content"].as_array()?.iter();
+        blocks.find(|block| block["type"] == "manual_bash_invocation")
+    }
+
+    fn command_context(block: &serde_json::Value) -> Option<HarnessContext> {
+        Some(HarnessContext::ShellCommand {
+            command: block["args"]["cmd"].as_str()?.to_string(),
+            output: Self::run_text(&block["toolRun"]).trim_end().to_string(),
+        })
+    }
+
     fn extract_tool_results(content: &serde_json::Value) -> Vec<ToolResult> {
         let serde_json::Value::Array(blocks) = content else {
             return vec![];
@@ -255,35 +327,14 @@ impl Amp {
                     .and_then(|v| v.as_str())
                     .map(String::from);
 
-                let run = obj.get("run").cloned().unwrap_or(serde_json::Value::Null);
-                let status = run
-                    .as_object()
-                    .and_then(|r| r.get("status"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let is_error = matches!(status, "error" | "cancelled" | "rejected-by-user");
-
-                let content_str = run
-                    .as_object()
-                    .and_then(|r| r.get("progress"))
-                    .and_then(Self::render_tool_progress)
-                    .or_else(|| {
-                        run.as_object()
-                            .and_then(|r| r.get("result"))
-                            .map(flatten_content)
-                    })
-                    .unwrap_or_else(|| {
-                        if status.is_empty() {
-                            String::new()
-                        } else {
-                            format!("[tool_result status: {status}]")
-                        }
-                    });
-
+                let run = obj.get("run").unwrap_or(&serde_json::Value::Null);
                 Some(ToolResult {
                     call_id,
-                    content: content_str,
-                    is_error,
+                    content: Self::run_text(run),
+                    is_error: matches!(
+                        run["status"].as_str(),
+                        Some("error" | "cancelled" | "rejected-by-user")
+                    ),
                 })
             })
             .collect()
@@ -611,6 +662,39 @@ impl Provider for Amp {
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
 
+            if let Some(block) = Self::manual_command(msg) {
+                // Amp itself leaves out the hidden ones when it shows a thread.
+                if block["hidden"] != true
+                    && let Some(context) = Self::command_context(block)
+                {
+                    messages.push(CanonicalMessage {
+                        idx,
+                        role: MessageRole::User,
+                        content: context.plain_text(),
+                        timestamp: Self::extract_message_timestamp(msg),
+                        author: None,
+                        tool_calls: vec![],
+                        tool_results: vec![],
+                        extra: msg.clone(),
+                    });
+                }
+                continue;
+            }
+
+            let thinking = Self::extract_thinking(&content_val);
+            if !thinking.is_empty() {
+                messages.push(CanonicalMessage {
+                    idx,
+                    role: MessageRole::Assistant,
+                    content: thinking,
+                    timestamp: Self::extract_message_timestamp(msg),
+                    author: Some("reasoning".to_string()),
+                    tool_calls: vec![],
+                    tool_results: vec![],
+                    extra: serde_json::json!({}),
+                });
+            }
+
             let mut content = flatten_text(&content_val);
             if content.trim().is_empty()
                 && let Some(summary_text) = Self::extract_info_summary_text(msg)
@@ -651,6 +735,7 @@ impl Provider for Amp {
         let title = title.or_else(|| {
             messages
                 .iter()
+                .filter(|m| Self::manual_command(&m.extra).is_none())
                 .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
                 .map(|m| truncate_title(&m.content, 100))
         });
@@ -735,15 +820,37 @@ impl Provider for Amp {
     fn stores_tool_blocks(&self) -> bool {
         true
     }
+
+    fn translate_harness_records(&self, session: &mut CanonicalSession, target: &dyn Provider) {
+        for msg in &mut session.messages {
+            let context = match Self::manual_command(&msg.extra) {
+                Some(block) => Self::command_context(block),
+                // A summary, or a note. No other tool has this role.
+                None if msg.role == MessageRole::Other("info".to_string()) => {
+                    Some(HarnessContext::Notice(std::mem::take(&mut msg.content)))
+                }
+                None => None,
+            };
+            if let Some(context) = context {
+                msg.role = MessageRole::User;
+                msg.content = target.render_harness_context(&context);
+                msg.extra["synthetic"] = true.into();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Amp, import_command};
-    use crate::model::{CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult};
+    use crate::model::{
+        CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
+    };
     use crate::providers::Provider;
+    use crate::providers::codex::Codex;
+    use serde_json::json;
     use std::io::Write;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn read_thread(json: serde_json::Value) -> CanonicalSession {
         let mut tmp = tempfile::NamedTempFile::with_suffix(".json").expect("tmp thread file");
@@ -840,6 +947,164 @@ mod tests {
         );
         assert_eq!(session.messages[2].tool_results[0].content, "ok");
         assert!(!session.messages[2].tool_results[0].is_error);
+    }
+
+    #[test]
+    fn a_run_is_read_whatever_the_tool_returned() {
+        for (run, expected) in [
+            (json!({"status": "done", "result": "text"}), "text"),
+            (json!({"status": "done", "result": ""}), ""),
+            (
+                json!({"status": "done", "result": {"output": "a\nb"}}),
+                "a\nb",
+            ),
+            (
+                json!({"status": "done", "result": {"output": "", "exitCode": 0}}),
+                "",
+            ),
+            (
+                json!({"status": "done", "result": {"output": "no", "exitCode": 2}}),
+                "Exit code 2\nno",
+            ),
+            (
+                json!({"status": "done", "result": {"output": "", "exitCode": 1}}),
+                "Exit code 1",
+            ),
+            (
+                json!({"status": "done", "result": {"content": "1: x", "absolutePath": "/p"}}),
+                "1: x",
+            ),
+            (
+                json!({"status": "done", "result": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}),
+                "a\nb",
+            ),
+            (
+                json!({"status": "done", "result": ["a.rs:1", "b.rs:2"]}),
+                "a.rs:1\nb.rs:2",
+            ),
+            (
+                json!({"status": "done", "result": {"diff": "+x"}}),
+                r#"{"diff":"+x"}"#,
+            ),
+            // How casr writes results.
+            (json!({"status": "done", "progress": "ok"}), "ok"),
+            (
+                json!({"status": "done", "result": null, "progress": {"output": "ok"}}),
+                "ok",
+            ),
+            (
+                json!({"status": "error", "error": {"message": "no such file"}}),
+                "no such file",
+            ),
+            (json!({"status": "error", "progress": "ok"}), "ok"),
+            (
+                json!({"status": "cancelled", "progress": {"output": "half"}}),
+                "half",
+            ),
+            (
+                json!({"status": "rejected-by-user"}),
+                "[tool_result status: rejected-by-user]",
+            ),
+            (json!(null), ""),
+        ] {
+            assert_eq!(Amp::run_text(&run), expected, "{run}");
+        }
+    }
+
+    #[test]
+    fn reader_understands_what_amp_exports() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/amp/exported_thread.json"
+        );
+        let mut session = Amp.read_session(Path::new(path)).unwrap();
+        assert_eq!(
+            session.workspace,
+            Some(PathBuf::from("/data/projects/notes"))
+        );
+
+        let info = MessageRole::Other("info".to_string());
+        let messages: Vec<_> = session
+            .messages
+            .iter()
+            .map(|m| (&m.role, m.author.as_deref(), m.content.as_str()))
+            .collect();
+        let command = "The user ran a shell command themselves (not a request):\n\
+                       $ git status --short\n M notes.txt";
+        assert_eq!(
+            messages,
+            [
+                (&MessageRole::User, None, command),
+                (
+                    &MessageRole::User,
+                    None,
+                    "List the files, then read todo.txt"
+                ),
+                (
+                    &MessageRole::Assistant,
+                    Some("reasoning"),
+                    "I should list first."
+                ),
+                (&MessageRole::Assistant, None, "Listing them."),
+                (&MessageRole::User, None, ""),
+                (&MessageRole::Assistant, None, ""),
+                (&MessageRole::User, None, ""),
+                (&info, None, "There is no todo.txt, and two checks fail."),
+                (&MessageRole::Assistant, None, "There is no todo.txt."),
+            ]
+        );
+        let results: Vec<_> = session
+            .messages
+            .iter()
+            .flat_map(|m| &m.tool_results)
+            .map(|r| {
+                (
+                    r.call_id.as_deref().unwrap(),
+                    r.content.as_str(),
+                    r.is_error,
+                )
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("toolu_01", "notes.txt\nsrc", false),
+                ("toolu_02", "File does not exist.", true),
+                ("toolu_03", "Exit code 2\n2 failed", false),
+            ]
+        );
+
+        // For another tool, the command and the summary are context.
+        Amp.translate_harness_records(&mut session, &Codex);
+        assert_eq!(
+            session.messages[0].content,
+            Codex.render_harness_context(&HarnessContext::ShellCommand {
+                command: "git status --short".to_string(),
+                output: " M notes.txt".to_string(),
+            })
+        );
+        assert_eq!(session.messages[7].role, MessageRole::User);
+        for (idx, msg) in session.messages.iter().enumerate() {
+            assert_eq!(
+                msg.extra["synthetic"] == true,
+                idx == 0 || idx == 7,
+                "{idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn title_is_never_a_command_of_the_user() {
+        let mut thread = base_thread("T-550e8400-e29b-41d4-a716-446655440006", 1);
+        thread["messages"] = json!([
+            {"role": "info", "content": [{
+                "type": "manual_bash_invocation",
+                "args": {"cmd": "ls"},
+                "toolRun": {"status": "done", "result": {"output": "a"}}
+            }]},
+            user_msg("Fix the bug", 2),
+        ]);
+        assert_eq!(read_thread(thread).title.as_deref(), Some("Fix the bug"));
     }
 
     #[test]

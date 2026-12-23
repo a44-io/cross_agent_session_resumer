@@ -589,6 +589,14 @@ fn fixture_amp_simple() {
     assert_session_matches(&session, &expected, "amp_simple");
 }
 
+#[test]
+fn fixture_amp_exported() {
+    let path = fixtures_dir().join("amp/exported_thread.json");
+    let session = Amp.read_session(&path).expect("amp_exported should parse");
+    let expected = load_expected("amp_exported");
+    assert_session_matches(&session, &expected, "amp_exported");
+}
+
 // ---------------------------------------------------------------------------
 // Aider fixtures
 // ---------------------------------------------------------------------------

@@ -1760,6 +1760,41 @@ fn cli_resume_amp_to_cc_works_with_source_hint() {
         .stdout(predicate::str::contains("claude-code"));
 }
 
+/// Current Amp has its threads on a server, and `amp threads export` prints
+/// them.
+#[test]
+fn cli_resume_reads_a_thread_that_amp_exported() {
+    let tmp = TempDir::new().unwrap();
+    let thread = fixtures_dir().join("amp/exported_thread.json");
+    let output = casr_cmd(&tmp)
+        .args(["--json", "resume", "cc"])
+        .arg("T-cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+        .arg("--source")
+        .arg(&thread)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["source_provider"], "amp");
+
+    let written = fs::read_to_string(parsed["written_paths"][0].as_str().unwrap()).unwrap();
+    let places: Vec<_> = [
+        "git status --short",
+        "List the files, then read todo.txt",
+        "Listing them.",
+        "notes.txt\\nsrc",
+        "File does not exist.",
+        "Exit code 2",
+        "two checks fail",
+        "There is no todo.txt.\"",
+    ]
+    .iter()
+    .map(|text| written.find(text).unwrap_or_else(|| panic!("no {text}")))
+    .collect();
+    assert!(places.is_sorted(), "{places:?}");
+    assert!(!written.contains("NOT_FOR_THE_MODEL"));
+}
+
 #[test]
 fn cli_resume_cc_to_aider_works_and_is_discoverable() {
     let tmp = TempDir::new().unwrap();

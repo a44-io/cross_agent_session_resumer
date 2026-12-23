@@ -134,7 +134,7 @@ casr -gmi 40f2cb68-fed7-4cee-83de-2b63ba9b7813   # Gemini CLI
 
 ## What this fork changes
 
-The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, changes 17 and 18 about tool calls and results in all others, change 19 about OpenCode as a target, change 20 about finding a session by its ID, change 21 about which targets work, changes 22 and 23 about OpenClaw and Vibe, as the source and as a target, and change 24 about who can read what casr writes.
+The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fddac72..HEAD` lists them). Changes 1 to 7 serve one goal, which is to convert a Claude Code session into a session Codex can actually use. Change 8 is about the other targets, change 9 about Codex as the source, change 10 about where Claude Code keeps its sessions, change 11 about message order in ChatGPT and OpenCode, change 12 about Gemini and Pi as targets, changes 13 and 14 about Antigravity as the source, change 15 about tool calls in Cline, Amp and OpenClaw, change 16 about Aider as a target, changes 17 and 18 about tool calls and results in all others, change 19 about OpenCode as a target, change 20 about finding a session by its ID, change 21 about which targets work, changes 22 and 23 about OpenClaw and Vibe, as the source and as a target, change 24 about who can read what casr writes, and change 25 about Amp as the source.
 
 | # | Area | Before (upstream) | After (this fork) |
 |---|---|---|---|
@@ -162,6 +162,7 @@ The fork's commits sit on top of upstream commit `fddac72` (`git log --stat fdda
 | 22 | **OpenClaw** | casr knew only the session files of older versions, and only those of an agent named `openclaw`. Current OpenClaw keeps sessions in a database for each agent. So casr found none of them, and OpenClaw never saw a converted one. The printed `openclaw --resume` doesn't exist. | casr reads the databases of all agents, including compressed and archived sessions, and follows OpenClaw's resets and branches. It adds sessions through OpenClaw's own import, and prints a command that opens them. Details in [OpenClaw](#openclaw). |
 | 23 | **Vibe** | casr wrote folders that `vibe --resume` doesn't look into, and described tool calls in the text. Vibe's own sessions were listed under the name of their folder, without title and workspace, and those of current versions not at all. `VIBE_HOME` meant another folder than it does for Vibe. | casr writes Vibe's folders with `meta.json`, native calls and results. It reads title, workspace, model, calls and reasoning from them and from the store of current versions. `VIBE_HOME` is Vibe's home folder. Sessions that casr wrote before are still read. |
 | 24 | **File permissions** | With the usual settings, every user of the machine could read a converted session. | New files and folders are only open to you. A file that casr replaces keeps its permissions. |
+| 25 | **Amp as the source** | The output of shell commands came out empty, and a tool's error as `[tool_result status: error]`. Reasoning and commands the user ran were left out. | casr reads all of them, also from what `amp threads export` prints. |
 
 `CHANGELOG.md` covers upstream releases through v0.5.0 and does not list these changes. Both upstream and this fork report version `0.5.0`, so use the git SHA that `casr --version` also prints to tell a fork build apart.
 
@@ -281,7 +282,7 @@ casr resume cod "$CLAUDE_CODE_SESSION_ID" --max-context-tokens 80000   # smaller
 | Verify the written file | Yes, read-back with rollback | No | N/A | Rarely |
 | Atomic writes, conflict checks, backups | Yes | N/A | N/A | Rarely |
 | Machine-readable output | `--json` | No | Sometimes | Depends |
-| Translate harness records (`!` commands, folder moves) | Claude Code, Codex, Antigravity, OpenClaw and Pi-Agent sources | No | No | No |
+| Translate harness records (`!` commands, folder moves) | Claude Code, Codex, Amp, Antigravity, OpenClaw and Pi-Agent sources | No | No | No |
 
 **When casr fits.**
 
@@ -337,7 +338,7 @@ A provider counts as installed when its binary is on `PATH` or its data director
 | Cursor | `~/.config/Cursor/User/globalStorage/state.vscdb`, or `~/Library/Application Support/Cursor/...` on macOS | `CURSOR_HOME` (the Cursor config directory) |
 | Cline | `<editor>/User/globalStorage/saoudrizwan.claude-dev/tasks/<task-id>/`, where `<editor>` is VS Code, VS Code Insiders, VSCodium or Cursor | `CLINE_HOME` (the `saoudrizwan.claude-dev` directory) |
 | Aider | `.aider.chat.history.md` in the current folder, under `AIDER_HOME`, or at `AIDER_CHAT_HISTORY_FILE`. One file can hold many sessions | `AIDER_HOME`, `AIDER_CHAT_HISTORY_FILE` |
-| Amp | `~/.local/share/amp/threads/<thread-id>.json`, plus legacy editor storage `sourcegraph.amp/threads3/` | `AMP_HOME` (directory containing `threads/`), `AMP_DATA_HOME`, `XDG_DATA_HOME` |
+| Amp | `~/.local/share/amp/threads/<thread-id>.json`, plus legacy editor storage `sourcegraph.amp/threads3/`. Current versions have their threads on ampcode.com, see below | `AMP_HOME` (directory containing `threads/`), `AMP_DATA_HOME`, `XDG_DATA_HOME` |
 | OpenCode | `opencode.db` (or a preview build's `opencode-<channel>.db`) in `$XDG_DATA_HOME/opencode/` (default `~/.local/share/opencode/`). Older versions: `opencode.db` in `./.opencode/` (current folder and its parents), `~/.opencode/`, or a `data.directory` set in OpenCode's config | OpenCode's own `OPENCODE_DB` (replaces the ones in the data folder). `OPENCODE_DB_PATH` (a file) or `OPENCODE_HOME` replace all of them, for casr only |
 | ChatGPT | `~/Library/Application Support/com.openai.chat/conversations-<uuid>/` (unencrypted v1 files), macOS only | `CHATGPT_HOME` |
 | ClawdBot | `~/.clawdbot/sessions/*.jsonl` | `CLAWDBOT_HOME` (replaces `~/.clawdbot/sessions`) |
@@ -353,13 +354,30 @@ Overrides also let you test conversions safely. Point the provider homes at a te
 ### Provider notes
 
 - **Antigravity CLI (`agy`)** stores conversations as protobuf trajectories that the `agy` runtime owns. casr reads them (from `transcript.jsonl`, with long texts from the database) but refuses to write one, because there is no supported way to create a resumable `agy` conversation. To use `agy` as a source, run `casr resume cc <agy-uuid> --source agy`.
+
 - **OpenCode** sessions of every version can be read. Converting into it needs OpenCode 2 on `PATH`, since OpenCode itself imports the session. See [OpenCode](#opencode).
+
 - **Grok Build** sessions are written as the native session folder (`updates.jsonl` plus `summary.json`) under `~/.grok/sessions/<percent-encoded-cwd>/<uuid>/`.
+
 - **Cursor, Cline** have no "resume this session ID" command, so casr prints a command that opens the tool. **Aider** loads its whole chat history file.
+
 - **Amp**: casr writes the thread to a local file, but current Amp (checked in December 2026) only opens threads from ampcode.com, so the printed command doesn't find it. casr warns about that. Amp's own import does work with sessions of Claude Code and Codex, also with those casr wrote: convert with `casr resume cc <session-id>`, then run `amp threads import claude <new-session-id>`. That uploads the session to ampcode.com as a read-only thread. Add `--dry-run` to try it without uploading.
+
+  For the same reason, casr doesn't find the threads of current Amp by itself, only those that older versions left in the folders above. Export the thread first:
+
+  ```bash
+  amp threads export T-<uuid> > T-<uuid>.json
+  casr resume cc T-<uuid> --source T-<uuid>.json
+  ```
+
+  casr reads texts, reasoning, tool calls with their results, and shell commands you ran yourself. This was checked with the messages that Amp's import creates and a local server in place of ampcode.com, not with a thread of a real account.
+
 - **ChatGPT**: the command opens chatgpt.com, which doesn't have conversations that casr wrote for the macOS app.
+
 - **OpenClaw** sessions of current and older versions can be read. Converting into it needs `openclaw` on `PATH`, since OpenClaw itself imports the session, and it only does that while its Gateway is stopped. See [OpenClaw](#openclaw).
+
 - **Vibe** (tested with 2.16, 2.22, 2.26 and 3.2) opens the sessions casr writes, with tool calls and results. Current versions go to the session's folder themselves. 2.22 and older stay where you start them, so start those in the project. Since 2.26, and for some users since 2.25, Vibe keeps its own sessions in a new store (`logs/session/unified/`). casr reads that too, tested with 3.2.8, but never writes there. When Vibe resumes an older session, it goes on in the new store under a new ID. casr then lists only the new one, and finds it by the whole older ID as well. Subagents' sessions are not listed.
+
 - **ClawdBot** has been renamed to OpenClaw. Don't convert into it: neither its last release (2026.1.24) nor OpenClaw opens the files casr writes for it, and casr warns about that. Use `ocl` instead. The sessions of a real ClawdBot have OpenClaw's format, so casr reads them as OpenClaw's: `OPENCLAW_STATE_DIR=~/.clawdbot casr list --all --provider ocl`.
 
 ---
@@ -549,7 +567,7 @@ casr resume cc <session-id> --json
 | `--enrich` | off | Prepend two synthetic system messages, a conversion notice and a snapshot of the last 4 messages. Also forces a write for same-provider conversions |
 | `--max-context-tokens <N>` | `200000` | Cap the transferred history at about N tokens (estimated at 4 characters per token). `0` means no cap |
 | `--max-tool-output <N>` | `4000` | Trim each tool result to about N characters, keeping the start and end. `0` means no trimming |
-| `--keep-reasoning` | off | Keep the source agent's reasoning traces (from Codex, Grok, Kiro, OpenClaw, OpenCode, Pi and Vibe sources). By default they are dropped, since another agent can't use them |
+| `--keep-reasoning` | off | Keep the source agent's reasoning traces (from Amp, Codex, Grok, Kiro, OpenClaw, OpenCode, Pi and Vibe sources). By default they are dropped, since another agent can't use them |
 | `--workspace <PATH>` | recorded, else current folder | Project folder to stamp into the target session. Relative paths are made absolute. casr warns, but continues, if the folder does not exist (OpenCode as the target needs one that does) |
 
 **Shorthand.** `-cc`, `-cod`, `-gmi` and `-agy` before the session ID expand to `resume <alias>`.
@@ -942,6 +960,13 @@ OpenClaw has Pi's entries. Its `custom_message` entries whose type starts with `
 | `custom_message` (a note from an extension) | A `Notice` |
 | `compaction` | A `Notice` that starts with `Summary of the conversation up to this point:` |
 | `branch_summary` | A `Notice` that starts with `Summary of a part of the conversation that the user went back from:` |
+
+### Amp sources
+
+| Block in a message with the role `info` | Becomes |
+|---|---|
+| `manual_bash_invocation` (a command you ran yourself) | A `ShellCommand`. If the block is `hidden`, it is left out |
+| A text or a summary | A `Notice` |
 
 Translated records are marked synthetic (`extra.synthetic = true`) so the context budget treats them as context, not as the task.
 
@@ -1499,8 +1524,8 @@ Pin it with `--source <alias>` or point at the file with `--source <path>`.
 | Area | Current state |
 |---|---|
 | Images | Not carried over. Claude Code image blocks are dropped, and the target sees `[Image #1]`-style text with no picture. A Claude Code `[Image: source: …]` note survives as a notice, so the target learns the file path but not the pixels |
-| Thinking and reasoning | Claude Code thinking blocks are not read. Reasoning traces from Codex, Grok, Kiro, OpenClaw, OpenCode, Pi and Vibe are dropped unless `--keep-reasoning` |
-| Harness translation | Implemented for Claude Code, Codex, Gemini CLI, Antigravity, OpenClaw and Pi-Agent sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
+| Thinking and reasoning | Claude Code thinking blocks are not read. Reasoning traces from Amp, Codex, Grok, Kiro, OpenClaw, OpenCode, Pi and Vibe are dropped unless `--keep-reasoning` |
+| Harness translation | Implemented for Claude Code, Codex, Gemini CLI, Amp, Antigravity, OpenClaw and Pi-Agent sources. Native rendering exists for Codex and Claude Code, and other targets get plain text. Records from other sources pass through unchanged |
 | Tool calls in text-only targets | ClawdBot, Factory, Cursor, ChatGPT and Aider get tool calls and results as text. Of a call's arguments, only the most telling one is kept |
 | Antigravity CLI | Read only, so it can't be a target. Long texts that it cleared from its database stay cut, with a warning |
 | OpenCode | As a target it needs OpenCode 2 on `PATH` and a workspace folder that exists. The import command is marked experimental in OpenCode, and casr was tested with 2.6.6 |
