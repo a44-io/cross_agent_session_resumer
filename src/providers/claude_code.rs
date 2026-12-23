@@ -31,7 +31,6 @@ use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
-use anyhow::Context;
 use tracing::{debug, info, trace, warn};
 
 use crate::discovery::DetectionResult;
@@ -39,6 +38,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, HarnessContext, MessageRole, ToolCall, ToolResult,
     main_model, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
+use crate::providers::json_lines::JsonLines;
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
 /// Claude Code provider implementation.
@@ -255,9 +255,7 @@ impl Provider for ClaudeCode {
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         debug!(path = %path.display(), "reading Claude Code session");
 
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("failed to open {}", path.display()))?;
-        let reader = BufReader::new(file);
+        let mut lines = JsonLines::open(path)?;
 
         // Session-level metadata. The session ID and version come from the
         // first entry that has them; the workspace and branch from the latest.
@@ -278,35 +276,8 @@ impl Provider for ClaudeCode {
         // Each message's place in the record tree, in step with `messages`.
         let mut message_nodes: Vec<Option<usize>> = Vec::new();
         let mut tree = RecordTree::default();
-        let mut line_num: usize = 0;
-        let mut skipped: usize = 0;
 
-        for line_result in reader.lines() {
-            line_num += 1;
-
-            let line = match line_result {
-                Ok(l) => l,
-                Err(e) => {
-                    warn!(line = line_num, error = %e, "skipping unreadable line");
-                    skipped += 1;
-                    continue;
-                }
-            };
-
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let entry: serde_json::Value = match serde_json::from_str(trimmed) {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!(line = line_num, error = %e, "skipping malformed JSON line");
-                    skipped += 1;
-                    continue;
-                }
-            };
-
+        while let Some(entry) = lines.next() {
             // Extract session-level metadata from first entry that has them.
             if session_id.is_none()
                 && let Some(sid) = entry.get("sessionId").and_then(|v| v.as_str())
@@ -374,7 +345,7 @@ impl Provider for ClaudeCode {
             let is_conversational = matches!(entry_type, Some("user") | Some("assistant"));
             if !is_conversational {
                 trace!(
-                    line = line_num,
+                    line = lines.line(),
                     ?entry_type,
                     "skipping non-conversational entry"
                 );
@@ -399,7 +370,7 @@ impl Provider for ClaudeCode {
 
             // Skip messages that have neither text nor tool payloads.
             if content.trim().is_empty() && tool_calls.is_empty() && tool_results.is_empty() {
-                trace!(line = line_num, "skipping empty content message");
+                trace!(line = lines.line(), "skipping empty content message");
                 continue;
             }
 
@@ -499,11 +470,11 @@ impl Provider for ClaudeCode {
         debug!(
             session_id,
             messages = messages.len(),
-            skipped,
+            intact = lines.is_intact(),
             "Claude Code session parsed"
         );
 
-        let mut session = CanonicalSession {
+        lines.finish(CanonicalSession {
             session_id,
             provider_slug: "claude-code".to_string(),
             workspace,
@@ -514,9 +485,7 @@ impl Provider for ClaudeCode {
             metadata: serde_json::Value::Object(metadata),
             source_path: path.to_path_buf(),
             model_name,
-        };
-        session.warn_of_skipped_lines(skipped);
-        Ok(session)
+        })
     }
 
     fn write_session(

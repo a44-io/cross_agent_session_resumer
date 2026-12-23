@@ -252,6 +252,7 @@ cross_agent_session_resumer/
 │   ├── subprocess.rs                 # Runs a target's own CLI with a time limit (Codex, OpenCode, OpenClaw)
 │   └── providers/
 │       ├── mod.rs                    # Provider trait + provider wiring
+│       ├── json_lines.rs             # Reads files with a JSON value on each line
 │       ├── claude_code.rs            # Claude Code reader/writer + harness record translation
 │       ├── codex.rs                  # Codex reader/writer
 │       ├── gemini.rs                 # Gemini CLI reader/writer

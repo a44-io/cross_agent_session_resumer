@@ -25,8 +25,8 @@ use rusqlite::{Connection, OptionalExtension};
 use tracing::{debug, trace, warn};
 
 use crate::providers::antigravity::open_db;
+use crate::providers::json_lines::JsonLines;
 use crate::providers::opencode::OpenCode;
-use crate::providers::pi_agent::parse_lines;
 
 /// The agent OpenClaw sets up first.
 const DEFAULT_AGENT: &str = "main";
@@ -515,8 +515,9 @@ impl Database {
             };
             let decoder = zstd::stream::read::Decoder::new(packed.as_slice())
                 .with_context(|| format!("could not decompress {name}"))?;
-            let (records, skipped) = parse_lines(BufReader::new(decoder));
-            if skipped > 0 {
+            let mut lines = JsonLines::new(BufReader::new(decoder), Path::new(&name));
+            let records: Vec<serde_json::Value> = lines.by_ref().collect();
+            if !lines.is_intact() {
                 bail!("{name} is damaged");
             }
             for record in records.iter().filter(|r| r["kind"] == "event") {

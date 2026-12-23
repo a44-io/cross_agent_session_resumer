@@ -19,7 +19,6 @@
 //! Sessions are identified by the filename stem (e.g. `my-session` from
 //! `my-session.jsonl`).
 
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use tracing::{debug, info, trace};
@@ -29,6 +28,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, flatten_content, normalize_role,
     parse_timestamp, reindex_messages, truncate_title,
 };
+use crate::providers::json_lines::JsonLines;
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// ClawdBot provider implementation.
@@ -131,28 +131,12 @@ impl Provider for ClawdBot {
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         debug!(path = %path.display(), "reading ClawdBot session");
 
-        let file = std::fs::File::open(path)
-            .map_err(|e| anyhow::anyhow!("failed to open {}: {e}", path.display()))?;
-        let reader = std::io::BufReader::new(file);
-
+        let mut lines = JsonLines::open(path)?;
         let mut messages: Vec<CanonicalMessage> = Vec::new();
         let mut started_at: Option<i64> = None;
         let mut ended_at: Option<i64> = None;
 
-        for line_result in reader.lines() {
-            let line = match line_result {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-
-            let val: serde_json::Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
+        for val in lines.by_ref() {
             let role_str = val
                 .get("role")
                 .and_then(|v| v.as_str())
@@ -206,7 +190,7 @@ impl Provider for ClawdBot {
             "ClawdBot session parsed"
         );
 
-        Ok(CanonicalSession {
+        lines.finish(CanonicalSession {
             session_id,
             provider_slug: "clawdbot".to_string(),
             workspace: None,

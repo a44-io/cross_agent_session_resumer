@@ -54,6 +54,7 @@ use crate::model::{
 };
 use crate::providers::antigravity::CHECKPOINT_LABEL;
 use crate::providers::claude_code::coerce_tool_input;
+use crate::providers::json_lines::JsonLines;
 use crate::providers::openclaw::CASR_CONTINUES_FIELD;
 use crate::providers::{Provider, WriteOptions, WrittenSession, env_path};
 
@@ -379,11 +380,8 @@ impl Provider for PiAgent {
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         debug!(path = %path.display(), "reading Pi-Agent session");
 
-        let file = std::fs::File::open(path)
-            .map_err(|e| anyhow::anyhow!("failed to open {}: {e}", path.display()))?;
-        let reader = std::io::BufReader::new(file);
-
-        let (entries, skipped) = parse_lines(reader);
+        let mut lines = JsonLines::open(path)?;
+        let entries: Vec<serde_json::Value> = lines.by_ref().collect();
         let (live, complete) = live_entries(&entries);
         let abandoned = live.iter().filter(|live| !**live).count();
         debug!(
@@ -443,7 +441,7 @@ impl Provider for PiAgent {
             "Pi-Agent session parsed"
         );
 
-        let mut session = CanonicalSession {
+        let mut session = lines.finish(CanonicalSession {
             session_id,
             provider_slug: "pi-agent".to_string(),
             workspace,
@@ -454,8 +452,7 @@ impl Provider for PiAgent {
             metadata,
             source_path: path.to_path_buf(),
             model_name: model_id,
-        };
-        session.warn_of_skipped_lines(skipped);
+        })?;
         if !complete {
             session.add_read_warning(
                 "An entry of the Pi session follows one that is not in the file. Everything \
@@ -552,30 +549,6 @@ pub(super) fn translate_context_entries(session: &mut CanonicalSession, target: 
         target = target.slug(),
         "translated context entries"
     );
-}
-
-/// The entries in the lines of a session file, and how many lines are none.
-pub(super) fn parse_lines(reader: impl BufRead) -> (Vec<serde_json::Value>, usize) {
-    let mut skipped = 0;
-    let mut entries = Vec::new();
-    for line in reader.lines() {
-        match line {
-            Ok(line) if line.trim().is_empty() => {}
-            Ok(line) => match serde_json::from_str(&line) {
-                Ok(entry) => entries.push(entry),
-                Err(_) => skipped += 1,
-            },
-            // A line that is not UTF-8.
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => skipped += 1,
-            // The rest can't be read. Every further attempt would fail too.
-            Err(error) => {
-                debug!(%error, "stopped reading a session");
-                skipped += 1;
-                break;
-            }
-        }
-    }
-    (entries, skipped)
 }
 
 /// What the entries of a session say. OpenClaw stores the same kind of entries

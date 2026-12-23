@@ -17,6 +17,7 @@ pub mod cursor;
 pub mod factory;
 pub mod gemini;
 pub mod grok;
+mod json_lines;
 pub mod kiro;
 pub mod openclaw;
 pub mod opencode;

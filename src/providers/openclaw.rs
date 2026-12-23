@@ -45,9 +45,10 @@ use crate::model::{
     CanonicalSession, MessageRole, NATIVE_NAME_META_KEY, effective_workspace, truncate_title,
 };
 use crate::pipeline::is_synthetic_context;
+use crate::providers::json_lines::JsonLines;
 use crate::providers::opencode::{OpenCode, shell_word};
 use crate::providers::pi_agent::{
-    Conversation, openai_provider, parse_lines, session_entries, translate_context_entries,
+    Conversation, openai_provider, session_entries, translate_context_entries,
 };
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession, env_path};
 use import::Import;
@@ -314,18 +315,23 @@ impl Provider for OpenClaw {
             let file = std::fs::File::open(path)
                 .with_context(|| format!("failed to open {}", path.display()))?;
             let mut reader = BufReader::new(file);
-            if reader.fill_buf()?.starts_with(b"SQLite format 3\0") {
+            let start = reader.fill_buf().unwrap_or_default();
+            if start.starts_with(b"SQLite format 3\0") {
                 bail!(
                     "{0} is a database with many sessions. Name one of them as {0}/<session-id>",
                     path.display()
                 );
             }
-            let (entries, skipped) = parse_lines(reader);
+            let mut lines = JsonLines::new(reader, path);
+            let entries = lines.by_ref().collect();
             let session_id = path.file_stem().and_then(|s| s.to_str());
             let session_id = session_id.unwrap_or("unknown").to_string();
-            let mut session = Self::session(session_id, path, entries, SessionName::default());
-            session.warn_of_skipped_lines(skipped);
-            session
+            lines.finish(Self::session(
+                session_id,
+                path,
+                entries,
+                SessionName::default(),
+            ))?
         };
 
         info!(

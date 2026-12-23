@@ -18,7 +18,6 @@
 //! The parent directory encodes the workspace path:
 //! `-Users-alice-Dev-myproject` → `/Users/alice/Dev/myproject`
 
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use tracing::{debug, info, trace};
@@ -28,6 +27,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, ToolCall, ToolResult, flatten_content,
     flatten_text, normalize_role, parse_timestamp, reindex_messages, truncate_title,
 };
+use crate::providers::json_lines::JsonLines;
 use crate::providers::{Provider, WriteOptions, WrittenSession};
 
 /// Factory provider implementation.
@@ -295,10 +295,7 @@ impl Provider for Factory {
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         debug!(path = %path.display(), "reading Factory session");
 
-        let file = std::fs::File::open(path)
-            .map_err(|e| anyhow::anyhow!("failed to open {}: {e}", path.display()))?;
-        let reader = std::io::BufReader::new(file);
-
+        let mut lines = JsonLines::open(path)?;
         let mut messages: Vec<CanonicalMessage> = Vec::new();
         let mut session_id_from_header: Option<String> = None;
         let mut title_from_header: Option<String> = None;
@@ -314,20 +311,7 @@ impl Provider for Factory {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str());
 
-        for line_result in reader.lines() {
-            let line = match line_result {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-
-            let val: serde_json::Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
+        for val in lines.by_ref() {
             let entry_type = val.get("type").and_then(|v| v.as_str());
 
             match entry_type {
@@ -434,7 +418,7 @@ impl Provider for Factory {
             "Factory session parsed"
         );
 
-        Ok(CanonicalSession {
+        lines.finish(CanonicalSession {
             session_id,
             provider_slug: "factory".to_string(),
             workspace,

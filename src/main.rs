@@ -356,7 +356,9 @@ fn main() -> ExitCode {
                 let candidates = e
                     .downcast_ref::<casr::error::CasrError>()
                     .map_or(&[][..], casr::error::CasrError::candidates);
-                let envelope = ErrorEnvelope::new(error_type_name(&e), format!("{e}"), candidates);
+                // With `#`, the causes are in it too.
+                let envelope =
+                    ErrorEnvelope::new(error_type_name(&e), format!("{e:#}"), candidates);
                 // One line, so that it can be told apart from any log lines
                 // before it.
                 let text = if std::io::stderr().is_terminal() {
@@ -368,7 +370,7 @@ fn main() -> ExitCode {
             } else {
                 // `colored` goes by stdout, and this is the last output.
                 colored::control::set_override(color_stderr());
-                eprintln!("{} {e}", "Error:".red().bold());
+                eprintln!("{} {e:#}", "Error:".red().bold());
             }
             ExitCode::FAILURE
         }

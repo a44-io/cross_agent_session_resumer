@@ -2393,6 +2393,70 @@ fn cli_listed_piagent_ids_open_their_sessions() {
     );
 }
 
+/// `/proc/self/mem` opens, but every attempt to read it fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_ends_if_a_session_file_can_not_be_read() {
+    let tmp = TempDir::new().unwrap();
+    casr_cmd(&tmp)
+        .args(["resume", "cc", "x", "--source", "/proc/self/mem"])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .code(1);
+
+    // The same for each reader, with a file where its sessions are.
+    for file in [
+        "claude/projects/-work/broken.jsonl",
+        "clawdbot/broken.jsonl",
+        "vibe/broken/messages.jsonl",
+        "factory/-work/broken.jsonl",
+        "openclaw/broken.jsonl",
+        "pi-agent/sessions/--work--/broken.jsonl",
+    ] {
+        let path = tmp.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/proc/self/mem", &path).unwrap();
+        let output = casr_cmd(&tmp)
+            .args(["info", "x", "--source"])
+            .arg(&path)
+            .timeout(std::time::Duration::from_secs(20))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{file}: {output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("failed to read"), "{file}: {error}");
+        assert!(error.contains("os error"), "no reason: {error}");
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn cli_resume_reports_lines_that_are_no_json() {
+    let tmp = TempDir::new().unwrap();
+    for (alias, file) in [
+        ("cwb", "clawdbot/cut.jsonl"),
+        ("vib", "vibe/cut/messages.jsonl"),
+        ("fac", "factory/-work/cut.jsonl"),
+    ] {
+        let path = tmp.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let turn = |role: &str, text: &str| {
+            let message = json!({"role": role, "content": text});
+            json!({"type": "message", "message": message, "role": role, "content": text})
+        };
+        let (asked, answered) = (turn("user", "Hi"), turn("assistant", "Hello."));
+        fs::write(&path, format!("{asked}\n{answered}\n{{\"cut\": ")).unwrap();
+        let output = casr_cmd(&tmp)
+            .args(["--json", "resume", "cc", "x", "--dry-run", "--source"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{alias}: {output:?}");
+        assert!(text.contains("Skipped 1 line(s)"), "{alias}: {text}");
+    }
+}
+
 #[test]
 fn cli_resume_piagent_leaves_out_reasoning_unless_asked() {
     const ID: &str = "019b0c4e-0000-7000-8000-00000000000e";

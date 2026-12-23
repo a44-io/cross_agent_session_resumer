@@ -17,7 +17,6 @@
 //! Sessions live in subdirectories (`~/.vibe/logs/session/<session-id>/messages.jsonl`).
 //! The session ID is the subdirectory name.
 
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use tracing::{debug, info, trace};
@@ -27,6 +26,7 @@ use crate::model::{
     CanonicalMessage, CanonicalSession, MessageRole, flatten_content, normalize_role,
     parse_timestamp, reindex_messages, truncate_title,
 };
+use crate::providers::json_lines::JsonLines;
 use crate::providers::{Provider, ProviderCapabilities, WriteOptions, WrittenSession};
 
 /// Vibe provider implementation.
@@ -176,28 +176,12 @@ impl Provider for Vibe {
     fn read_session(&self, path: &Path) -> anyhow::Result<CanonicalSession> {
         debug!(path = %path.display(), "reading Vibe session");
 
-        let file = std::fs::File::open(path)
-            .map_err(|e| anyhow::anyhow!("failed to open {}: {e}", path.display()))?;
-        let reader = std::io::BufReader::new(file);
-
+        let mut lines = JsonLines::open(path)?;
         let mut messages: Vec<CanonicalMessage> = Vec::new();
         let mut started_at: Option<i64> = None;
         let mut ended_at: Option<i64> = None;
 
-        for line_result in reader.lines() {
-            let line = match line_result {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-
-            let val: serde_json::Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
+        for val in lines.by_ref() {
             let role_str = Self::extract_role(&val);
             let role = normalize_role(&role_str);
             let content = Self::extract_content(&val);
@@ -249,7 +233,7 @@ impl Provider for Vibe {
 
         info!(session_id, messages = messages.len(), "Vibe session parsed");
 
-        Ok(CanonicalSession {
+        lines.finish(CanonicalSession {
             session_id,
             provider_slug: "vibe".to_string(),
             workspace: None,
