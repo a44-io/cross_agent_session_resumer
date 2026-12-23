@@ -19,7 +19,9 @@
 //! - Clean transcript (preferred source): `~/.gemini/antigravity-cli/brain/
 //!   <uuid>/.system_generated/logs/transcript.jsonl` — one JSON object per
 //!   step with `step_index`, `source`, `type`, `status`, `created_at`,
-//!   `content`, and optional `thinking` / `tool_calls`.
+//!   `content`, and optional `thinking` / `tool_calls`. agy cuts texts of more
+//!   than 4 KB here and names them in `truncated_fields`. [`Restorer`] takes
+//!   the whole ones from the database.
 //!
 //! ## Transcript step model
 //!
@@ -134,6 +136,14 @@ pub mod schema {
         /// A second copy of [`REPLY`].
         pub const REPLY_COPY: [u32; 2] = [20, 8];
         pub const THINKING: [u32; 2] = [20, 3];
+        /// Repeated message: the tool calls of a step, in the order of the
+        /// transcript. Cleared steps have none.
+        pub const TOOL_CALLS: [u32; 2] = [20, 7];
+        /// In a call.
+        pub const TOOL_CALL_ID: u32 = 1;
+        pub const TOOL_CALL_NAME: u32 = 2;
+        /// In a call: all its arguments, as one JSON object.
+        pub const TOOL_CALL_ARGUMENTS: u32 = 3;
         /// Full output of a tool.
         pub const TOOL_OUTPUT: [u32; 3] = [140, 2, 1];
         /// Where some tools keep a second copy of [`TOOL_OUTPUT`].
@@ -333,8 +343,14 @@ impl Provider for Antigravity {
             .ok_or_else(|| anyhow::anyhow!("cannot determine Antigravity CLI directory"))?;
 
         let transcript = Self::transcript_path(&cli_dir, &uuid);
+        let db = open_db(path)
+            .inspect_err(|error| {
+                debug!(uuid, error = %format!("{error:#}"), "can't open the Antigravity database");
+            })
+            .ok();
 
         let mut reader = StepReader::default();
+        let mut restorer = Restorer::new(db.as_ref());
 
         if transcript.is_file() {
             let content = std::fs::read_to_string(&transcript)
@@ -345,11 +361,12 @@ impl Provider for Antigravity {
                 if line.is_empty() {
                     continue;
                 }
-                let Ok(step): Result<serde_json::Value, _> = serde_json::from_str(line) else {
+                let Ok(mut step): Result<serde_json::Value, _> = serde_json::from_str(line) else {
                     trace!(line = i, "skipping malformed Antigravity transcript line");
                     continue;
                 };
 
+                restorer.restore(&mut step);
                 reader.push(&step);
             }
         } else {
@@ -364,7 +381,7 @@ impl Provider for Antigravity {
         let times = || messages.iter().filter_map(|m| m.timestamp);
         let (started_at, ended_at) = (times().min(), times().max());
 
-        let info = conversation_info(path, &cli_dir, &uuid);
+        let info = conversation_info(db.as_ref(), &cli_dir, &uuid);
 
         // Title from the first user message (its content is already unwrapped).
         // A subagent has none: its task is a system message.
@@ -413,10 +430,13 @@ impl Provider for Antigravity {
         debug!(
             session_id = uuid,
             messages = messages.len(),
+            restored = restorer.restored,
+            restored_bytes = restorer.restored_bytes,
+            still_cut = ?restorer.still_cut,
             "Antigravity conversation parsed"
         );
 
-        Ok(CanonicalSession {
+        let mut session = CanonicalSession {
             session_id: uuid,
             provider_slug: "antigravity".to_string(),
             workspace,
@@ -427,7 +447,11 @@ impl Provider for Antigravity {
             metadata: serde_json::Value::Object(metadata),
             source_path: path.to_path_buf(),
             model_name,
-        })
+        };
+        if let Some(warning) = restorer.warning() {
+            session.add_read_warning(warning);
+        }
+        Ok(session)
     }
 
     fn write_session(
@@ -566,12 +590,15 @@ impl ConversationInfo {
 /// Info on a conversation: from its database, or from agy's cache if the
 /// database can't be read or names no folder. The cache can lag behind and
 /// has no entry for some conversations. Problems never fail the read.
-fn conversation_info(db_path: &Path, cli_dir: &Path, uuid: &str) -> ConversationInfo {
-    let from_db = open_db(db_path).and_then(|db| read_info(&db));
-    let mut info = from_db.unwrap_or_else(|error| {
-        debug!(uuid, error = %format!("{error:#}"), "can't read the Antigravity database");
-        ConversationInfo::default()
+fn conversation_info(db: Option<&Connection>, cli_dir: &Path, uuid: &str) -> ConversationInfo {
+    let from_db = db.and_then(|db| {
+        read_info(db)
+            .inspect_err(|error| {
+                debug!(uuid, error = %format!("{error:#}"), "can't read the Antigravity database");
+            })
+            .ok()
     });
+    let mut info = from_db.unwrap_or_default();
     let mut source = "db";
     if info.workspace().is_none() {
         let cached = ConversationInfo::from_cache(&cache_entry(cli_dir, uuid));
@@ -657,6 +684,223 @@ fn open_db(path: &Path) -> anyhow::Result<Connection> {
     // agy may be writing. Listing sessions should not wait long for it.
     conn.busy_timeout(std::time::Duration::from_millis(250))?;
     Ok(conn)
+}
+
+/// Puts back what agy cut out of long texts in the transcript, and counts the
+/// texts that stay cut.
+///
+/// The field numbers in the database were found by looking, so a text from it
+/// counts only if the transcript's version is exactly what agy makes of it.
+struct Restorer<'a> {
+    db: Option<&'a Connection>,
+    restored: usize,
+    restored_bytes: usize,
+    still_cut: StillCut,
+}
+
+/// Texts that reach the target without their middle or end.
+#[derive(Debug, Default)]
+struct StillCut {
+    replies: usize,
+    tool_results: usize,
+    tool_calls: usize,
+    system_messages: usize,
+}
+
+impl<'a> Restorer<'a> {
+    fn new(db: Option<&'a Connection>) -> Self {
+        Self {
+            db,
+            restored: 0,
+            restored_bytes: 0,
+            still_cut: StillCut::default(),
+        }
+    }
+
+    fn restore(&mut self, step: &mut serde_json::Value) {
+        let fields = step["truncated_fields"].as_array();
+        let fields: Vec<String> = fields
+            .into_iter()
+            .flatten()
+            .filter_map(|field| field.as_str().map(String::from))
+            .collect();
+        if fields.is_empty() {
+            return;
+        }
+
+        let payload = self.payload(&step["step_index"]).unwrap_or_default();
+        let mut still_cut = fields;
+        still_cut.retain(|field| {
+            let added = if field == "tool_calls" {
+                restore_arguments(step, &payload)
+            } else {
+                restore_text(step, field, &payload)
+            };
+            let index = &step["step_index"];
+            let Some(added) = added else {
+                debug!(step = %index, field, "the database has no matching text, so it stays cut");
+                return true;
+            };
+            debug!(step = %index, field, added, "restored a cut Antigravity text");
+            self.restored += 1;
+            self.restored_bytes += added;
+            false
+        });
+        for field in &still_cut {
+            self.still_cut.count(step, field);
+        }
+        step["truncated_fields"] = still_cut.into();
+    }
+
+    fn payload(&self, step_index: &serde_json::Value) -> Option<Vec<u8>> {
+        self.db?
+            .prepare_cached("SELECT step_payload FROM steps WHERE idx = ?1")
+            .and_then(|mut query| query.query_row([step_index.as_i64()], |row| row.get(0)))
+            .inspect_err(|error| debug!(%step_index, %error, "can't read an Antigravity step"))
+            .ok()
+    }
+
+    /// What to tell the user about the texts that stay cut.
+    fn warning(&self) -> Option<String> {
+        let StillCut {
+            replies,
+            tool_results,
+            tool_calls,
+            system_messages,
+        } = self.still_cut;
+        let parts: Vec<String> = [
+            (replies, "of the assistant's replies"),
+            (tool_results, "tool result(s)"),
+            (tool_calls, "step(s) with tool calls"),
+            (system_messages, "system message(s)"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+        (!parts.is_empty()).then(|| {
+            format!(
+                "Some long texts are incomplete: {}. Antigravity's transcript has only parts of \
+                 them, and casr didn't find the rest in its database.",
+                parts.join(", ")
+            )
+        })
+    }
+}
+
+impl StillCut {
+    fn count(&mut self, step: &serde_json::Value, field: &str) {
+        let is_reply = step["type"] == "PLANNER_RESPONSE";
+        match field {
+            _ if is_housekeeping_type(step["type"].as_str().unwrap_or_default()) => {}
+            "tool_calls" => self.tool_calls += 1,
+            "content" if is_reply => self.replies += 1,
+            "content" if is_tool_result(step) => self.tool_results += 1,
+            "content" => self.system_messages += 1,
+            // Shown only if there is nothing else; see `step_to_message`.
+            "thinking" if step_text(step).is_empty() && step["tool_calls"].is_null() => {
+                self.replies += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What agy puts where it cut a text, up to the number of bytes it left out.
+const CUT_MARKER: &str = "\n<truncated ";
+
+/// Whether `cut` is what agy makes of the text `full`: its start, a line with
+/// the number of bytes left out, and its end.
+fn is_cut_from(cut: &str, full: &str) -> bool {
+    cut.match_indices(CUT_MARKER).any(|(at, _)| {
+        let start = &cut[..at];
+        let Some((left_out, end)) = cut[at + CUT_MARKER.len()..].split_once(" bytes>\n") else {
+            return false;
+        };
+        left_out
+            .parse()
+            .is_ok_and(|left_out: usize| full.len().checked_sub(left_out) == Some(at + end.len()))
+            && full.starts_with(start)
+            && full.ends_with(end)
+    })
+}
+
+/// Restore a text field of a step. Returns how many bytes that adds, or `None`
+/// if the database doesn't have the text.
+fn restore_text(step: &mut serde_json::Value, field: &str, payload: &[u8]) -> Option<usize> {
+    use schema::payload as at;
+
+    let paths: &[&[u32]] = match field {
+        "content" if step["type"] == "PLANNER_RESPONSE" => &[&at::REPLY, &at::REPLY_COPY],
+        "content" if is_tool_result(step) => &[&at::TOOL_OUTPUT, &at::TOOL_OUTPUT_COPY],
+        "thinking" => &[&at::THINKING],
+        _ => return None,
+    };
+    let cut = step[field].as_str()?;
+    // The database has the times of a result somewhere else.
+    let body = if is_tool_result(step) {
+        strip_result_header(cut)
+    } else {
+        cut
+    };
+    let full = paths
+        .iter()
+        .filter_map(|path| proto_values(payload, path))
+        .flatten()
+        .filter_map(|value| std::str::from_utf8(value).ok())
+        .find(|full| is_cut_from(body, full))?;
+
+    let added = full.len().saturating_sub(body.len());
+    let header = &cut[..cut.len() - body.len()];
+    step[field] = format!("{header}{full}").into();
+    Some(added)
+}
+
+/// Restore the arguments of a step's tool calls. Returns how many bytes that
+/// adds, or `None` if some of them stay cut.
+fn restore_arguments(step: &mut serde_json::Value, payload: &[u8]) -> Option<usize> {
+    use schema::payload as at;
+
+    let calls = step["tool_calls"].as_array_mut()?;
+    let stored = proto_values(payload, &at::TOOL_CALLS)?;
+    if stored.len() != calls.len() {
+        return None;
+    }
+    let (mut added, mut is_complete) = (0, true);
+    for (call, stored) in calls.iter_mut().zip(stored) {
+        let first = |field| Some(*proto_values(stored, &[field])?.first()?);
+        let name = call["name"].as_str().unwrap_or_default();
+        let stored: serde_json::Value = first(at::TOOL_CALL_NAME)
+            .filter(|stored| *stored == name.as_bytes())
+            .and_then(|_| serde_json::from_slice(first(at::TOOL_CALL_ARGUMENTS)?).ok())
+            .unwrap_or_default();
+        for (key, argument) in call["args"].as_object_mut().into_iter().flatten() {
+            let cut = argument.as_str().and_then(split_cut_argument);
+            let Some((start, left_out)) = cut else {
+                continue;
+            };
+            // The transcript has the argument as JSON, and so has its size. An
+            // object in it can have its keys in another order.
+            let full = &stored[key];
+            let json = full.to_string();
+            if json.len() == start.len() + left_out
+                && (json.starts_with(start) || !full.is_string())
+            {
+                added += left_out;
+                *argument = json.into();
+            } else {
+                is_complete = false;
+            }
+        }
+    }
+    is_complete.then_some(added)
+}
+
+/// The start of a cut argument and the number of bytes left out after it. Other
+/// than texts, arguments lose their end.
+fn split_cut_argument(argument: &str) -> Option<(&str, usize)> {
+    let (start, left_out) = argument.rsplit_once(CUT_MARKER)?;
+    Some((start, left_out.strip_suffix(" bytes>")?.parse().ok()?))
 }
 
 /// The path of a local `file:///…` URI.
@@ -788,10 +1032,39 @@ fn extract_tool_calls(step: &serde_json::Value) -> Vec<crate::model::ToolCall> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown")
                     .to_string(),
-                arguments: obj.get("args").cloned().unwrap_or(serde_json::Value::Null),
+                arguments: match obj.get("args") {
+                    Some(serde_json::Value::Object(args)) => args
+                        .iter()
+                        .map(|(key, value)| (key.clone(), decode_argument(value)))
+                        .collect(),
+                    args => args.cloned().unwrap_or_default(),
+                },
             })
         })
         .collect()
+}
+
+/// The value of an argument. agy writes each as JSON in a string: `"3"` is a
+/// number, `"\"3\""` a text. Older versions have texts as they are.
+fn decode_argument(argument: &serde_json::Value) -> serde_json::Value {
+    let Some(json) = argument.as_str() else {
+        return argument.clone();
+    };
+    if let Ok(value) = serde_json::from_str(json) {
+        return value;
+    }
+    // The start of a text. The cut can be in an escape sequence, which has up
+    // to six characters.
+    let decode_start = |start: &str| {
+        (0..6).find_map(|n| {
+            let start = start.get(..start.len().checked_sub(n)?)?;
+            serde_json::from_str::<String>(&format!("{start}\"")).ok()
+        })
+    };
+    split_cut_argument(json)
+        .filter(|(start, _)| start.starts_with('"'))
+        .and_then(|(start, _)| Some(decode_start(start)? + &json[start.len()..]))
+        .map_or_else(|| argument.clone(), Into::into)
 }
 
 /// Turns transcript steps into messages and pairs tool calls with results.
@@ -1018,7 +1291,7 @@ mod tests {
         is_housekeeping_type, list_conversations_in, main_model, open_db, proto_values,
         role_for_source, step_to_message, unwrap_system_message, unwrap_user_request,
     };
-    use super::{StepReader, strip_result_header};
+    use super::{Restorer, StepReader, decode_argument, is_cut_from, schema, strip_result_header};
     use crate::model::{CanonicalMessage, MessageRole};
     use crate::providers::Provider;
     use crate::providers::codex::Codex;
@@ -1227,11 +1500,24 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A string or message field. Short ones only: tag and size are one byte.
-    fn proto(field: u8, value: &[u8]) -> Vec<u8> {
-        assert!(field < 16 && value.len() < 128);
-        let mut out = vec![field << 3 | 2, u8::try_from(value.len()).unwrap()];
+    fn proto(field: u32, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for mut number in [field as usize * 8 + 2, value.len()] {
+            while number > 127 {
+                out.push(u8::try_from(number % 128).unwrap() + 128);
+                number /= 128;
+            }
+            out.push(u8::try_from(number).unwrap());
+        }
         out.extend(value);
         out
+    }
+
+    /// `value` in nested messages.
+    fn proto_at(path: &[u32], value: &[u8]) -> Vec<u8> {
+        path.iter()
+            .rev()
+            .fold(value.to_vec(), |inner, field| proto(*field, &inner))
     }
 
     #[test]
@@ -1331,6 +1617,263 @@ mod tests {
         assert_eq!(unwrap_system_message("plain text"), "plain text");
     }
 
+    // -----------------------------------------------------------------------
+    // Cut texts
+    // -----------------------------------------------------------------------
+
+    const FULL: &str = "The start.\nThe middle, which is löng.\nThe end.";
+    const CUT: &str = "The start.\n<truncated 29 bytes>\nThe end.";
+
+    /// A database with one step.
+    fn step_db(payload: &[u8]) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE steps (idx INTEGER, step_payload BLOB)")
+            .unwrap();
+        db.execute("INSERT INTO steps VALUES (4, ?1)", [payload])
+            .unwrap();
+        db
+    }
+
+    fn cut_step(kind: &str, field: &str, value: serde_json::Value) -> serde_json::Value {
+        let mut step = json!({
+            "step_index": 4, "source": "MODEL", "type": kind, "truncated_fields": [field],
+        });
+        if kind == "SYSTEM_MESSAGE" {
+            step["source"] = json!("SYSTEM");
+        }
+        step[field] = value;
+        step
+    }
+
+    #[test]
+    fn a_cut_text_has_the_start_the_end_and_the_size_of_the_whole_one() {
+        assert!(is_cut_from(CUT, FULL));
+        for other in [
+            "",
+            CUT,
+            "The start.\nThe middle, which is long.\nThe end.",
+            "the start.\nThe middle, which is löng.\nThe end.",
+            "The start.\nThe middle, which is löng.\nThe End.",
+        ] {
+            assert!(!is_cut_from(CUT, other), "{other}");
+        }
+        for not_cut in [
+            FULL,
+            "",
+            "The start.\n<truncated 29 bytes>",
+            "The start.\n<truncated many bytes>\nThe end.",
+            "The start.\n<truncated 18446744073709551615 bytes>\nThe end.",
+            "The start.\n<truncated 99999999999999999999 bytes>\nThe end.",
+        ] {
+            assert!(!is_cut_from(not_cut, FULL), "{not_cut}");
+        }
+        // A text about cut texts.
+        assert!(is_cut_from(
+            &format!("{CUT}\n<truncated 5 bytes>\n!"),
+            &format!("{CUT}12345!")
+        ));
+    }
+
+    #[test]
+    fn cut_texts_come_back_from_the_database_if_they_fit() {
+        use schema::payload as at;
+        const HEADER: &str = "Created At: t\nCompleted At: t\n";
+        let other = FULL.replace("start", "START");
+
+        for (kind, field, path, header, stored, expected) in [
+            (
+                "PLANNER_RESPONSE",
+                "content",
+                &at::REPLY[..],
+                "",
+                FULL,
+                FULL,
+            ),
+            (
+                "PLANNER_RESPONSE",
+                "content",
+                &at::REPLY_COPY,
+                "",
+                FULL,
+                FULL,
+            ),
+            (
+                "PLANNER_RESPONSE",
+                "thinking",
+                &at::THINKING,
+                "",
+                FULL,
+                FULL,
+            ),
+            ("GENERIC", "content", &at::TOOL_OUTPUT, HEADER, FULL, FULL),
+            (
+                "GENERIC",
+                "content",
+                &at::TOOL_OUTPUT_COPY,
+                HEADER,
+                FULL,
+                FULL,
+            ),
+            // Another text, or a text in another place.
+            ("GENERIC", "content", &at::TOOL_OUTPUT, HEADER, "", CUT),
+            ("PLANNER_RESPONSE", "content", &at::REPLY, "", &other, CUT),
+            ("PLANNER_RESPONSE", "content", &at::THINKING, "", FULL, CUT),
+            ("SYSTEM_MESSAGE", "content", &at::REPLY, "", FULL, CUT),
+        ] {
+            let db = step_db(&proto_at(path, stored.as_bytes()));
+            let mut restorer = Restorer::new(Some(&db));
+            let mut step = cut_step(kind, field, json!(format!("{header}{CUT}")));
+            restorer.restore(&mut step);
+
+            assert_eq!(
+                step[field],
+                format!("{header}{expected}"),
+                "{kind} {path:?}"
+            );
+            let is_whole = expected == FULL;
+            assert_eq!(restorer.restored, usize::from(is_whole), "{kind} {path:?}");
+            assert_eq!(restorer.warning().is_none(), is_whole, "{kind} {path:?}");
+            let fields = step["truncated_fields"].as_array().unwrap();
+            assert_eq!(fields.is_empty(), is_whole, "{kind} {path:?}");
+        }
+    }
+
+    #[test]
+    fn cut_arguments_come_back_from_the_database_if_they_fit() {
+        use schema::payload as at;
+        let call = |name: &str, args: &str| {
+            let mut call = proto(at::TOOL_CALL_NAME, name.as_bytes());
+            call.extend(proto(at::TOOL_CALL_ARGUMENTS, args.as_bytes()));
+            proto_at(&at::TOOL_CALLS, &call)
+        };
+        let args = r#"{"Path":"a","Text":"one \"two\" three","Edits":[{"b":1,"a":2}]}"#;
+        let both = [call("look", "{}"), call("write", args)].concat();
+        let cut_text = "\"one \\\"t\n<truncated 11 bytes>";
+        let whole = json!({
+            "Path": "\"a\"",
+            "Text": r#""one \"two\" three""#,
+            "Edits": json!([{"b": 1, "a": 2}]).to_string(),
+        });
+
+        for (what, payload, is_whole) in [
+            ("both calls", both, true),
+            ("a cleared step", Vec::new(), false),
+            ("one call too few", call("write", args), false),
+            (
+                "another tool",
+                [call("look", "{}"), call("read", args)].concat(),
+                false,
+            ),
+            (
+                "another text",
+                [
+                    call("look", "{}"),
+                    call("write", &args.replace("three", "four")),
+                ]
+                .concat(),
+                false,
+            ),
+        ] {
+            let db = step_db(&payload);
+            let mut restorer = Restorer::new(Some(&db));
+            let mut step = cut_step(
+                "PLANNER_RESPONSE",
+                "tool_calls",
+                json!([
+                    {"name": "look", "args": {}},
+                    {"name": "write", "args": {
+                        "Path": "\"a\"",
+                        "Text": cut_text,
+                        // Not in the order that casr writes them in.
+                        "Edits": "[{\"b\"\n<truncated 10 bytes>",
+                    }},
+                ]),
+            );
+            restorer.restore(&mut step);
+            let args = &step["tool_calls"][1]["args"];
+            if is_whole {
+                assert_eq!(*args, whole, "{what}");
+                assert_eq!(restorer.warning(), None, "{what}");
+            } else {
+                assert_eq!(args["Text"], cut_text, "{what}");
+                let warning = restorer.warning().expect(what);
+                assert!(warning.contains(": 1 step(s) with tool calls."), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_warning_counts_the_texts_that_reach_the_target_cut() {
+        let warning = |steps: &[serde_json::Value]| {
+            let mut restorer = Restorer::new(None);
+            for step in steps {
+                restorer.restore(&mut step.clone());
+            }
+            restorer.warning()
+        };
+        let mut with_a_reply = cut_step("PLANNER_RESPONSE", "thinking", json!(CUT));
+        with_a_reply["content"] = json!("Done.");
+
+        assert_eq!(warning(&[json!({"content": FULL}), json!(7)]), None);
+        assert_eq!(
+            warning(&[with_a_reply]),
+            None,
+            "thinking next to a reply is not converted"
+        );
+        assert_eq!(
+            warning(&[cut_step("CONVERSATION_HISTORY", "content", json!(CUT))]),
+            None,
+            "housekeeping is not converted"
+        );
+        assert_eq!(
+            warning(&[
+                cut_step("PLANNER_RESPONSE", "content", json!(CUT)),
+                cut_step("PLANNER_RESPONSE", "thinking", json!(CUT)),
+                cut_step("GENERIC", "content", json!(CUT)),
+                cut_step("SYSTEM_MESSAGE", "content", json!(CUT)),
+            ])
+            .unwrap(),
+            "Some long texts are incomplete: 2 of the assistant's replies, 1 tool result(s), \
+             1 system message(s). Antigravity's transcript has only parts of them, and casr \
+             didn't find the rest in its database."
+        );
+    }
+
+    #[test]
+    fn arguments_get_the_value_that_the_model_gave() {
+        for (in_transcript, value) in [
+            (json!(r#""a \"b\"""#), json!("a \"b\"")),
+            (json!("\"3\""), json!("3")),
+            (json!("3"), json!(3)),
+            (json!("true"), json!(true)),
+            (json!(r#"[{"a":1}]"#), json!([{"a": 1}])),
+            // As older versions have them.
+            (json!("/tmp/a b"), json!("/tmp/a b")),
+            (json!(["a"]), json!(["a"])),
+            (json!(""), json!("")),
+            // Cut texts lose their quote and stay readable otherwise, even if
+            // the cut is in an escape sequence.
+            (
+                json!("\"a\\nb\n<truncated 9 bytes>"),
+                json!("a\nb\n<truncated 9 bytes>"),
+            ),
+            (
+                json!("\"a\\nb\\\n<truncated 9 bytes>"),
+                json!("a\nb\n<truncated 9 bytes>"),
+            ),
+            (
+                json!("\"é\\u00e\n<truncated 9 bytes>"),
+                json!("é\n<truncated 9 bytes>"),
+            ),
+            (
+                json!("[{\"a\n<truncated 9 bytes>"),
+                json!("[{\"a\n<truncated 9 bytes>"),
+            ),
+        ] {
+            assert_eq!(decode_argument(&in_transcript), value, "{in_transcript}");
+        }
+    }
+
     #[test]
     fn subagents_and_empty_conversations_are_hidden() {
         let (_guard, cli_dir) = make_agy_tree(&[("one", SAMPLE_TRANSCRIPT)]);
@@ -1424,7 +1967,8 @@ mod tests {
     fn workspace_comes_from_the_database_then_the_cache_then_nowhere() {
         let (_guard, cli_dir) = make_agy_tree(&[("one", SAMPLE_TRANSCRIPT)]);
         let db = cli_dir.join("conversations").join("one.db");
-        let workspace = || conversation_info(&db, &cli_dir, "one").workspace();
+        let workspace =
+            || conversation_info(open_db(&db).ok().as_ref(), &cli_dir, "one").workspace();
         let cache = cli_dir.join("cache");
         std::fs::create_dir_all(&cache).unwrap();
         let write_cache = |text: &str| {
@@ -1455,7 +1999,7 @@ mod tests {
         let dir = tmp.path().join("50% of #1?");
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("one.db");
-        let info = || conversation_info(&path, &dir, "one").workspace();
+        let info = || conversation_info(open_db(&path).ok().as_ref(), &dir, "one").workspace();
 
         // agy is running: the row is only in the `-wal` file so far.
         let agy = write_db(&path, "file:///live");

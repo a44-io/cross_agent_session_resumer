@@ -159,6 +159,18 @@ fn cut(text: &str) -> (String, bool) {
     (cut, true)
 }
 
+/// The argument `value` of a tool call as agy's transcript has it: JSON in a
+/// string. A long one loses its end.
+fn argument(value: &Value) -> (String, bool) {
+    let json = value.to_string();
+    if json.len() <= KEPT {
+        return (json, false);
+    }
+    let head = json.floor_char_boundary(KEPT);
+    let cut = format!("{}\n<truncated {} bytes>", &json[..head], json.len() - head);
+    (cut, true)
+}
+
 /// More than 8 KB, with characters of one to four bytes and no line twice.
 fn long_text(subject: &str) -> String {
     (1..=160)
@@ -218,12 +230,16 @@ impl Step {
     fn text(mut self, key: &str, text: &str) -> Self {
         let (text, was_cut) = cut(text);
         if was_cut {
-            match self.line["truncated_fields"].as_array_mut() {
-                Some(fields) => fields.push(key.into()),
-                None => self.line["truncated_fields"] = json!([key]),
-            }
+            self.mark_cut(key);
         }
         self.set(key, text)
+    }
+
+    fn mark_cut(&mut self, key: &str) {
+        match self.line["truncated_fields"].as_array_mut() {
+            Some(fields) => fields.push(key.into()),
+            None => self.line["truncated_fields"] = json!([key]),
+        }
     }
 
     fn user(idx: i64, prompt: &str) -> Self {
@@ -237,7 +253,8 @@ impl Step {
         )
     }
 
-    /// A step of the model. agy leaves out what is empty.
+    /// A step of the model. agy leaves out what is empty. The database has the
+    /// calls, too, except in cleared steps.
     fn planner(
         idx: i64,
         status: i64,
@@ -258,15 +275,35 @@ impl Step {
             step.payload.extend(nested(&payload::THINKING, thinking));
             step = step.text("thinking", thinking);
         }
+        let mut lines = Vec::new();
+        let mut was_cut = false;
+        for (n, (name, args)) in calls.iter().enumerate() {
+            if status != step_status::CLEARED {
+                let mut call = bytes(payload::TOOL_CALL_ID, format!("call-{idx}-{n}"));
+                call.extend(bytes(payload::TOOL_CALL_NAME, name));
+                call.extend(bytes(payload::TOOL_CALL_ARGUMENTS, args.to_string()));
+                step.payload.extend(nested(&payload::TOOL_CALLS, call));
+            }
+            let args: serde_json::Map<String, Value> = args
+                .as_object()
+                .expect("arguments have names")
+                .iter()
+                .map(|(key, value)| {
+                    let (value, cut) = argument(value);
+                    was_cut |= cut;
+                    (key.clone(), value.into())
+                })
+                .collect();
+            lines.push(json!({"name": name, "args": args}));
+        }
         if !reply.is_empty() {
             step.payload.extend(nested(&payload::REPLY_COPY, reply));
         }
-        if !calls.is_empty() {
-            let calls: Vec<Value> = calls
-                .iter()
-                .map(|(name, args)| json!({"name": name, "args": args}))
-                .collect();
-            step = step.set("tool_calls", calls);
+        if !lines.is_empty() {
+            step = step.set("tool_calls", lines);
+        }
+        if was_cut {
+            step.mark_cut("tool_calls");
         }
         step
     }
@@ -372,13 +409,18 @@ fn conversations() -> Vec<Conversation> {
             &[&payload::TOOL_OUTPUT],
         )
         .set("exit_code", 0),
-        // Cleared steps: the output is left in the copy, or nowhere.
+        // Cleared steps: the output is left in the copy, or nowhere. The calls
+        // are gone, and with them the end of the last command.
         Step::planner(
             6,
-            step_status::DONE,
+            step_status::CLEARED,
             "",
             "",
-            &[read("copy.log"), read("gone.log"), run("make serve")],
+            &[
+                read("copy.log"),
+                read("gone.log"),
+                run(&long_text("make serve")),
+            ],
         ),
         Step::result(
             7,
@@ -398,8 +440,18 @@ fn conversations() -> Vec<Conversation> {
                     time_at(9)
                 ),
             ),
-        // The stream broke off: step 11, the result, was never written.
-        Step::planner(10, step_status::DONE, "", "", &[run("make deploy")]),
+        // The stream broke off: step 11, the result, was never written. The
+        // argument is cut in the transcript and whole in the database.
+        Step::planner(
+            10,
+            step_status::DONE,
+            "",
+            "",
+            &[(
+                "write_file",
+                json!({"Path": "deploy.sh", "Overwrite": true, "Content": long_text("deploy")}),
+            )],
+        ),
         Step::system(
             12,
             step_type::ERROR_MESSAGE,
@@ -806,12 +858,42 @@ fn cut_texts_are_whole_in_the_database() {
         (17, "content", &[&[20, 1], &[20, 8]]),
         (17, "thinking", &[&[20, 3]]),
     ];
-    let cut_in_transcript: usize = lines
+    let is_cut = |line: &Value, field: &str| {
+        let fields = line["truncated_fields"].as_array();
+        fields.is_some_and(|fields| fields.contains(&field.into()))
+    };
+    let cut_texts = lines
         .iter()
-        .filter_map(|line| line["truncated_fields"].as_array())
-        .map(Vec::len)
-        .sum();
-    assert_eq!(cut_in_transcript, places.len());
+        .flat_map(|line| ["content", "thinking"].map(|field| is_cut(line, field)))
+        .filter(|is_cut| *is_cut);
+    assert_eq!(cut_texts.count(), places.len());
+
+    // Arguments are JSON in a string, and lose their end.
+    let with_cut_calls: Vec<&Value> = lines
+        .iter()
+        .filter(|line| is_cut(line, "tool_calls"))
+        .collect();
+    assert_eq!(with_cut_calls.len(), 2);
+    for (line, (idx, call, key)) in with_cut_calls
+        .into_iter()
+        .zip([(6, 2, "CommandLine"), (10, 0, "Content")])
+    {
+        assert_eq!(line["step_index"], idx);
+        let argument = line["tool_calls"][call]["args"][key].as_str().unwrap();
+        let (head, removed) = argument.split_once("\n<truncated ").expect("a marker");
+        let removed: usize = removed.strip_suffix(" bytes>").unwrap().parse().unwrap();
+        assert!((KEPT - 3..=KEPT).contains(&head.len()), "{idx}");
+
+        let stored = decode_text(&payload_of(idx).1, &[20, 7, 3]);
+        if idx == 6 {
+            assert!(stored.is_empty(), "a cleared step has no calls");
+            continue;
+        }
+        let stored: Value = serde_json::from_str(&stored[call]).unwrap();
+        let full = stored[key].to_string();
+        assert!(full.starts_with(head));
+        assert_eq!(full.len(), head.len() + removed);
+    }
 
     for (idx, field, paths) in places {
         let line = lines.iter().find(|line| line["step_index"] == idx).unwrap();

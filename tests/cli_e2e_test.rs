@@ -2636,6 +2636,95 @@ fn cli_antigravity_tool_rounds_are_native_in_claude_code() {
     }
 }
 
+/// Antigravity's transcript cuts long texts. The database has most of them
+/// whole, and a warning counts the others.
+#[test]
+fn cli_antigravity_long_texts_are_whole_or_reported() {
+    const ID: &str = "7a910000-0000-4000-8000-000000000001";
+    const MARKER: &str = "\\n<truncated ";
+    // Without casr's own limits.
+    let resume = |tmp: &TempDir| {
+        let resumed = casr_json(
+            tmp,
+            &[
+                "resume",
+                "cc",
+                ID,
+                "--source",
+                "agy",
+                "--max-context-tokens",
+                "0",
+                "--max-tool-output",
+                "0",
+            ],
+        );
+        let warnings: Vec<String> = resumed["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|warning| warning.as_str().unwrap().to_string())
+            .filter(|warning| warning.contains("incomplete"))
+            .collect();
+        let written = fs::read_to_string(resumed["written_paths"][0].as_str().unwrap()).unwrap();
+        (warnings, written)
+    };
+    let last_reply = |written: &str| -> String {
+        let record: serde_json::Value =
+            serde_json::from_str(written.lines().last().unwrap()).unwrap();
+        assert_eq!(record["type"], "assistant");
+        record["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let tmp = TempDir::new().unwrap();
+    setup_agy_fixtures(&tmp);
+    let (warnings, written) = resume(&tmp);
+    let [warning] = warnings.as_slice() else {
+        panic!("{warnings:?}");
+    };
+    // agy cleared these from its database.
+    assert!(
+        warning.contains(": 1 tool result(s), 1 step(s) with tool calls."),
+        "{warning}"
+    );
+    assert_eq!(written.matches(MARKER).count(), 2);
+    assert!(last_reply(&written).len() > 8192);
+    // Arguments are values, not JSON in a string.
+    let inputs: Vec<serde_json::Value> = written
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .flat_map(|record| record["message"]["content"].as_array().cloned())
+        .flatten()
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| block["input"].clone())
+        .collect();
+    let deploy = inputs
+        .iter()
+        .find(|input| input["Path"] == "deploy.sh")
+        .expect("the write_file call");
+    assert_eq!(deploy["Overwrite"], true);
+    assert!(deploy["Content"].as_str().unwrap().len() > 8192);
+
+    // Without the database, everything stays as it is in the transcript.
+    let tmp = TempDir::new().unwrap();
+    let databases = setup_agy_fixtures(&tmp);
+    fs::write(databases.join(format!("{ID}.db")), "not a database").unwrap();
+    let (warnings, written) = resume(&tmp);
+    let [warning] = warnings.as_slice() else {
+        panic!("{warnings:?}");
+    };
+    assert!(
+        warning.contains(
+            ": 1 of the assistant's replies, 3 tool result(s), 2 step(s) with tool calls."
+        ),
+        "{warning}"
+    );
+    assert_eq!(written.matches(MARKER).count(), 6);
+    assert!(last_reply(&written).contains("\n<truncated "));
+}
+
 /// Check that Claude Code records have valid tool rounds: the API rejects a
 /// call that is not answered right after its turn, and a result that answers no
 /// call. Returns the ids of the calls and the number of errors.

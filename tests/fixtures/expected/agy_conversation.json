@@ -12,5 +12,5 @@
   "has_tool_calls": true,
   "has_tool_results": true,
   "known_lossy_fields": ["content"],
-  "notes": "Every call has one result; the last one never got its own, so the reader adds an error. The workspace comes from the database, but the steps don't, so cut texts stay cut (bd-tqzk)."
+  "notes": "Every call has one result; the last one never got its own, so the reader adds an error. Texts that the transcript cuts come from the database, except for one result and one argument that it doesn't have either."
 }

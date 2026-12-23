@@ -904,6 +904,16 @@ run_casr "resume agy->cc workspace" --json resume cc "$agy_sid" --source agy
 assert_exit_ok "Antigravity→CC with a recorded folder succeeds"
 assert_json_field "agy→cc writes to the original project" \
     '.written_paths[0] | contains("/-tmp-casr-fixture-agy-project/")' "true"
+# The transcript cuts the last answer, and the database has it whole.
+assert_json_field "agy→cc reports only what is nowhere whole" \
+    '[.warnings[] | select(contains("incomplete"))] | length == 1 and (.[0] | contains("replies") | not)' "true"
+agy_last_reply=$(tail -n 1 "$(jq -r '.written_paths[0]' <<< "$LAST_STDOUT")")
+if [[ ${#agy_last_reply} -gt 8192 && "$agy_last_reply" != *"<truncated "* ]]; then
+    pass "agy→cc last answer is whole"
+else
+    fail "agy→cc last answer is whole" "more than 8192 characters, no marker" \
+        "${#agy_last_reply} characters"
+fi
 
 # agy is read/resume-only: it must NOT accept being a conversion TARGET.
 log "TEST: Antigravity rejected as conversion target"
