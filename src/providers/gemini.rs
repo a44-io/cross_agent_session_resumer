@@ -491,11 +491,9 @@ impl Provider for Gemini {
             .unwrap_or(now);
         let start_time = format!("{start_ts:.3}");
 
-        let updated_ts = session
-            .ended_at
-            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
-            .unwrap_or(now);
-        let last_updated = format!("{updated_ts:.3}");
+        // Not the end of the source session: when Gemini CLI starts, it deletes
+        // sessions that were last updated more than 30 days ago.
+        let last_updated = format!("{now:.3}");
 
         let mut json_messages: Vec<serde_json::Value> = Vec::with_capacity(session.messages.len());
 

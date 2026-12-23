@@ -1506,6 +1506,35 @@ fn writer_gemini_message_types() {
     );
 }
 
+/// Gemini CLI deletes sessions that were last updated more than 30 days ago.
+#[test]
+fn writer_gemini_counts_an_old_session_as_updated_now() {
+    let _lock = GEMINI_ENV.lock().unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _env = EnvGuard::set("GEMINI_HOME", tmp.path());
+
+    let start = 1_577_836_800_000; // 2020-01-01T00:00:00Z
+    let mut session = simple_session();
+    session.started_at = Some(start);
+    session.ended_at = Some(start + 1000);
+    session.messages.truncate(2);
+    for (message, time) in session.messages.iter_mut().zip([start, start + 1000]) {
+        message.timestamp = Some(time);
+    }
+
+    let before = jiff::Timestamp::now().as_millisecond();
+    let written = Gemini
+        .write_session(&session, &WriteOptions { force: false })
+        .unwrap();
+    let content = std::fs::read_to_string(&written.paths[0]).unwrap();
+    let root: serde_json::Value = serde_json::from_str(&content).unwrap();
+
+    let updated: jiff::Timestamp = root["lastUpdated"].as_str().unwrap().parse().unwrap();
+    assert!(updated.as_millisecond() >= before, "{updated}");
+    assert_eq!(root["startTime"], "2020-01-01T00:00:00.000Z");
+    assert_eq!(root["messages"][1]["timestamp"], "2020-01-01T00:00:01.000Z");
+}
+
 #[test]
 fn writer_gemini_timestamps_are_rfc3339() {
     let _lock = GEMINI_ENV.lock().unwrap();

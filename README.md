@@ -1212,7 +1212,7 @@ Every writer mints a new session ID for every conversion, so conflicts are rare 
 - **Workspace.** From `.project_root`. For a folder named by a hash, casr takes the path in the first messages that has this hash.
 - **Title.** Gemini CLI's own summary, or else the first prompt you typed.
 - **Tool results.** casr takes what the model got. What Gemini CLI shows you instead is often only `Found 3 matching file(s)`.
-- **Writing.** casr writes `session-<YYYY-MM-DDThh-mm>-<id-prefix>.json`, which every version reads, into the folder that Gemini CLI uses for the workspace. If it has not run there yet, that is the hash folder, which it takes over on its first run. Tool calls go into the `toolCalls` of a message, each with its `result`. Answers have the type `gemini`: older casr versions wrote `model`, on which current versions of Gemini CLI crash. Checked with Gemini CLI 0.74.1.
+- **Writing.** casr writes `session-<YYYY-MM-DDThh-mm>-<id-prefix>.json`, which every version reads, into the folder that Gemini CLI uses for the workspace. If it has not run there yet, that is the hash folder, which it takes over on its first run. `lastUpdated` is the time of the conversion, since Gemini CLI deletes sessions that were last updated more than 30 days ago (`general.sessionRetention`). The messages keep their times. Tool calls go into the `toolCalls` of a message, each with its `result`. Answers have the type `gemini`: older casr versions wrote `model`, on which current versions of Gemini CLI crash. Checked with Gemini CLI 0.74.1.
 
 ### Antigravity CLI
 
